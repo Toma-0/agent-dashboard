@@ -1,0 +1,611 @@
+import AppKit
+import SwiftUI
+import DashboardCore
+
+private let panel = DashboardTheme.terminal
+private let paneHeader = DashboardTheme.terminalHeader
+private let selectedHeading = DashboardTheme.marine
+private let panelBorder = DashboardTheme.line
+
+struct WorkspacePreview: View {
+    let title: String?
+    let agents: [Agent]
+    let selection: String?
+    let preview: (Agent) -> ScreenSections?
+    let select: (String) -> Void
+    let updateLineCount: (Int) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 10) {
+                Text("画面の末尾")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(DashboardTheme.ink)
+                if let title {
+                    Rectangle().fill(DashboardTheme.line).frame(width: 1, height: 13)
+                    Text(title)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(DashboardTheme.muted)
+                        .lineLimit(1)
+                }
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityAddTraits(.isHeader)
+            GeometryReader { geometry in
+                if agents.isEmpty {
+                    Text("一覧で行を選ぶと、ここに画面の末尾が表示されます。")
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(DashboardTheme.paper, in: RoundedRectangle(cornerRadius: 14))
+                        .overlay(RoundedRectangle(cornerRadius: 13).strokeBorder(panelBorder))
+                } else {
+                    let spacing: CGFloat = 8
+                    let width = max(215, (geometry.size.width - CGFloat(agents.count - 1) * spacing)
+                                    / CGFloat(agents.count))
+                    ScrollView(.horizontal) {
+                        HStack(spacing: spacing) {
+                            ForEach(agents) { agent in
+                                PanePreview(agent: agent, selected: agent.id == selection, refreshedSections: preview(agent)) { select(agent.id) }
+                                    .id(PaneIdentity(agent))
+                                    .frame(width: width, height: geometry.size.height)
+                            }
+                        }
+                    }
+                }
+            }
+            .onGeometryChange(for: Int.self) { geometry in
+                PreviewTypography.requestedLines(for: geometry.size.height)
+            } action: { lines in
+                updateLineCount(lines)
+            }
+        }
+        .frame(minHeight: 112, maxHeight: .infinity)
+    }
+}
+
+private struct PaneIdentity: Hashable {
+    let workspace: String
+    let surface: String
+    let tty: String
+    let kind: AgentKind
+
+    init(_ agent: Agent) {
+        workspace = agent.workspaceId ?? agent.workspaceRef
+        surface = agent.surfaceRef
+        tty = agent.tty
+        kind = agent.kind
+    }
+}
+
+private struct PanePreview: View {
+    let agent: Agent
+    let selected: Bool
+    let refreshedSections: ScreenSections?
+    let select: () -> Void
+    @State private var hovering = false
+    @State private var glitchTrigger = 0
+    @State private var frameOffset: CGFloat = 0
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var frameState: (label: String, color: Color) {
+        if agent.kind == .watcher { return ("見張り中", DashboardTheme.violet) }
+        switch agent.status {
+        case .waiting: return ("入力待ち", DashboardTheme.pink)
+        case .running: return ("作業中", DashboardTheme.blue)
+        case .idle: return ("待機中", DashboardTheme.mint)
+        case .unknown: return ("取得できません", DashboardTheme.muted)
+        }
+    }
+
+    private var watched: Bool {
+        agent.kind == .watcher || agent.watchedBy != nil || agent.monitors > 0
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button(action: select) {
+                HStack(spacing: 6) {
+                    if agent.kind != .watcher {
+                        PaneCat(kind: agent.kind, status: agent.status)
+                    }
+                    Text(kindName(agent.kind)).fontWeight(.semibold).foregroundStyle(DashboardTheme.terminalInk)
+                    if selected {
+                        Text("選択中").fontWeight(.semibold).foregroundStyle(DashboardTheme.sky)
+                    }
+                    Text(titleDetail)
+                        .foregroundStyle(DashboardTheme.terminalMuted)
+                        .lineLimit(1)
+                    Spacer(minLength: 0)
+                }
+                .font(.system(size: 12))
+                .lineLimit(1)
+                .padding(.horizontal, 11)
+                .frame(height: 31)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityValue(frameState.label)
+            .help(titleDetail)
+            .background {
+                (selected ? selectedHeading : paneHeader)
+                Canvas { context, size in
+                    var traces = Path()
+                    for y in stride(from: CGFloat(2), to: size.height, by: 4) {
+                        traces.move(to: CGPoint(x: 0, y: y))
+                        traces.addLine(to: CGPoint(x: size.width, y: y))
+                    }
+                    context.stroke(traces, with: .color(DashboardTheme.sky.opacity(0.07)), lineWidth: 1)
+                }
+                .allowsHitTesting(false)
+            }
+            if agent.kind != .watcher {
+                GeometryReader { geometry in
+                    UsageMeter(label: "ctx", value: agent.ctx, tint: DashboardTheme.sky)
+                        .frame(width: (geometry.size.width - 32) / 3)
+                        .frame(maxHeight: .infinity)
+                }
+                .padding(.horizontal, 10)
+                .frame(height: 24)
+                .background(DashboardTheme.surface)
+            }
+
+            GeometryReader { geometry in
+                let sections = refreshedSections ?? agent.sections
+                let height = geometry.size.height
+                VStack(alignment: .leading, spacing: 0) {
+                    let chat = sections == .empty
+                        ? PreviewTypography.lines(for: agent, refreshed: refreshedSections == nil ? nil : [])
+                        : sections.chat
+                    HStack(spacing: 0) {
+                        PaneTerminal(lines: chat, kind: agent.kind, muted: watched, select: select)
+                            .frame(maxHeight: .infinity)
+                            .accessibilityLabel("\(kindName(agent.kind)) のチャット")
+                        if agent.kind != .watcher {
+                            HStack(spacing: 6) {
+                                LimitLevelMeter(label: "5h", value: agent.fiveHour)
+                                LimitLevelMeter(label: "7d", value: agent.sevenDay)
+                            }
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 5)
+                            .frame(maxHeight: .infinity, alignment: .bottom)
+                            .background(DashboardTheme.surface)
+                            .overlay(alignment: .leading) {
+                                Rectangle().fill(panelBorder).frame(width: 1).allowsHitTesting(false)
+                            }
+                        }
+                    }
+
+                    if !sections.input.isEmpty {
+                        detail(sections.input, label: sections.isDialog ? "確認の選択肢" : "入力",
+                               limit: height * (sections.isDialog ? 0.48 : 0.32),
+                               accent: sections.isDialog ? DashboardTheme.pink : DashboardTheme.violet)
+                            .background(sections.isDialog ? paneHeader : selectedHeading)
+                            .overlay(alignment: .leading) {
+                                Rectangle().fill(sections.isDialog ? DashboardTheme.pink : DashboardTheme.violet)
+                                    .frame(width: 2)
+                                    .allowsHitTesting(false)
+                            }
+                    }
+
+                }
+            }
+        }
+        .background(panel)
+        .clipShape(RoundedRectangle(cornerRadius: 11))
+        .overlay {
+            let sections = refreshedSections ?? agent.sections
+            let done = sections.status.contains { PreviewTypography.tone(for: $0, kind: agent.kind) == .done }
+            if !reduceMotion && agent.kind != .watcher && (agent.status == .running || agent.status == .waiting) {
+                TimelineView(.animation(minimumInterval: 1.0 / 12)) { context in
+                    frameLight(time: context.date.timeIntervalSinceReferenceDate, done: done)
+                }
+                .allowsHitTesting(false)
+            } else {
+                frameLight(time: nil, done: done)
+                    .allowsHitTesting(false)
+            }
+        }
+        .overlay(alignment: .topTrailing) {
+            if !reduceMotion && frameOffset != 0 {
+                Capsule().fill(DashboardTheme.pink)
+                    .frame(width: 30, height: 2)
+                    .overlay {
+                        Capsule().fill(DashboardTheme.sky)
+                            .offset(x: frameOffset, y: -2)
+                    }
+                    .shadow(color: DashboardTheme.sky, radius: 3)
+                    .padding(.trailing, 18)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+        }
+        .onHover { hovering = $0 }
+        .onChange(of: agent.status) { _, _ in
+            if !reduceMotion { glitchTrigger += 1 }
+        }
+        .task(id: glitchTrigger) {
+            guard glitchTrigger > 0, !reduceMotion else { return }
+            frameOffset = 5
+            try? await Task.sleep(for: .milliseconds(55))
+            guard !Task.isCancelled else { return }
+            frameOffset = -4
+            try? await Task.sleep(for: .milliseconds(50))
+            if !Task.isCancelled { frameOffset = 0 }
+        }
+        .onChange(of: reduceMotion) { _, reduced in
+            if reduced { frameOffset = 0 }
+        }
+    }
+
+    private func frameLight(time: TimeInterval?, done: Bool) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 11)
+        let color = frameState.color
+        let pulse = agent.status == .waiting ? time.map { (sin($0 * 2.5) + 1) * 0.5 } ?? 1 : 1
+        let thickness: CGFloat = selected ? 2 : 1
+        return shape.strokeBorder(color.opacity(0.54 + 0.3 * pulse), lineWidth: thickness)
+            .shadow(color: color.opacity((selected || hovering ? 0.65 : 0.42) * pulse), radius: 5)
+            .overlay {
+                if agent.status == .running, let time {
+                    let angle = Angle.degrees(time.truncatingRemainder(dividingBy: 3) * 120)
+                    shape.strokeBorder(
+                        AngularGradient(colors: [.clear, .clear, DashboardTheme.sky, .clear],
+                                        center: .center, angle: angle),
+                        lineWidth: thickness + 0.5
+                    )
+                }
+            }
+            .overlay(alignment: .topTrailing) {
+                if done {
+                    Capsule().fill(DashboardTheme.mint)
+                        .frame(width: 14, height: 2)
+                        .shadow(color: DashboardTheme.mint, radius: 4)
+                        .padding(.trailing, 12)
+                }
+            }
+            .accessibilityHidden(true)
+    }
+
+    private func detail(_ lines: [String], label: String, limit: CGFloat, muted: Bool = false, accent: Color = DashboardTheme.terminalMuted) -> some View {
+        HStack(spacing: 0) {
+            Text(label == "確認の選択肢" ? "確認" : label)
+                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                .foregroundStyle(accent)
+                .shadow(color: accent.opacity(muted ? 0 : 0.42), radius: 4)
+                .frame(width: 34)
+                .accessibilityHidden(true)
+                .onTapGesture(perform: select)
+            PaneTerminal(lines: lines, kind: agent.kind, muted: muted || watched, followsBottom: false, select: select)
+        }
+            .frame(height: min(limit, CGFloat(lines.count) * PreviewTypography.lineHeight + 6))
+            .overlay(alignment: .top) {
+                Rectangle().fill(DashboardTheme.terminalMuted.opacity(0.2))
+                    .frame(height: 1)
+                    .allowsHitTesting(false)
+            }
+            .accessibilityLabel(label)
+    }
+
+    private var titleDetail: String {
+        let name = agent.surfaceTitle.isEmpty ? agent.surfaceRef : agent.surfaceTitle
+        let notes = watchNotes(agent)
+        return notes.isEmpty ? name : "\(notes) / \(name)"
+    }
+}
+
+private struct LimitLevelMeter: View {
+    let label: String
+    let value: Double?
+
+    private struct Peak: Equatable {
+        let level: Int
+        let expiry: ContinuousClock.Instant
+    }
+
+    @State private var peak: Peak?
+
+    private var percent: Double? { value.flatMap { $0.isFinite ? $0 : nil } }
+
+    private static func level(_ percent: Double) -> Int {
+        Int((min(100, max(0, percent)) / 5).rounded(.up))
+    }
+
+    var body: some View {
+        let active = percent.map(Self.level) ?? 0
+        let readout = percent.map { $0.formatted(.number.precision(.fractionLength(0...1))) + "%" } ?? "—"
+
+        VStack(spacing: 3) {
+            Text(label).foregroundStyle(DashboardTheme.muted)
+            Canvas { context, size in
+                let step = size.height / 20
+                let gap = min(1.4, step * 0.3)
+                for index in 0..<20 {
+                    let tint = segmentColor(index)
+                    let rect = Path(roundedRect: CGRect(x: 3, y: CGFloat(19 - index) * step,
+                                                        width: size.width - 6, height: step - gap),
+                                    cornerRadius: 1)
+                    if index < active {
+                        context.fill(rect, with: .color(tint))
+                    } else if percent != nil && peak?.level == index + 1 {
+                        context.stroke(rect, with: .color(tint), lineWidth: 1)
+                    } else {
+                        context.fill(rect, with: .color(tint.opacity(0.13)))
+                    }
+                }
+            }
+            .frame(maxHeight: 100)
+            Text(readout)
+                .foregroundStyle(DashboardTheme.terminalInk)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+        }
+        .frame(width: 34)
+        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(label)
+        .accessibilityValue(percent == nil ? "不明" : readout)
+        .onChange(of: percent) { old, new in
+            guard let new else {
+                peak = nil
+                return
+            }
+            let next = Self.level(new)
+            let prior = old.map(Self.level) ?? 0
+            if let peak, next >= peak.level {
+                self.peak = nil
+            }
+            if prior > next && prior >= (peak?.level ?? 0) {
+                peak = Peak(level: prior, expiry: ContinuousClock.now.advanced(by: .seconds(4)))
+            }
+        }
+        .task(id: peak) {
+            guard let held = peak else { return }
+            try? await ContinuousClock().sleep(until: held.expiry)
+            if !Task.isCancelled && peak == held { peak = nil }
+        }
+    }
+
+    private func segmentColor(_ index: Int) -> Color {
+        switch index {
+        case 18...: return DashboardTheme.color(0xFF626F)
+        case 14...: return DashboardTheme.color(0xFFD368)
+        default: return DashboardTheme.mint
+        }
+    }
+}
+
+struct PaneCat: View {
+    let kind: AgentKind
+    let status: AgentStatus
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    // Each row is one row of pixels: # body, + highlight, o feature, . transparent.
+    private static let running = [
+        """
+        ....................
+        .............#..#...
+        .............####...
+        ..##.........####...
+        .#..#.......##o###..
+        ....##..###########.
+        .....######++####...
+        ......#+########....
+        .......##...##......
+        ........##...###....
+        .........##...##....
+        ....................
+        ....................
+        """,
+        """
+        ....................
+        ....................
+        ..............#..#..
+        ..##..........####..
+        .#..#........##o##..
+        ....####..#########.
+        .......####++####...
+        .......#+########...
+        ......###......##...
+        .....###........##..
+        ....##............#.
+        ....................
+        ....................
+        """,
+        """
+        ....................
+        ...............#..#.
+        ...............####.
+        ..###..........####.
+        .#...##.......##o###
+        .......###########..
+        ......##+++######...
+        .....############...
+        ....##.........###..
+        ..###...........###.
+        ....................
+        ....................
+        ....................
+        """,
+        """
+        ....................
+        .............#..#...
+        .............####...
+        ...##........####...
+        ..#..#......##o###..
+        ......#############.
+        .......####++####...
+        .......##+#####.....
+        ........###.###.....
+        .......##.....##....
+        ......##.......##...
+        ....................
+        ....................
+        """,
+    ].map(makePixels)
+
+    private static let waiting = makePixels("""
+        ....................
+        ............#...#...
+        ............##.##...
+        ............#####...
+        ..##.......##+#+##..
+        .#..#......#o###o#..
+        ....##....####o####.
+        .....#######++###...
+        .......#########....
+        .......##....#.#....
+        .......##....#.#....
+        ......###...##.##...
+        ....................
+        """)
+
+    private static let resting = makePixels("""
+        ....................
+        .............#..#...
+        .............####...
+        ............######..
+        ............##o###..
+        ...........########.
+        .........####+####..
+        .......##++######...
+        ..##...##########...
+        .#..#..##########...
+        .#...############...
+        ..###..###########..
+        ....................
+        """)
+
+    private static func makePixels(_ drawing: String) -> (body: Path, highlights: Path, features: Path) {
+        var body = Path()
+        var highlights = Path()
+        var features = Path()
+        for (row, line) in drawing.split(separator: "\n").enumerated() {
+            for (column, pixel) in line.enumerated() {
+                let square = CGRect(x: column + 4, y: row + 5, width: 1, height: 1)
+                switch pixel {
+                case "#": body.addRect(square)
+                case "+": highlights.addRect(square)
+                case "o": features.addRect(square)
+                default: break
+                }
+            }
+        }
+        return (body, highlights, features)
+    }
+
+    var body: some View {
+        Group {
+            if status == .running && !reduceMotion {
+                TimelineView(.animation(minimumInterval: 1.0 / 12)) { context in
+                    let ticks = Int(context.date.timeIntervalSince1970 * 12)
+                    sprite(Self.running[ticks % Self.running.count])
+                }
+            } else if status == .running {
+                sprite(Self.running[2])
+            } else if status == .waiting {
+                sprite(Self.waiting)
+            } else {
+                sprite(Self.resting)
+            }
+        }
+        .frame(width: 28, height: 23)
+        .accessibilityHidden(true)
+    }
+
+    private func sprite(_ pixels: (body: Path, highlights: Path, features: Path)) -> some View {
+        let tint = kind == .claude ? DashboardTheme.violet : DashboardTheme.sky
+        return Canvas { context, _ in
+            context.fill(pixels.body, with: .color(tint), style: FillStyle(antialiased: false))
+            context.fill(pixels.highlights, with: .color(DashboardTheme.terminalInk), style: FillStyle(antialiased: false))
+            context.fill(pixels.features, with: .color(DashboardTheme.canvas), style: FillStyle(antialiased: false))
+        }
+    }
+}
+
+enum PreviewTypography {
+    enum Tone: Equatable {
+        case waiting, running, done, prompt, info
+    }
+
+    static let font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
+    static let lineHeight: CGFloat = 16
+    static let inset = NSSize(width: 7, height: 6)
+
+    private static let rules: [AgentKind: [(NSRegularExpression, Tone)]] = [
+        .claude: compile([
+            (#"Tab to amend\s*·\s*esc to cancel\s*$"#, .waiting),
+            (#"(?:[⏵▶]+.*?\b)?esc to cancel\s*$"#, .waiting),
+            (#"[✻✽✶✳✢·*]\s+\w+\s+for\s+\d.*?(?:·\s*done\s+\d{1,2}:\d{2}\b|$)"#, .done),
+            (#"[✻✽✶✳✢·*]\s+.+?…\s*\(\d+[hms]\b"#, .running),
+            (#"(?:[⏵▶]+.*?\b)?esc to interrupt\s*$"#, .running),
+            (#"❯(?:\s|$)"#, .prompt),
+            (#"(?:Opus|Sonnet|Haiku)(?:\s[^│]+)?\s*│\s*ctx\b"#, .info),
+        ]),
+        .codex: compile([
+            (#"Would you like to run the following command\?\s*$"#, .waiting),
+            (#"Press enter to confirm(?: or esc to cancel)?\s*$|esc to cancel\s*$"#, .waiting),
+            (#"[•▸◦─]\s+Worked for\s+\d"#, .done),
+            (#"[•▸]\s+(?:Running\s+\S|Working(?:…|\.{3}|\b))"#, .running),
+            (#"›(?:\s|$)"#, .prompt),
+            (#"(?:GPT-[\w.-]+|o\d[\w.-]*|Codex[\w.-]*)(?:\s[^·]+)?\s*·\s*(?:~?/)"#, .info),
+            (#"← for agents\s*·\s*\? for shortcuts\s*$"#, .info),
+        ]),
+    ]
+
+    static func requestedLines(for height: CGFloat) -> Int {
+        max(12, Int(max(0, height - 31 - 2 * inset.height) / lineHeight))
+    }
+
+    static func lines(for agent: Agent, refreshed: [String]? = nil) -> [String] {
+        if refreshed == nil && agent.status == .unknown { return ["画面を取得できませんでした"] }
+        let lines = refreshed ?? agent.screenTail
+        return lines.isEmpty ? ["画面に表示する内容がありません"] : lines
+    }
+
+    private static func compile(_ entries: [(String, Tone)]) -> [(NSRegularExpression, Tone)] {
+        entries.compactMap { pattern, tone in
+            (try? NSRegularExpression(pattern: pattern, options: .caseInsensitive)).map { ($0, tone) }
+        }
+    }
+
+    static func tone(for line: String, kind: AgentKind) -> Tone? {
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        let range = NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)
+        return rules[kind]?.first { pattern, _ in
+            pattern.firstMatch(in: trimmed, options: .anchored, range: range) != nil
+        }?.1
+    }
+
+    static func text(_ lines: [String], kind: AgentKind, muted: Bool) -> NSAttributedString {
+        let result = NSMutableAttributedString()
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.minimumLineHeight = lineHeight
+        paragraph.lineBreakMode = .byClipping
+        let bold = NSFont.monospacedSystemFont(ofSize: 12, weight: .semibold)
+        for (index, line) in lines.enumerated() {
+            let tone = tone(for: line, kind: kind)
+            let foreground: NSColor
+            switch tone {
+            case .waiting: foreground = rgb(0x192542)
+            case .running: foreground = rgb(0xABC8FF)
+            case .done: foreground = rgb(0x9DDFC9)
+            case .prompt: foreground = rgb(0xD3C5FF)
+            case .info: foreground = rgb(0xA5B9E0)
+            case nil: foreground = rgb(muted ? 0xA0ACC0 : 0xEDF3FF)
+            }
+            let value = line + (index == lines.count - 1 ? "" : "\n")
+            var attributes: [NSAttributedString.Key: Any] = [
+                .font: tone == .waiting || tone == .done || tone == .prompt ? bold : font,
+                .foregroundColor: foreground,
+                .paragraphStyle: paragraph,
+            ]
+            if tone == .waiting { attributes[.backgroundColor] = rgb(0xBCEAFF) }
+            result.append(NSAttributedString(string: value, attributes: attributes))
+        }
+        return result
+    }
+
+    private static func rgb(_ hex: UInt32) -> NSColor {
+        NSColor(srgbRed: Double((hex >> 16) & 255) / 255, green: Double((hex >> 8) & 255) / 255,
+                blue: Double(hex & 255) / 255, alpha: 1)
+    }
+}

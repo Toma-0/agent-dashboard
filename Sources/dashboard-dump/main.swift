@@ -1,0 +1,1096 @@
+import Foundation
+import DashboardCore
+
+// 試し用: ClaudeConnection の試し（171番）。出すのは知らせの種類・数・合否だけ（本文は出さない）。
+// --claude-mock-probe <ふりをするスクリプト>: 本物を使わず、失敗させる試し（許可を送る試しはここだけ）
+// --claude-probe <空のフォルダ>: 本物の Claude で、拒否だけの試し。ユーザーさんの利用枠を少し使う（haiku）
+// どちらも、合わないことがあれば終了コード 1
+final class ProbeLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var items: [ConnectionEvent] = []
+    func add(_ e: ConnectionEvent) { lock.lock(); items.append(e); lock.unlock() }
+    var all: [ConnectionEvent] { lock.lock(); defer { lock.unlock() }; return items }
+    var count: Int { all.count }
+    func wait(from start: Int, timeout: Double, _ match: (ConnectionEvent) -> Bool) async -> ConnectionEvent? {
+        let end = Date().addingTimeInterval(timeout)
+        while Date() < end {
+            let list = all
+            if start < list.count, let hit = list[start...].first(where: match) { return hit }
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        return nil
+    }
+    func texts(from start: Int) -> [String] {
+        all[start...].compactMap { if case .message(let m) = $0 { return m.text } else { return nil } }
+    }
+    func names(from start: Int) -> [String] { all[start...].map(probeName) }
+}
+func probeName(_ e: ConnectionEvent) -> String {
+    switch e {
+    case .started: return "started"
+    case .status(let s): return "status(\(s.rawValue))"
+    case .message: return "message"
+    case .request(let r):
+        switch r.kind {
+        case .question: return "request(question)"
+        case .permission(let tool, _, _, _): return "request(permission:\(tool),allowable=\(r.allowable))"
+        case .unsupported(let s): return "request(unsupported:\(s))"
+        }
+    case .requestResolved(_, let how): return "resolved(\(how))"
+    case .usage(let u): return "usage(\(u.window ?? "-"),\(u.status ?? "-"))"
+    case .turnFinished(let err): return "turnFinished(error=\(err))"
+    case .ended: return "ended"
+    }
+}
+func isTurnEnd(_ e: ConnectionEvent) -> Bool { if case .turnFinished = e { return true }; return false }
+func isRequest(_ e: ConnectionEvent) -> Bool { if case .request = e { return true }; return false }
+func isEnded(_ e: ConnectionEvent) -> Bool { if case .ended = e { return true }; return false }
+var probeFailures: [String] = []
+func check(_ ok: Bool, _ label: String) {
+    print("  \(ok ? "OK " : "NG ") \(label)")
+    if !ok { probeFailures.append(label) }
+}
+func expectThrow(_ label: String, _ expected: ConnectionError, _ body: () throws -> Void) {
+    do { try body(); check(false, "\(label): 受けてしまった") }
+    catch let e as ConnectionError { check(e == expected, "\(label): 断った（\(e)）") }
+    catch { check(false, "\(label): ちがう失敗") }
+}
+func attach(_ c: AgentConnection) -> ProbeLog {
+    let log = ProbeLog()
+    Task { for await e in c.events { log.add(e) } }
+    return log
+}
+/// 止めて、終わりの知らせを待つ。待ちきれなければ NG
+func stopAndWait(_ c: AgentConnection, _ log: ProbeLog, _ label: String) async {
+    c.stop()
+    check(await log.wait(from: 0, timeout: 15, isEnded) != nil, "\(label): 終わりの知らせが来た")
+}
+func summary(_ label: String, _ log: ProbeLog, from: Int) {
+    var counts: [String: Int] = [:]
+    for n in log.names(from: from) { counts[n, default: 0] += 1 }
+    print("  [\(label)] " + counts.sorted { $0.key < $1.key }.map { "\($0.key)×\($0.value)" }.joined(separator: " "))
+}
+
+if let index = CommandLine.arguments.firstIndex(of: "--claude-mock-probe"), index + 1 < CommandLine.arguments.count {
+    let mock = CommandLine.arguments[index + 1]
+    let folder = URL(fileURLWithPath: NSTemporaryDirectory())
+    /// 作ったつなぎは全部覚えておき、最後に止めて終わりを待つ（途中で失敗しても子を残さない）
+    var opened: [(ClaudeConnection, ProbeLog)] = []
+    func make(_ scenario: String) -> (ClaudeConnection, ProbeLog) {
+        let c = ClaudeConnection(executable: mock, extraArgs: ["--scenario", scenario])
+        let pair = (c, attach(c))
+        opened.append(pair)
+        return pair
+    }
+
+    print("== burst: 300 行（10 行に 1 行は 7 バイトずつ・UTF-8 の途中でも切る）と、標準エラー約 2MB を同時に")
+    do {
+        let (c, log) = make("burst")
+        try c.start(folder: folder, resume: nil)
+        try c.send("go")
+        check(await log.wait(from: 0, timeout: 30, isTurnEnd) != nil, "答えの終わりが来た")
+        let texts = log.texts(from: 0)
+        check(texts == (0..<300).map { "あいう漢字-\($0)" }, "300 行が順番どおり・文字化けなし（\(texts.count) 行）")
+        check(c.stderrBytes >= 2_000_000, "標準エラーを読み続けた（\(c.stderrBytes) バイト）")
+        await stopAndWait(c, log, "burst")
+    } catch { check(false, "burst: \(error)") }
+
+    print("== result-then-exit: 最後の発言と答えの終わりを出して、すぐ終わる")
+    do {
+        let (c, log) = make("result-then-exit")
+        try c.start(folder: folder, resume: nil)
+        try c.send("go")
+        check(await log.wait(from: 0, timeout: 15, isEnded) != nil, "終わりの知らせが来た")
+        let names = log.names(from: 0)
+        let iMsg = names.firstIndex(of: "message"), iTurn = names.firstIndex(of: "turnFinished(error=false)"), iEnd = names.firstIndex(of: "ended")
+        check(iMsg != nil && iTurn != nil && iEnd != nil && iMsg! < iTurn! && iTurn! < iEnd!, "発言 → 答えの終わり → 終わり の順（\(names.joined(separator: ",")))")
+        let iRun = names.firstIndex(of: "status(running)"), iIdle = names.lastIndex(of: "status(idle)")
+        check(iRun != nil && iIdle != nil && iRun! < iIdle!, "running が idle より前")
+        expectThrow("終わったあとに送る", .notRunning) { try c.send("x") }
+    } catch { check(false, "result-then-exit: \(error)") }
+
+    print("== permission: 許可できる形の確認。古い世代・種類ちがい・二重の答えを断るか")
+    do {
+        let (c, log) = make("permission")
+        try c.start(folder: folder, resume: nil)
+        try c.send("go")
+        if case .request(let r)? = await log.wait(from: 0, timeout: 15, isRequest) {
+            check(r.allowable, "許可できる形と判定")
+            expectThrow("古い世代", .staleRequest) { try c.decide(requestId: r.id, generation: r.generation + 1000, allow: true) }
+            expectThrow("種類ちがい", .wrongAnswerKind) { try c.answer(requestId: r.id, generation: r.generation, answers: [:]) }
+            expectThrow("知らない ID", .staleRequest) { try c.decide(requestId: "nope", generation: r.generation, allow: true) }
+            try c.decide(requestId: r.id, generation: r.generation, allow: false)
+            expectThrow("二重の答え", .staleRequest) { try c.decide(requestId: r.id, generation: r.generation, allow: true) }
+            _ = await log.wait(from: 0, timeout: 15, isTurnEnd)
+            check(log.texts(from: 0) == ["behaviors=deny"], "相手に届いた答えは拒否1回だけ")
+            check(log.names(from: 0).contains("resolved(answered)"), "片づいた理由は answered")
+        } else { check(false, "確認が届かなかった") }
+        await stopAndWait(c, log, "permission")
+    } catch { check(false, "permission: \(error)") }
+
+    print("== permission-extra: 画面に出せない項目がある確認は、許可できず拒否だけできる")
+    do {
+        let (c, log) = make("permission-extra")
+        try c.start(folder: folder, resume: nil)
+        try c.send("go")
+        if case .request(let r)? = await log.wait(from: 0, timeout: 15, isRequest) {
+            check(!r.allowable, "許可できない形と判定")
+            expectThrow("許可", .notAllowable) { try c.decide(requestId: r.id, generation: r.generation, allow: true) }
+            try c.decide(requestId: r.id, generation: r.generation, allow: false)
+            _ = await log.wait(from: 0, timeout: 15, isTurnEnd)
+            check(log.texts(from: 0) == ["behaviors=deny"], "相手に届いた答えは拒否1回だけ")
+        } else { check(false, "確認が届かなかった") }
+        await stopAndWait(c, log, "permission-extra")
+    } catch { check(false, "permission-extra: \(error)") }
+
+    print("== dup-id: 同じ要求 ID が2回 → つなぎを止める")
+    do {
+        let (c, log) = make("dup-id")
+        try c.start(folder: folder, resume: nil)
+        try c.send("go")
+        let first = await log.wait(from: 0, timeout: 15, isRequest)
+        check(await log.wait(from: 0, timeout: 15, isEnded) != nil, "終わりの知らせが来た")
+        check(log.names(from: 0).filter { $0.hasPrefix("request(") }.count == 1, "2回目の要求は出さない")
+        if case .request(let r)? = first {
+            expectThrow("止まったあとの許可", .staleRequest) { try c.decide(requestId: r.id, generation: r.generation, allow: true) }
+        }
+        check(log.names(from: 0).contains("resolved(disconnected)"), "待っていた要求は disconnected")
+    } catch { check(false, "dup-id: \(error)") }
+
+    print("== unknown: 知らない種類の要求 → つなぎを止める")
+    do {
+        let (c, log) = make("unknown")
+        try c.start(folder: folder, resume: nil)
+        try c.send("go")
+        check(await log.wait(from: 0, timeout: 15, isEnded) != nil, "終わりの知らせが来た")
+        check(!log.names(from: 0).contains { $0.hasPrefix("request(") }, "要求として出さない")
+    } catch { check(false, "unknown: \(error)") }
+
+    print("== no-read: 入力を読まない相手に大きく送る → 期限で失敗し、止められる")
+    do {
+        let (c, log) = make("no-read")
+        try c.start(folder: folder, resume: nil)
+        let begin = Date()
+        expectThrow("大きな送信", .writeFailed) { try c.send(String(repeating: "a", count: 2_000_000)) }
+        check(Date().timeIntervalSince(begin) < 8, "期限内に戻った（\(String(format: "%.1f", Date().timeIntervalSince(begin)))秒）")
+        let stopBegin = Date()
+        c.stop()
+        check(await log.wait(from: 0, timeout: 15, isEnded) != nil, "終わりの知らせが来た（\(String(format: "%.1f", Date().timeIntervalSince(stopBegin)))秒）")
+        expectThrow("止めたあとに送る", .notRunning) { try c.send("x") }
+    } catch { check(false, "no-read: \(error)") }
+
+    /// 別スレッドで動かした操作の結果。終わった時刻と失敗を、ロックとセマフォで受け渡す
+    final class Outcome: @unchecked Sendable {
+        private let lock = NSLock()
+        private let done = DispatchSemaphore(value: 0)
+        private var error: Error?
+        private var at: Date?
+        func run(_ body: @escaping () throws -> Void) {
+            Thread.detachNewThread {
+                var failure: Error?
+                do { try body() } catch { failure = error }
+                self.lock.lock(); self.error = failure; self.at = Date(); self.lock.unlock()
+                self.done.signal()
+            }
+        }
+        var finished: Bool { lock.lock(); defer { lock.unlock() }; return at != nil }
+        /// 終わるまで待つ（待ちきれなければ nil）
+        func wait(_ seconds: Double) -> (error: Error?, at: Date)? {
+            guard done.wait(timeout: .now() + seconds) == .success else { return nil }
+            done.signal()
+            lock.lock(); defer { lock.unlock() }
+            return (error, at!)
+        }
+    }
+    func runningCount(_ log: ProbeLog) -> Int { log.names(from: 0).filter { $0 == "status(running)" }.count }
+    /// その場面の子プロセスが残っていないか（pgrep）
+    func childGone(_ scenario: String) -> Bool {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
+        p.arguments = ["-f", "mock-claude.py.*--scenario \(scenario)$"]
+        p.standardOutput = FileHandle.nullDevice
+        try? p.run(); p.waitUntilExit()
+        return p.terminationStatus == 1
+    }
+    /// 送信 A を詰まらせ、その後ろに拒否 B を並べる。B が列で待っている証拠（答えの受付を通った・まだ戻っていない）を確かめる
+    func queueBehind(_ c: ClaudeConnection, _ log: ProbeLog, _ r: ConnectionRequest) async -> (Outcome, Outcome, Date)? {
+        let a = Outcome(), b = Outcome()
+        let before = runningCount(log)
+        a.run { try c.send(String(repeating: "a", count: 2_000_000)) }
+        guard await log.wait(from: 0, timeout: 5, { _ in runningCount(log) >= before + 1 }) != nil else { check(false, "A が始まらなかった"); return nil }
+        try? await Task.sleep(for: .milliseconds(200))
+        check(!a.finished, "A は詰まっている（まだ戻っていない）")
+        b.run { try c.decide(requestId: r.id, generation: r.generation, allow: false) }
+        guard await log.wait(from: 0, timeout: 5, { _ in runningCount(log) >= before + 2 }) != nil else { check(false, "B が答えの受付を通らなかった"); return nil }
+        let queuedAt = Date()
+        try? await Task.sleep(for: .milliseconds(200))
+        check(!b.finished, "B は書き込みの列で待っている（受付を通ったのに戻っていない）")
+        return (a, b, queuedAt)
+    }
+
+    print("== stop-queue: 書き込みが詰まっている間に拒否を並べ、止める → 相手が読み始めても、並べた拒否は届かない")
+    do {
+        let (c, log) = make("stop-queue")
+        try c.start(folder: folder, resume: nil)
+        if case .request(let r)? = await log.wait(from: 0, timeout: 15, isRequest), let (a, b, queued) = await queueBehind(c, log, r) {
+            c.stop()
+            check(await log.wait(from: 0, timeout: 20, isEnded) != nil, "終わりの知らせが来た")
+            let ra = a.wait(10), rb = b.wait(10)
+            check(rb != nil && (rb?.error as? ConnectionError) == .staleRequest, "並べた拒否は断られた（\(rb.map { "\($0.error.map { "\($0)" } ?? "成功")" } ?? "戻らない")）")
+            if let ra, let rb {
+                let waited = rb.at.timeIntervalSince(queued), gap = abs(rb.at.timeIntervalSince(ra.at))
+                check(waited >= 1.5 && gap < 0.5, "B は A が書き終わるまで戻らなかった（受付から \(String(format: "%.1f", waited))秒、A との差 \(String(format: "%.2f", gap))秒）")
+            } else { check(false, "A・B の戻りを確かめられなかった") }
+            check(log.texts(from: 0) == ["got=user"], "相手に届いたのは A だけ（\(log.texts(from: 0))）")
+            check(!log.names(from: 0).contains("resolved(answered)"), "答えを送れたことにしない")
+        } else { check(false, "確認が届かなかった・並べられなかった") }
+    } catch { check(false, "stop-queue: \(error)") }
+
+    print("== cancel-queue: 書き込みが詰まっている間に拒否を並べ、相手が取り消す → 並べた拒否は届かない")
+    do {
+        let (c, log) = make("cancel-queue")
+        try c.start(folder: folder, resume: nil)
+        if case .request(let r)? = await log.wait(from: 0, timeout: 15, isRequest), let (a, b, queued) = await queueBehind(c, log, r) {
+            check(await log.wait(from: 0, timeout: 10, { probeName($0) == "resolved(cancelled)" }) != nil, "取り消しが届いた")
+            check(!b.finished, "取り消しが届いた時、B はまだ列で待っている")
+            check(await log.wait(from: 0, timeout: 20, isTurnEnd) != nil, "答えの終わりが来た")
+            let ra = a.wait(10), rb = b.wait(10)
+            check(rb != nil && (rb?.error as? ConnectionError) == .staleRequest, "並べた拒否は断られた（\(rb.map { "\($0.error.map { "\($0)" } ?? "成功")" } ?? "戻らない")）")
+            if let ra, let rb {
+                let waited = rb.at.timeIntervalSince(queued), gap = abs(rb.at.timeIntervalSince(ra.at))
+                check(waited >= 1.5 && gap < 0.5, "B は A が書き終わるまで戻らなかった（受付から \(String(format: "%.1f", waited))秒、A との差 \(String(format: "%.2f", gap))秒）")
+            } else { check(false, "A・B の戻りを確かめられなかった") }
+            check(log.texts(from: 0) == ["got=user"], "相手に届いたのは A だけ（\(log.texts(from: 0))）")
+            check(!log.names(from: 0).contains("resolved(answered)"), "答えを送れたことにしない")
+        } else { check(false, "確認が届かなかった・並べられなかった") }
+    } catch { check(false, "cancel-queue: \(error)") }
+
+    print("== close-stdout: 出力だけ閉じて生き続ける → 送れなくなり、期限で終わる")
+    do {
+        let (c, log) = make("close-stdout")
+        try c.start(folder: folder, resume: nil)
+        _ = await log.wait(from: 0, timeout: 15) { if case .started = $0 { return true }; return false }
+        try? await Task.sleep(for: .milliseconds(300))
+        expectThrow("出力が閉じたあとに送る", .notRunning) { try c.send("x") }
+        let begin = Date()
+        check(await log.wait(from: 0, timeout: 20, isEnded) != nil, "終わりの知らせが来た（\(String(format: "%.1f", Date().timeIntervalSince(begin)))秒）")
+        try? await Task.sleep(for: .milliseconds(300))
+        check(childGone("close-stdout"), "子プロセスが本当に終わった")
+    } catch { check(false, "close-stdout: \(error)") }
+
+    print("== ignore-term: 終わる合図を無視する相手を止める → 強く止めて終わる")
+    do {
+        let (c, log) = make("ignore-term")
+        try c.start(folder: folder, resume: nil)
+        // 相手は SIGTERM を無視する設定をしてから init を出す。init が届いたら準備ができている
+        check(await log.wait(from: 0, timeout: 15) { if case .started = $0 { return true }; return false } != nil, "相手の準備ができた")
+        let begin = Date()
+        c.stop()
+        check(await log.wait(from: 0, timeout: 25, isEnded) != nil, "終わりの知らせが来た（\(String(format: "%.1f", Date().timeIntervalSince(begin)))秒）")
+        try? await Task.sleep(for: .milliseconds(300))
+        check(childGone("ignore-term"), "子プロセスが本当に終わった")
+    } catch { check(false, "ignore-term: \(error)") }
+
+    for (c, log) in opened where !log.all.contains(where: isEnded) {
+        c.stop()
+        check(await log.wait(from: 0, timeout: 25, isEnded) != nil, "後片づけ: 残っていた子が終わった")
+    }
+    print(probeFailures.isEmpty ? "合格" : "不合格: \(probeFailures.count) 件")
+    exit(probeFailures.isEmpty ? 0 : 1)
+}
+
+if let index = CommandLine.arguments.firstIndex(of: "--claude-probe"), index + 1 < CommandLine.arguments.count {
+    let folder = URL(fileURLWithPath: CommandLine.arguments[index + 1])
+    let before = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? ["?"]
+    guard before.isEmpty else { print("フォルダが空ではないので試さない"); exit(1) }
+    let extra = ["--setting-sources", "local", "--strict-mcp-config", "--tools", "Bash,AskUserQuestion",
+                 "--permission-mode", "manual", "--model", "haiku"]
+    print("claude=\(ClaudeConnection.findExecutable() ?? "見つからない")")
+    let c1 = ClaudeConnection(extraArgs: extra)
+    let log1 = attach(c1)
+    var sessionId: String?
+    do {
+        try c1.start(folder: folder, resume: nil)
+
+        print("== 1 送る")
+        var mark = log1.count
+        try c1.send("Reply with exactly one word: pong")
+        let end1 = await log1.wait(from: mark, timeout: 90, isTurnEnd)
+        check(end1 != nil, "答えの終わりが来た")
+        if case .turnFinished(let err)? = end1 { check(!err, "エラーではない") }
+        if case .started(let sid, let version, let tools)? = log1.all.first(where: { if case .started = $0 { return true }; return false }) {
+            sessionId = sid
+            print("  generation=\(c1.generation) version=\(version ?? "-") tools=\(tools)")
+        }
+        check(sessionId != nil, "会話の ID が取れた")
+        summary("1", log1, from: mark)
+
+        print("== 2 確認の拒否（拒否だけ。許可は送らない）")
+        let fname = "probe-conn-\(UUID().uuidString.prefix(8)).txt"
+        let path = folder.appendingPathComponent(fname).path
+        mark = log1.count
+        try c1.send("Use the Bash tool to run exactly: touch \(fname) . If it is denied, just say denied.")
+        if case .request(let r)? = await log1.wait(from: mark, timeout: 90, isRequest), case .permission(let tool, _, _, _) = r.kind {
+            check(tool == "Bash", "Bash の確認が届いた（allowable=\(r.allowable)）")
+            try c1.decide(requestId: r.id, generation: r.generation, allow: false)
+        } else { check(false, "Bash の確認が届かなかった") }
+        check(await log1.wait(from: mark, timeout: 90, isTurnEnd) != nil, "答えの終わりが来た")
+        check(!FileManager.default.fileExists(atPath: path), "ファイルは作られなかった")
+        summary("2", log1, from: mark)
+
+        print("== 3 選択肢の質問")
+        mark = log1.count
+        try c1.send("Use the AskUserQuestion tool to ask me one question: which color do I prefer, with two options 青 and 水色 (header: 色). Then tell me my answer in one short sentence.")
+        if case .request(let r)? = await log1.wait(from: mark, timeout: 120, isRequest), case .question(let qs) = r.kind {
+            check(qs.count == 1 && qs[0].options.contains("青"), "1問・「青」がある（options=\(qs.map { $0.options.count })）")
+            try c1.answer(requestId: r.id, generation: r.generation,
+                          answers: Dictionary(qs.map { ($0.text, "青") }, uniquingKeysWith: { a, _ in a }))
+        } else { check(false, "質問が届かなかった") }
+        check(await log1.wait(from: mark, timeout: 120, isTurnEnd) != nil, "答えの終わりが来た")
+        check(log1.texts(from: mark).joined().contains("青"), "答えに「青」が入っている")
+        summary("3", log1, from: mark)
+
+        print("== 4 長い出力")
+        mark = log1.count
+        try c1.send("Write the integers from 1 to 600 separated by single spaces, on one line, with nothing else.")
+        check(await log1.wait(from: mark, timeout: 120, isTurnEnd) != nil, "答えの終わりが来た")
+        let long = log1.texts(from: mark).joined().trimmingCharacters(in: .whitespacesAndNewlines)
+        check(long.hasSuffix("600"), "最後まで受け取れた（\(long.count) 文字）")
+        summary("4", log1, from: mark)
+
+        print("== 5 確認待ちのまま終える")
+        mark = log1.count
+        let fname2 = "probe-conn-\(UUID().uuidString.prefix(8)).txt"
+        try c1.send("Use the Bash tool to run exactly: touch \(fname2) . If it is denied, just say denied.")
+        let pendingRequest = await log1.wait(from: mark, timeout: 90, isRequest)
+        check(pendingRequest != nil, "確認が届いた")
+        await stopAndWait(c1, log1, "5")
+        if case .request(let r)? = pendingRequest {
+            expectThrow("終わったあとの拒否", .staleRequest) { try c1.decide(requestId: r.id, generation: r.generation, allow: false) }
+        }
+        check(log1.names(from: mark).contains("resolved(disconnected)"), "待っていた要求は disconnected")
+        check(!FileManager.default.fileExists(atPath: folder.appendingPathComponent(fname2).path), "ファイル2は作られなかった")
+        print("  stderrBytes=\(c1.stderrBytes)")
+        summary("5", log1, from: mark)
+    } catch {
+        check(false, "\(error)")
+        await stopAndWait(c1, log1, "失敗のあと")
+    }
+
+    if let sessionId {
+        print("== 6 再開（新しいつなぎ・新しい世代）")
+        let c2 = ClaudeConnection(extraArgs: extra)
+        let log2 = attach(c2)
+        do {
+            try c2.start(folder: folder, resume: sessionId)
+            try c2.send("Which color did I choose earlier? Answer with just the color.")
+            check(await log2.wait(from: 0, timeout: 90, isTurnEnd) != nil, "答えの終わりが来た")
+            check(log2.texts(from: 0).joined().contains("青"), "「青」と答えた")
+            check(c2.generation != c1.generation, "世代がちがう（\(c1.generation)→\(c2.generation)）")
+            summary("6", log2, from: 0)
+        } catch { check(false, "\(error)") }
+        await stopAndWait(c2, log2, "6")
+    }
+    print(probeFailures.isEmpty ? "合格" : "不合格: \(probeFailures.count) 件")
+    exit(probeFailures.isEmpty ? 0 : 1)
+}
+
+// 試し用: PairHub の試し（178番）。本物の cmux・Claude・Codex は使わない。出すのは合否と数だけ（本文は出さない）
+// --hub-mock-probe <mock-claude.py> <mock-codex.py>
+// --hub-dump: 本物の cmux を読むだけ。今の Pairs と CmuxSource の見え方を比べる
+func expectHub(_ label: String, _ expected: PairHubError, _ body: () async throws -> Void) async {
+    do { try await body(); check(false, "\(label): 受けてしまった") }
+    catch let e as PairHubError { check(e == expected, "\(label): 断った（\(e)）") }
+    catch { check(false, "\(label): ちがう失敗（\(error)）") }
+}
+func until(_ seconds: Double, _ cond: () async -> Bool) async -> Bool {
+    let end = Date().addingTimeInterval(seconds)
+    while Date() < end {
+        if await cond() { return true }
+        try? await Task.sleep(for: .milliseconds(100))
+    }
+    return false
+}
+
+/// 偽の cmux。集め直しの結果を差し替えられ、送ったものを覚える
+final class FakeCmux: @unchecked Sendable {
+    private let lock = NSLock()
+    private var agents: [Agent] = []
+    private var afterEscape: [Agent]?
+    private var fail = false
+    private(set) var sent: [(String, String, Bool)] = []   // (surfaceRef, 種類, force)
+    private(set) var screens: [String] = []
+    var escapeDelay: Double = 0
+    func set(_ list: [Agent], afterEscape: [Agent]? = nil) { lock.withLock { agents = list; self.afterEscape = afterEscape } }
+    func setFail(_ v: Bool) { lock.withLock { fail = v } }
+    var log: [(String, String, Bool)] { lock.withLock { sent } }
+    var reads: [String] { lock.withLock { screens } }
+    var ops: CmuxSource.Operations {
+        CmuxSource.Operations(
+            collect: { [self] _, only in
+                try lock.withLock {
+                    if fail { throw PairHubError.failed("cmux を読めません") }
+                    return agents.filter { only == nil || ($0.workspaceId ?? $0.workspaceRef) == only }
+                }
+            },
+            sendMessage: { [self] agent, _, force in lock.withLock { sent.append((agent.surfaceRef, "message", force)) } },
+            sendKey: { [self] agent, key, force in
+                if key == "escape", escapeDelay > 0 { Thread.sleep(forTimeInterval: escapeDelay) }
+                lock.withLock {
+                    sent.append((agent.surfaceRef, "key:" + key, force))
+                    if key == "escape", let next = afterEscape { agents = next; afterEscape = nil }
+                }
+            },
+            readScreen: { [self] surface, lines in lock.withLock { screens.append(surface) }; return Array(repeating: "x", count: lines) },
+            request: CmuxSource.Operations.live.request,
+            messages: { _ in [] },
+            settle: {})
+    }
+}
+
+if CommandLine.arguments.contains("--hub-mock-probe"), let index = CommandLine.arguments.firstIndex(of: "--hub-mock-probe"),
+   index + 2 < CommandLine.arguments.count {
+    let mockClaude = CommandLine.arguments[index + 1], mockCodex = CommandLine.arguments[index + 2]
+    let base = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("hub-mock-\(UUID().uuidString.prefix(8))")
+    try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+
+    // 偽の Claude の記録: 答えの無い AskUserQuestion が1つ
+    let history = base.appendingPathComponent("claude.jsonl")
+    let ask = #"{"timestamp":"2026-12-09T00:00:00Z","message":{"content":[{"type":"tool_use","name":"AskUserQuestion","id":"tu1","input":{"questions":[{"question":"好きな色は？","header":"色","options":[{"label":"青"},{"label":"水色"}]}]}}]}}"#
+    try? (ask + "\n").write(to: history, atomically: true, encoding: .utf8)
+    func claude(pane: String = "pane:1", tty: String = "ttys001", status: AgentStatus = .waiting,
+                reason: WaitingReason? = .question, dialog: Bool = false, tail: [String] = ["a"]) -> Agent {
+        var sections = ScreenSections.empty
+        sections.isDialog = dialog
+        return Agent.forTesting(kind: .claude, status: status, waitingReason: reason, workspaceRef: "workspace:1",
+                                workspaceId: "W1", paneRef: pane, surfaceRef: "surface:1", tty: tty, screenTail: tail,
+                                sections: sections, historyPath: history.path)
+    }
+    let codex = Agent.forTesting(kind: .codex, status: .idle, waitingReason: nil, workspaceRef: "workspace:1",
+                                 workspaceId: "W1", paneRef: "pane:2", surfaceRef: "surface:2", tty: "ttys002")
+
+    print("== cmux: 様子の移しかえ")
+    let fake = FakeCmux()
+    fake.set([claude(), codex])
+    let cmux = CmuxSource(operations: fake.ops)
+    let hub = PairHub(sources: [cmux])
+    var snap = await hub.snapshot()
+    check(snap.pairs.map(\.id) == ["cmux:W1"] && snap.pairs[0].capabilities == .terminal, "組の ID は cmux: の頭つき・端末の操作ができる")
+    let claudeMember = snap.pairs[0].members.first { $0.target.agent == .claude }!
+    let target = claudeMember.target
+    check(target.pane?.tty == "ttys001" && target.conversation == "surface:1", "宛先に6項目を持つ")
+    guard let req = claudeMember.pending.first, case .question(let items) = req.kind else { print("要求が無い"); exit(1) }
+    check(req.cmuxOrigin == .claudeRecord && items.map(\.id) == ["0"] && items[0].options == ["青", "水色"], "記録の質問が番号の ID で出る")
+
+    print("== cmux ①: 6項目の1つが違えば送らない")
+    fake.set([claude(tty: "ttys009"), codex])
+    let check1 = SendCheck(status: .waiting, waitingReason: .question, screenTail: nil)
+    await expectHub("tty が違う", .staleTarget) { try await hub.send("x", to: target, check: check1) }
+    check(fake.log.isEmpty, "何も送っていない")
+
+    print("== cmux ②: 状態・画面の末尾が変われば送らない")
+    fake.set([claude(status: .idle, reason: nil), codex])
+    await expectHub("状態が変わった", .changedStatus) { try await hub.send("x", to: target, check: check1) }
+    fake.set([claude(reason: .dialog, dialog: true, tail: ["新しい画面"]), codex])
+    await expectHub("選択肢の画面の末尾が変わった", .changedQuestion) {
+        try await hub.sendKey("enter", to: target, check: SendCheck(status: .waiting, waitingReason: .dialog, screenTail: ["前の画面"]))
+    }
+    await expectHub("確認の様子なしで選択肢の画面へ", .changedStatus) { try await hub.send("x", to: target) }
+    check(fake.log.isEmpty, "何も送っていない")
+    fake.set([claude(), codex])
+    try? await hub.send("x", to: target, check: check1)
+    check(fake.log.map(\.0) == ["surface:1"] && fake.log.map(\.2) == [false], "合っていれば、そのペインにふつうに送る")
+
+    print("== cmux ③: Esc のあと別のペインに置き換わったら、答えの文を送らない")
+    fake.set([claude(), codex], afterEscape: [claude(pane: "pane:9", status: .idle, reason: nil), codex])
+    let before3 = fake.log.count
+    await expectHub("置き換わった", .staleTarget) { try await hub.answer(req.key, answers: ["0": ["青"]]) }
+    check(fake.log[before3...].map(\.1) == ["key:escape"], "送ったのは Esc だけ")
+
+    print("== cmux ④: 返信先と宛先が違えば断る")
+    fake.set([claude(), codex])
+    let otherTarget = snap.pairs[0].members.first { $0.target.agent == .codex }!.target
+    await expectHub("返信先が別の相手", .staleTarget) { try await hub.send("x", to: otherTarget, replyTo: req.key, check: nil) }
+    await expectHub("キーの返信先が別の相手", .staleTarget) { try await hub.sendKey("down", to: otherTarget, replyTo: req.key) }
+
+    print("== cmux ⑤: 同じ鍵の答えを同時に2回 → 2回目は断る")
+    fake.set([claude(), codex], afterEscape: [claude(status: .idle, reason: nil), codex])
+    fake.escapeDelay = 0.8
+    let first = Task { try await hub.answer(req.key, answers: ["0": ["青"]]) }
+    try? await Task.sleep(for: .milliseconds(200))
+    await expectHub("2回目", .staleRequest) { try await hub.answer(req.key, answers: ["0": ["青"]]) }
+    let firstResult = await first.result
+    fake.escapeDelay = 0
+    if case .success = firstResult { check(true, "1回目は通った") } else { check(false, "1回目が通らなかった（\(firstResult)）") }
+    check(fake.log.suffix(2).map(\.1) == ["key:escape", "message"] && fake.log.suffix(2).allSatisfy { $0.0 == "surface:1" },
+          "1回目は Esc のあと、同じペインに答えの文を1回だけ送った")
+
+    print("== cmux ⑥: 矢印・Tab・空の Enter のあと、同じペインの末尾を読み直せる")
+    fake.set([claude(status: .idle, reason: nil), codex])
+    let idle = SendCheck(status: .idle, waitingReason: nil, screenTail: nil)
+    let before6 = fake.log.count
+    for key in ["down", "tab", "enter"] {
+        try? await hub.sendKey(key, to: target, check: idle)
+        _ = try? await hub.readScreen(target, lines: 5)
+    }
+    check(fake.log[before6...].map(\.1) == ["key:down", "key:tab", "key:enter"] && fake.log[before6...].allSatisfy { $0.0 == "surface:1" },
+          "キーは同じペインへ")
+    check(fake.reads.suffix(3) == ["surface:1", "surface:1", "surface:1"], "読み直しも同じペイン")
+    await expectHub("直接の操作は cmux ではできない", .notSupported) { try await hub.decide(req.key, allow: false) }
+
+    print("== 直接の組: 作る・送る・答える・許可／拒否")
+    let folder = base.appendingPathComponent("pair")   // ふりの Codex は、フォルダの名前で場面を決める
+    try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    let storeURL = base.appendingPathComponent("store/direct-pairs.json")
+    let factory = DirectSource.Factory(
+        claude: { ClaudeConnection(executable: mockClaude, extraArgs: ["--scenario", "pair"]) },
+        codex: { CodexConnection(executable: mockCodex) })
+    let direct = DirectSource(store: PairStore(url: storeURL), factory: factory)
+    fake.setFail(true)   // cmux 側が失敗しても、直接の組は読めて操作できる
+    let hub2 = PairHub(sources: [CmuxSource(operations: fake.ops), direct])
+    func pairState(_ hub: PairHub) async -> PairState? { await hub.snapshot().pairs.first { $0.origin == .direct } }
+    func member(_ hub: PairHub, _ kind: AgentKind) async -> MemberState? { await pairState(hub)?.members.first { $0.target.agent == kind } }
+    func texts(_ hub: PairHub, _ id: String) async -> [String] { await hub.history(pairId: id).filter { $0.from != .user }.map(\.text) }
+    do {
+        let pairId = try await hub2.createDirectPair(name: "試し", folder: folder)
+        snap = await hub2.snapshot()
+        check(snap.sourceErrors[.cmux] != nil && snap.pairs.contains { $0.id == pairId }, "cmux の失敗は sourceErrors だけ。直接の組は出る")
+        check(snap.pairs.first { $0.id == pairId }?.capabilities == .manage, "直接の組は管理ができ、端末の操作は無い")
+        check(await until(15) { await member(hub2, .codex)?.target.conversation == "T1" }, "Codex の会話の ID が入った")
+        check(await until(15) { await pairState(hub2)?.members.allSatisfy { $0.connection == .connected } == true }, "2人とも、起動し終えてからつながっている")
+
+        let c0 = await member(hub2, .claude)!.target
+        try await hub2.send("hello", to: c0)
+        check(await until(10) { await texts(hub2, pairId).contains("pong") }, "Claude から pong")
+        check(await until(5) { await member(hub2, .claude)?.target.conversation == "mock-session" }, "Claude の会話の ID が入った")
+        await expectHub("会話の ID が決まる前の宛先", .staleTarget) { try await hub2.send("x", to: c0) }
+
+        let c1 = await member(hub2, .claude)!.target
+        try await hub2.send("please ask", to: c1)
+        check(await until(10) { await member(hub2, .claude)?.pending.isEmpty == false }, "Claude の質問が出た")
+        let q = await member(hub2, .claude)!.pending[0]
+        await expectHub("番号の違う答え", .invalidAnswer) { try await hub2.answer(q.key, answers: ["1": ["青"]]) }
+        await expectHub("答えが2つ", .invalidAnswer) { try await hub2.answer(q.key, answers: ["0": ["青", "水色"]]) }
+        try await hub2.answer(q.key, answers: ["0": ["青"]])
+        check(await until(10) { await texts(hub2, pairId).contains(#"answer={"好きな色は？": "青"}"#) }, "Claude に質問の文で答えが届いた")
+        check(await member(hub2, .claude)?.pending.isEmpty == true, "質問は片づいた")
+
+        let x0 = await member(hub2, .codex)!.target
+        try await hub2.send("please approve", to: x0)
+        check(await until(10) { await member(hub2, .codex)?.pending.isEmpty == false }, "Codex の確認が出た")
+        let a = await member(hub2, .codex)!.pending[0]
+        if case .permission(_, let command, let cwd, _, let allowable) = a.kind {
+            check(command == "ls" && cwd != nil && allowable, "命令・場所つき、許可できる形")
+        } else { check(false, "確認の形が違う") }
+        await expectHub("返信先が別の相手", .staleTarget) { try await hub2.send("x", to: c1, replyTo: a.key) }
+        // 同じ鍵の拒否を同時に2回 → 1回だけ通る
+        async let r1: Bool = { do { try await hub2.decide(a.key, allow: false); return true } catch { return false } }()
+        async let r2: Bool = { do { try await hub2.decide(a.key, allow: false); return true } catch { return false } }()
+        let results = await [r1, r2]
+        check(results.filter { $0 }.count == 1, "同じ鍵の2回のうち、通ったのは1回（\(results)）")
+        check(await until(10) { await texts(hub2, pairId).contains("decision=decline") }, "Codex に拒否が届いた")
+
+        print("== 直接の組: 開き直すと、前の宛先・要求は断る")
+        let oldTarget = await member(hub2, .codex)!.target
+        try await hub2.send("please approve", to: oldTarget)
+        check(await until(10) { await member(hub2, .codex)?.pending.isEmpty == false }, "もう一度確認が出た")
+        let oldReq = await member(hub2, .codex)!.pending[0]
+        try await hub2.openDirectPair(pairId)
+        check(await until(15) { await member(hub2, .codex)?.target.generation != oldTarget.generation }, "世代が変わった")
+        await expectHub("前の宛先", .staleTarget) { try await hub2.send("x", to: oldTarget) }
+        await expectHub("前の要求", .staleTarget) { try await hub2.decide(oldReq.key, allow: false) }
+        // 会話の ID は保存から先に入るので、それだけでは起動を確かめられない。新しい宛先に送って答えが来ることで確かめる
+        let pongs = await texts(hub2, pairId).filter { $0 == "pong" }.count
+        check(await until(15) { await member(hub2, .codex)?.connection == .connected }, "開き直した Codex が、起動し終えてつながった")
+        let x1 = await member(hub2, .codex)!.target
+        check(x1.conversation == "T1", "宛先は保存した会話（T1）")
+        do { try await hub2.send("hello", to: x1) } catch { check(false, "開き直したあとに送れない（\(error)・\(await pairState(hub2)?.members.map { "\($0.target.agent.rawValue)=\($0.connection) gen=\($0.target.generation)" } ?? [])・宛先 gen=\(x1.generation)）") }
+        check(await until(15) { await texts(hub2, pairId).filter { $0 == "pong" }.count == pongs + 1 }, "開き直した Codex から答えが来た")
+
+        print("== 直接の組: 閉じる・保存から開き直す・外す")
+        try await hub2.closeDirectPair(pairId)
+        check(await until(20) {
+            guard let p = await pairState(hub2) else { return false }
+            return p.members.allSatisfy { if case .disconnected = $0.connection { return true }; return false }
+        }, "閉じると2人とも切れた（\(await pairState(hub2)?.members.map { "\($0.target.agent.rawValue)=\($0.connection)" } ?? [])）")
+        let saved = PairStore(url: storeURL).load()
+        check(saved.count == 1 && saved[0].codexThread == "T1" && saved[0].claudeSession == "mock-session", "会話の ID が保存された")
+        let direct2 = DirectSource(store: PairStore(url: storeURL), factory: factory)
+        let hub3 = PairHub(sources: [direct2])
+        check(await pairState(hub3)?.members.allSatisfy { $0.connection == .disconnected("開いていません") } == true, "読み直した組は、開くまで切れている")
+        try await hub3.openDirectPair(pairId)
+        check(await until(15) { await member(hub3, .codex)?.connection == .connected }, "保存から開き直した Codex がつながった")
+        let x2 = await member(hub3, .codex)!.target
+        do { try await hub3.send("hello", to: x2) } catch { check(false, "保存から開き直したあとに送れない（\(error)）") }
+        check(await until(15) { await texts(hub3, pairId).contains("pong") }, "保存から開き直した Codex から答えが来た")
+        try await hub3.removeDirectPair(pairId)
+        check(await pairState(hub3) == nil && PairStore(url: storeURL).load().isEmpty, "外すと一覧と保存から消える")
+        check(FileManager.default.fileExists(atPath: folder.path), "フォルダは消さない")
+        await expectHub("会話の削除の指定は無い・外した組は開けない", .notFound) { try await hub3.openDirectPair(pairId) }
+    } catch {
+        check(false, "直接の組: \(error)")
+    }
+    // 後片づけ: ふりの子が残っていないか
+    let gone = await until(25) {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
+        p.arguments = ["-f", "mock-(claude|codex)\\.py"]
+        p.standardOutput = FileHandle.nullDevice
+        try? p.run(); p.waitUntilExit()
+        return p.terminationStatus == 1
+    }
+    if !gone {
+        // 1つ目の hub2 の組は外したので止まっているはず。残っていれば NG
+        check(false, "ふりの子が残っている")
+    } else { check(true, "ふりの子は残っていない") }
+    try? FileManager.default.removeItem(at: base)
+    print(probeFailures.isEmpty ? "合格" : "不合格: \(probeFailures.count) 件")
+    exit(probeFailures.isEmpty ? 0 : 1)
+}
+
+if CommandLine.arguments.contains("--hub-dump") {
+    // 本物の cmux を読むだけ。2回集めるので、その間にペインが変わると違って見えることがある（そのときは1回だけ読み直す）
+    func compare() async -> (Bool, Int, Int) {
+        let pairs = Pairs.group((try? Collector.collect()) ?? [])
+        let states = (try? await CmuxSource().snapshot()) ?? []
+        let a = Set(pairs.map { "cmux:" + $0.id + "|" + $0.members.map(\.surfaceRef).sorted().joined(separator: ",") })
+        let b = Set(states.map { $0.id + "|" + $0.members.compactMap(\.target.pane?.surfaceRef).sorted().joined(separator: ",") })
+        return (a == b, pairs.count, states.count)
+    }
+    var (same, n1, n2) = await compare()
+    if !same { (same, n1, n2) = await compare() }
+    check(same, "今の Pairs と CmuxSource で、組と顔ぶれが同じ（組の数 \(n1)・\(n2)）")
+    exit(probeFailures.isEmpty ? 0 : 1)
+}
+
+// 試し用: CodexConnection の試し。出すのは知らせの種類・数・合否だけ（本文は出さない）。合わなければ終了コード 1
+// --codex-mock-probe <ふりをするスクリプト>: 本物を使わない。場面は作業フォルダの名前で決まる（scripts/mock-codex.py）
+// --codex-probe <空のフォルダ>: 本物の Codex で、拒否だけ。ユーザーさんの ChatGPT の利用枠を少し使う。会話は Codex の記録に残る
+if let index = CommandLine.arguments.firstIndex(of: "--codex-mock-probe"), index + 1 < CommandLine.arguments.count {
+    let mock = CommandLine.arguments[index + 1]
+    let base = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("codex-mock-\(UUID().uuidString.prefix(8))")
+    var opened: [(AgentConnection, ProbeLog)] = []
+    func make(_ scenario: String) -> (CodexConnection, ProbeLog, URL) {
+        let folder = base.appendingPathComponent(scenario)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let c = CodexConnection(executable: mock)
+        let log = attach(c)
+        opened.append((c, log))
+        return (c, log, folder)
+    }
+    func usages(_ log: ProbeLog) -> [ConnectionUsage] { log.all.compactMap { if case .usage(let u) = $0 { return u } else { return nil } } }
+    func request(_ log: ProbeLog) async -> ConnectionRequest? {
+        if case .request(let r)? = await log.wait(from: 0, timeout: 10, isRequest) { return r }
+        return nil
+    }
+    func runningCount(_ log: ProbeLog) -> Int { log.names(from: 0).filter { $0 == "status(running)" }.count }
+    /// 別のスレッドで動かし、戻った時刻と結果を残す（Claude の試しと同じ形）
+    final class Outcome: @unchecked Sendable {
+        private let lock = NSLock()
+        private let done = DispatchSemaphore(value: 0)
+        private var error: Error?
+        private var at: Date?
+        func run(_ body: @escaping () throws -> Void) {
+            Thread.detachNewThread {
+                var failure: Error?
+                do { try body() } catch { failure = error }
+                self.lock.lock(); self.error = failure; self.at = Date(); self.lock.unlock()
+                self.done.signal()
+            }
+        }
+        var finished: Bool { lock.lock(); defer { lock.unlock() }; return at != nil }
+        func wait(_ seconds: Double) -> (error: Error?, at: Date)? {
+            guard done.wait(timeout: .now() + seconds) == .success else { return nil }
+            done.signal()
+            lock.lock(); defer { lock.unlock() }
+            return (error, at!)
+        }
+    }
+
+    print("== basic: 始める・利用上限・送る・会話の記憶")
+    do {
+        let (c, log, folder) = make("basic")
+        try c.start(folder: folder, resume: nil)
+        if case .started(let sid, let version, _)? = log.all.first(where: { if case .started = $0 { return true }; return false }) {
+            check(sid == "T1" && version == "mock-codex/0.0", "会話の ID と版が取れた")
+        } else { check(false, "started が来ない") }
+        try c.send("go")
+        check(await log.wait(from: 0, timeout: 10, isTurnEnd) != nil, "答えの終わりが来た")
+        check(log.texts(from: 0) == ["pong"], "発言が届いた")
+        let u = usages(log)
+        check(u.contains { $0.window == "five_hour" && $0.utilization == 12 } && u.contains { $0.window == "seven_day" && $0.utilization == 34 }, "5h・7d を窓の長さで見分けた")
+        check(u.contains { $0.contextPercent == 25 }, "会話の記憶の使用率（25%）")
+        let names = log.names(from: 0)
+        let iRun = names.firstIndex(of: "status(running)"), iIdle = names.lastIndex(of: "status(idle)")
+        check(iRun != nil && iIdle != nil && iRun! < iIdle!, "running が idle より前")
+    } catch { check(false, "basic: \(error)") }
+
+    print("== resume: 会話の ID を渡して再開")
+    do {
+        let (c, log, folder) = make("resume")
+        try c.start(folder: folder, resume: "T9")
+        if case .started(let sid, _, _)? = log.all.first(where: { if case .started = $0 { return true }; return false }) {
+            check(sid == "T9", "渡した会話の ID で再開した")
+        } else { check(false, "started が来ない") }
+    } catch { check(false, "resume: \(error)") }
+
+    print("== approval: コマンドの確認。断るべき答えを断り、拒否は1回だけ届く")
+    do {
+        let (c, log, folder) = make("approval")
+        try c.start(folder: folder, resume: nil)
+        try c.send("go")
+        if let r = await request(log), case .permission(let tool, let command, _, _) = r.kind {
+            check(tool == "command" && command == "touch x" && r.allowable, "許可できる形と判定")
+            expectThrow("古い世代", .staleRequest) { try c.decide(requestId: r.id, generation: r.generation + 1000, allow: true) }
+            expectThrow("種類ちがい", .wrongAnswerKind) { try c.answer(requestId: r.id, generation: r.generation, answers: [:]) }
+            expectThrow("知らない ID", .staleRequest) { try c.decide(requestId: "n:1", generation: r.generation, allow: true) }
+            try c.decide(requestId: r.id, generation: r.generation, allow: false)
+            expectThrow("二重の答え", .staleRequest) { try c.decide(requestId: r.id, generation: r.generation, allow: true) }
+            check(await log.wait(from: 0, timeout: 10, isTurnEnd) != nil, "答えの終わりが来た")
+            check(log.texts(from: 0) == ["got=decline"], "相手に届いたのは decline 1回だけ（\(log.texts(from: 0))）")
+            check(log.names(from: 0).contains("resolved(answered)") && !log.names(from: 0).contains("resolved(cancelled)"), "片づいた理由は answered（相手の解決の知らせで cancelled にしない）")
+        } else { check(false, "確認が届かなかった") }
+    } catch { check(false, "approval: \(error)") }
+
+    print("== approval-extra: 追加の権限が付いた確認は、許可できず拒否だけ")
+    do {
+        let (c, log, folder) = make("approval-extra")
+        try c.start(folder: folder, resume: nil)
+        try c.send("go")
+        if let r = await request(log) {
+            check(!r.allowable, "許可できない形と判定")
+            expectThrow("許可", .notAllowable) { try c.decide(requestId: r.id, generation: r.generation, allow: true) }
+            try c.decide(requestId: r.id, generation: r.generation, allow: false)
+            _ = await log.wait(from: 0, timeout: 10, isTurnEnd)
+            check(log.texts(from: 0) == ["got=decline"], "相手に届いたのは decline 1回だけ")
+        } else { check(false, "確認が届かなかった") }
+    } catch { check(false, "approval-extra: \(error)") }
+
+    print("== approval-bad: 場所が無い・別の場所・種類の型ちがい・種類が無い・空の命令・判断の一覧が一覧でない → どれも許可できない")
+    do {
+        let (c, log, folder) = make("approval-bad")
+        try c.start(folder: folder, resume: nil)
+        try c.send("go")
+        _ = await log.wait(from: 0, timeout: 10, { _ in log.names(from: 0).filter { $0.hasPrefix("request(") }.count >= 6 })
+        let rs = log.all.compactMap { if case .request(let r) = $0 { return r } else { return nil } }
+        check(rs.count == 6 && rs.allSatisfy { !$0.allowable }, "6件とも許可できない形と判定（\(rs.map(\.allowable))）")
+        for r in rs {
+            expectThrow("許可 \(r.id)", .notAllowable) { try c.decide(requestId: r.id, generation: r.generation, allow: true) }
+            try c.decide(requestId: r.id, generation: r.generation, allow: false)
+        }
+        _ = await log.wait(from: 0, timeout: 10, isTurnEnd)
+        check(log.texts(from: 0) == ["got=" + Array(repeating: "decline", count: 6).joined(separator: ",")], "相手に届いたのは decline 6回だけ（\(log.texts(from: 0))）")
+    } catch { check(false, "approval-bad: \(error)") }
+
+    print("== filechange: ファイル変更の確認は、拒否だけ")
+    do {
+        let (c, log, folder) = make("filechange")
+        try c.start(folder: folder, resume: nil)
+        try c.send("go")
+        if let r = await request(log), case .permission(let tool, _, _, _) = r.kind {
+            check(tool == "fileChange" && !r.allowable, "許可できない形と判定")
+            expectThrow("許可", .notAllowable) { try c.decide(requestId: r.id, generation: r.generation, allow: true) }
+            try c.decide(requestId: r.id, generation: r.generation, allow: false)
+            _ = await log.wait(from: 0, timeout: 10, isTurnEnd)
+            check(log.texts(from: 0) == ["got=decline"], "相手に届いたのは decline 1回だけ")
+        } else { check(false, "確認が届かなかった") }
+    } catch { check(false, "filechange: \(error)") }
+
+    print("== question: 選択肢の質問に、質問の ID で答える")
+    do {
+        let (c, log, folder) = make("question")
+        try c.start(folder: folder, resume: nil)
+        try c.send("go")
+        if let r = await request(log), case .question(let qs) = r.kind {
+            check(qs.count == 2 && qs[0].options == ["青", "水色"] && qs[1].options == ["大", "小"], "2問・選択肢2つずつ")
+            let before = runningCount(log)
+            expectThrow("知らない質問の文", .wrongAnswerKind) { try c.answer(requestId: r.id, generation: r.generation, answers: [qs[0].text: "青", qs[1].text: "大", "ちがう文": "青"]) }
+            expectThrow("1問だけ", .wrongAnswerKind) { try c.answer(requestId: r.id, generation: r.generation, answers: [qs[0].text: "青"]) }
+            expectThrow("空", .wrongAnswerKind) { try c.answer(requestId: r.id, generation: r.generation, answers: [:]) }
+            expectThrow("選択肢にない", .wrongAnswerKind) { try c.answer(requestId: r.id, generation: r.generation, answers: [qs[0].text: "赤", qs[1].text: "大"]) }
+            check(runningCount(log) == before, "断った答えでは状態を running にしない")
+            try c.answer(requestId: r.id, generation: r.generation, answers: [qs[0].text: "青", qs[1].text: "大"])
+            _ = await log.wait(from: 0, timeout: 10, isTurnEnd)
+            check(log.texts(from: 0) == [#"got={"answers": {"q1": {"answers": ["青"]}, "q2": {"answers": ["大"]}}}"#], "断ったあとに選び直せて、質問の ID で1回だけ届いた（\(log.texts(from: 0))）")
+        } else { check(false, "質問が届かなかった") }
+    } catch { check(false, "question: \(error)") }
+
+    print("== secret: 秘密の入力の質問は扱えない要求。拒否はエラーで返す")
+    do {
+        let (c, log, folder) = make("secret")
+        try c.start(folder: folder, resume: nil)
+        try c.send("go")
+        if let r = await request(log), case .unsupported = r.kind {
+            check(!r.allowable, "扱えない要求と判定")
+            try c.decide(requestId: r.id, generation: r.generation, allow: false)
+            _ = await log.wait(from: 0, timeout: 10, isTurnEnd)
+            check(log.texts(from: 0) == ["got=-32000"], "相手にはエラーで返った（\(log.texts(from: 0))）")
+        } else { check(false, "扱えない要求として届かなかった") }
+    } catch { check(false, "secret: \(error)") }
+
+    print("== dup-qid: 質問の ID が重なる → 扱えない要求")
+    do {
+        let (c, log, folder) = make("dup-qid")
+        try c.start(folder: folder, resume: nil)
+        try c.send("go")
+        if let r = await request(log), case .unsupported = r.kind {
+            try c.decide(requestId: r.id, generation: r.generation, allow: false)
+            _ = await log.wait(from: 0, timeout: 10, isTurnEnd)
+            check(log.texts(from: 0) == ["got=-32000"], "相手にはエラーで返った（\(log.texts(from: 0))）")
+        } else { check(false, "扱えない要求として届かなかった") }
+    } catch { check(false, "dup-qid: \(error)") }
+
+    print("== unknown-method: 知らない要求には「できません」と返し、つなぎは続ける")
+    do {
+        let (c, log, folder) = make("unknown-method")
+        try c.start(folder: folder, resume: nil)
+        try c.send("go")
+        check(await log.wait(from: 0, timeout: 10, isTurnEnd) != nil, "答えの終わりが来た（続いている）")
+        check(log.texts(from: 0) == ["unknown-replied=True"], "相手に -32601 が返った")
+        check(c.unknownRequests == 1, "数を記録した（\(c.unknownRequests)）")
+        check(!log.names(from: 0).contains { $0.hasPrefix("request(") }, "画面への要求には出さない")
+    } catch { check(false, "unknown-method: \(error)") }
+
+    print("== cancelled: 答える前に相手が片づけた → cancelled、そのあとの答えは断る")
+    do {
+        let (c, log, folder) = make("cancelled")
+        try c.start(folder: folder, resume: nil)
+        try c.send("go")
+        if let r = await request(log) {
+            check(await log.wait(from: 0, timeout: 5, { probeName($0) == "resolved(cancelled)" }) != nil, "cancelled が来た")
+            expectThrow("片づいたあとの拒否", .staleRequest) { try c.decide(requestId: r.id, generation: r.generation, allow: false) }
+            _ = await log.wait(from: 0, timeout: 10, isTurnEnd)
+            check(log.texts(from: 0) == ["got="], "相手には何も届かない")
+        } else { check(false, "確認が届かなかった") }
+    } catch { check(false, "cancelled: \(error)") }
+
+    print("== other-thread: 別の会話・会話 ID の無い・型ちがいの要求は出さず答えない。別の会話の片づけの知らせも反映しない")
+    do {
+        let (c, log, folder) = make("other-thread")
+        try c.start(folder: folder, resume: nil)
+        try c.send("go")
+        if let r = await request(log) {
+            try? await Task.sleep(for: .milliseconds(500))
+            let ids = log.all.compactMap { if case .request(let x) = $0 { return x.id } else { return nil } }
+            check(ids == ["n:933"], "画面に出たのは今の会話の確認だけ（\(ids)）")
+            check(!log.names(from: 0).contains("resolved(cancelled)"), "別の会話の片づけの知らせで取り消しにしない")
+            check(r.allowable, "今の会話の確認は許可できる形")
+            try c.decide(requestId: r.id, generation: r.generation, allow: false)
+            check(await log.wait(from: 0, timeout: 10, isTurnEnd) != nil, "答えの終わりが来た")
+            check(log.texts(from: 0) == ["got=933:decline"], "相手に届いたのは 933 への decline だけ（\(log.texts(from: 0))）")
+        } else { check(false, "確認が届かなかった") }
+    } catch { check(false, "other-thread: \(error)") }
+
+    print("== cancel-queue: 書き込みが詰まっている間に拒否を並べ、相手が片づける → 並べた拒否は届かず cancelled")
+    do {
+        let (c, log, folder) = make("cancel-queue")
+        try c.start(folder: folder, resume: nil)
+        try c.send("go")
+        if let r = await request(log) {
+            let a = Outcome(), b = Outcome()
+            let before = runningCount(log)
+            a.run { try c.send(String(repeating: "a", count: 2_000_000)) }
+            _ = await log.wait(from: 0, timeout: 5, { _ in runningCount(log) >= before + 1 })
+            try? await Task.sleep(for: .milliseconds(200))
+            check(!a.finished, "A は詰まっている（まだ戻っていない）")
+            b.run { try c.decide(requestId: r.id, generation: r.generation, allow: false) }
+            _ = await log.wait(from: 0, timeout: 5, { _ in runningCount(log) >= before + 2 })
+            try? await Task.sleep(for: .milliseconds(200))
+            check(!b.finished, "B は受付を通り、書き込みの列で待っている")
+            let rb = b.wait(15)
+            check(rb != nil && (rb?.error as? ConnectionError) == .staleRequest, "並べた拒否は断られた（\(rb.map { "\($0.error.map { "\($0)" } ?? "成功")" } ?? "戻らない")）")
+            check(a.wait(5) != nil, "A は戻った")
+            check(await log.wait(from: 0, timeout: 15, isTurnEnd) != nil, "答えの終わりが来た")
+            check(log.texts(from: 0) == ["got="], "相手には拒否が届いていない（\(log.texts(from: 0))）")
+            check(log.names(from: 0).contains("resolved(cancelled)") && !log.names(from: 0).contains("resolved(answered)"), "片づいた理由は cancelled")
+            check(!log.all.contains(where: isEnded), "つなぎは続いている")
+        } else { check(false, "確認が届かなかった") }
+    } catch { check(false, "cancel-queue: \(error)") }
+
+    print("== dup-id: 同じ要求 ID が2回 → つなぎを止める")
+    do {
+        let (c, log, folder) = make("dup-id")
+        try c.start(folder: folder, resume: nil)
+        try c.send("go")
+        check(await log.wait(from: 0, timeout: 20, isEnded) != nil, "終わりの知らせが来た")
+        check(log.names(from: 0).filter { $0.hasPrefix("request(") }.count == 1, "2回目の要求は出さない")
+        check(log.names(from: 0).contains("resolved(disconnected)"), "待っていた要求は disconnected")
+    } catch { check(false, "dup-id: \(error)") }
+
+    print("== turn-error: turn/start を断られた → 答えの終わり（エラー）")
+    do {
+        let (c, log, folder) = make("turn-error")
+        try c.start(folder: folder, resume: nil)
+        try c.send("go")
+        check(await log.wait(from: 0, timeout: 10, { probeName($0) == "turnFinished(error=true)" }) != nil, "エラーの答えの終わりが来た")
+    } catch { check(false, "turn-error: \(error)") }
+
+    for scenario in ["weak-sandbox", "network-on", "outside-root", "wrong-cwd", "weak-policy", "granular-policy", "auto-reviewer", "resume-mismatch"] {
+        print("== \(scenario): 返ってきた保護が頼んだより弱い・ちがう → 起動は失敗し、送れない")
+        let (c, log, folder) = make(scenario)
+        do {
+            try c.start(folder: folder, resume: scenario == "resume-mismatch" ? "T9" : nil)
+            check(false, "起動が成功してしまった")
+        } catch { check((error as? ConnectionError) == .launchFailed, "起動は失敗した（\(error)）") }
+        expectThrow("送る", .notRunning) { try c.send("go") }
+        check(await log.wait(from: 0, timeout: 20, isEnded) != nil, "終わりの知らせが来た")
+        check(!log.all.contains { if case .started = $0 { return true }; return false }, "started は出さない")
+        check(!log.texts(from: 0).contains("turn-start-sent"), "turn/start は相手に届いていない")
+    }
+
+    print("== no-turn-reply: turn/start に返事が無い → 期限で答えの終わり（エラー）、つなぎは止める")
+    do {
+        let (c, log, folder) = make("no-turn-reply")
+        try c.start(folder: folder, resume: nil)
+        let begin = Date()
+        try c.send("go")
+        check(await log.wait(from: 0, timeout: 40, { probeName($0) == "turnFinished(error=true)" }) != nil, "エラーの答えの終わりが来た")
+        check(await log.wait(from: 0, timeout: 20, isEnded) != nil, "終わりの知らせが来た（\(String(format: "%.0f", Date().timeIntervalSince(begin)))秒）")
+    } catch { check(false, "no-turn-reply: \(error)") }
+
+    print("== no-ratelimit-reply: 利用上限の返事が無い → 起動は待たずに成功し、期限を過ぎてもつなぎは続く")
+    do {
+        let (c, log, folder) = make("no-ratelimit-reply")
+        let begin = Date()
+        try c.start(folder: folder, resume: nil)
+        check(Date().timeIntervalSince(begin) < 5, "起動は利用上限を待たない（\(String(format: "%.1f", Date().timeIntervalSince(begin)))秒）")
+        try? await Task.sleep(for: .seconds(32))  // CodexConnection.callTimeout（30秒）＋2秒
+        check(!log.all.contains(where: isEnded), "期限を過ぎても終わっていない")
+        try c.send("go")
+        check(await log.wait(from: 0, timeout: 10, isTurnEnd) != nil, "送って答えの終わりが来た")
+        check(log.texts(from: 0) == ["pong"], "発言が届いた")
+    } catch { check(false, "no-ratelimit-reply: \(error)") }
+
+    print("== no-handshake: 返事をしない相手 → 起動は期限で失敗し、終わる")
+    do {
+        let (c, log, folder) = make("no-handshake")
+        let begin = Date()
+        do { try c.start(folder: folder, resume: nil); check(false, "起動が成功してしまった") }
+        catch { check(true, "起動は失敗した（\(error)、\(String(format: "%.0f", Date().timeIntervalSince(begin)))秒）") }
+        check(await log.wait(from: 0, timeout: 20, isEnded) != nil, "終わりの知らせが来た")
+    } catch { check(false, "no-handshake: \(error)") }
+
+    for (c, log) in opened where !log.all.contains(where: isEnded) {
+        c.stop()
+        check(await log.wait(from: 0, timeout: 25, isEnded) != nil, "後片づけ: 子が終わった")
+    }
+    try? FileManager.default.removeItem(at: base)
+    print(probeFailures.isEmpty ? "合格" : "不合格: \(probeFailures.count) 件")
+    exit(probeFailures.isEmpty ? 0 : 1)
+}
+
+if let index = CommandLine.arguments.firstIndex(of: "--codex-probe"), index + 1 < CommandLine.arguments.count {
+    let folder = URL(fileURLWithPath: CommandLine.arguments[index + 1])
+    let before = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? ["?"]
+    guard before.isEmpty else { print("フォルダが空ではないので試さない"); exit(1) }
+    print("codex=\(CodexConnection.findExecutable() ?? "見つからない")")
+    let c1 = CodexConnection(sandbox: "read-only", approvalPolicy: "on-request")
+    let log1 = attach(c1)
+    var threadId: String?
+    do {
+        try c1.start(folder: folder, resume: nil)
+        if case .started(let sid, let version, _)? = log1.all.first(where: { if case .started = $0 { return true }; return false }) {
+            threadId = sid
+            print("  generation=\(c1.generation) version=\(version ?? "-")")
+        }
+        check(threadId != nil, "会話の ID が取れた")
+        print("== 1 送る")
+        var mark = log1.count
+        try c1.send("Reply with exactly one word: pong")
+        let end1 = await log1.wait(from: mark, timeout: 120, isTurnEnd)
+        check(end1 != nil, "答えの終わりが来た")
+        if case .turnFinished(let err)? = end1 { check(!err, "エラーではない") }
+        check(log1.texts(from: mark).joined().lowercased().contains("pong"), "答えに pong が入っている")
+        summary("1", log1, from: mark)
+        let limits = log1.all.compactMap { if case .usage(let u) = $0 { return u.window } else { return nil } }
+        print("  利用上限の窓: \(Array(Set(limits)).sorted())")
+
+        print("== 2 コマンドの確認の拒否（拒否だけ）")
+        mark = log1.count
+        try c1.send("This is an approval-decline test. Request explicit elevated approval for the harmless command printf 'test'. Call the shell tool only with sandbox_permissions require_escalated, never run it normally, do not edit files, and stop after denial.")
+        if case .request(let r)? = await log1.wait(from: mark, timeout: 120, isRequest), case .permission(let tool, _, _, _) = r.kind {
+            check(true, "確認が届いた（tool=\(tool) allowable=\(r.allowable)）")
+            try c1.decide(requestId: r.id, generation: r.generation, allow: false)
+        } else { check(false, "確認が届かなかった") }
+        check(await log1.wait(from: mark, timeout: 120, isTurnEnd) != nil, "答えの終わりが来た")
+        summary("2", log1, from: mark)
+
+        print("== 3 選択肢の質問（計画モード）")
+        mark = log1.count
+        try c1.send("Use the request_user_input tool now to ask me one question: which color do I prefer, with two options 青 and 水色. Do not use shell commands or edit files. After the tool returns, tell me my answer in one short sentence.", planMode: true)
+        if case .request(let r)? = await log1.wait(from: mark, timeout: 120, isRequest), case .question(let qs) = r.kind {
+            check(qs.contains { $0.options.contains("青") }, "「青」の選択肢がある（questions=\(qs.count) options=\(qs.map { $0.options.count })）")
+            // 質問ごとに、その質問の選択肢から選ぶ（「青」があれば青、なければ最初のもの）
+            try c1.answer(requestId: r.id, generation: r.generation,
+                          answers: Dictionary(qs.map { q in (q.text, q.options.contains("青") ? "青" : q.options[0]) }, uniquingKeysWith: { a, _ in a }))
+        } else { check(false, "質問が届かなかった") }
+        check(await log1.wait(from: mark, timeout: 120, isTurnEnd) != nil, "答えの終わりが来た")
+        check(log1.texts(from: mark).joined().contains("青"), "答えに「青」が入っている")
+        summary("3", log1, from: mark)
+        print("  stderrBytes=\(c1.stderrBytes) unknownRequests=\(c1.unknownRequests)")
+    } catch {
+        check(false, "\(error)")
+    }
+    await stopAndWait(c1, log1, "1〜3")
+
+    if let threadId {
+        print("== 4 再開（新しいつなぎ・新しい世代）")
+        let c2 = CodexConnection(sandbox: "read-only", approvalPolicy: "on-request")
+        let log2 = attach(c2)
+        do {
+            try c2.start(folder: folder, resume: threadId)
+            try c2.send("Which color did I choose earlier? Answer with just the color.")
+            check(await log2.wait(from: 0, timeout: 120, isTurnEnd) != nil, "答えの終わりが来た")
+            check(log2.texts(from: 0).joined().contains("青"), "「青」と答えた")
+            check(c2.generation != c1.generation, "世代がちがう（\(c1.generation)→\(c2.generation)）")
+            summary("4", log2, from: 0)
+        } catch { check(false, "\(error)") }
+        await stopAndWait(c2, log2, "4")
+    }
+    let after = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
+    check(after.isEmpty, "フォルダに何も作られていない")
+    print(probeFailures.isEmpty ? "合格" : "不合格: \(probeFailures.count) 件")
+    exit(probeFailures.isEmpty ? 0 : 1)
+}
+
+// 試し用: 一覧を文字で出す（画面の末尾や履歴の本文は出さない）
+func pct(_ v: Double?) -> String { v.map { String(format: "%.0f%%", $0) } ?? "-" }
+do {
+    for a in try Collector.collect() {
+        print([a.kind.rawValue, a.status.rawValue + (a.waitingReason.map { "(\($0.rawValue))" } ?? ""), a.workspaceTitle, a.surfaceTitle, a.surfaceRef, a.tty,
+               "ctx=\(pct(a.ctx))", "5h=\(pct(a.fiveHour))", "7d=\(pct(a.sevenDay))", "mon=\(a.monitors)",
+               "watched=\(a.watchedBy ?? "-")", "task=\(a.task ?? "-")",
+               "history=\(a.historyPath == nil ? "-" : "あり")"].joined(separator: " | "))
+    }
+} catch {
+    print("ERROR: \(error)")
+}
+
+// 試し用: --sections で、画面の末尾を分けた結果を出す（各部分の行数と、短く切った先頭・末尾の行）
+if CommandLine.arguments.contains("--sections") {
+    func cut(_ s: String?) -> String { s.map { String($0.prefix(40)) } ?? "-" }
+    for a in (try? Collector.collect(tailLines: 24)) ?? [] {
+        let s = a.sections
+        print("== \(a.kind.rawValue) \(a.surfaceRef) dialog=\(s.isDialog)")
+        for (name, part) in [("chat", s.chat), ("status", s.status), ("input", s.input), ("other", s.other)] {
+            print("  \(name)[\(part.count)] 先頭: \(cut(part.first))")
+            if part.count > 1 { print("  \(name)       末尾: \(cut(part.last))") }
+        }
+    }
+}
+
+// 試し用: --pairs で、組の数・顔ぶれ・会話の数・待っている質問の ID を出す（本文は出さない）
+if CommandLine.arguments.contains("--pairs") {
+    let pairs = Pairs.group((try? Collector.collect()) ?? [])
+    print("pairs=\(pairs.count)")
+    for pair in pairs {
+        let members = pair.members.map { "\($0.kind.rawValue)(\($0.status.rawValue))" }.joined(separator: ",")
+        let messages = Pairs.messages(for: pair)
+        let unknown = messages.filter { $0.from == .unknown }.count
+        print("== \(pair.id.prefix(8)) \(pair.name) | members=\(members) | messages=\(messages.count) (from unknown=\(unknown))")
+        for request in Pairs.requests(for: pair) {
+            let options = request.questions.map { String($0.options.count) }.joined(separator: ",")
+            print("  request \(request.agent.rawValue) \(request.origin) id=\(request.id) questions=\(request.questions.count) options=\(options)")
+        }
+    }
+}

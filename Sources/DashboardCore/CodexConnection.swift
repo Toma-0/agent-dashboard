@@ -1,0 +1,500 @@
+import Foundation
+
+/// Codex を画面なしで動かし、`codex app-server --listen stdio://`（JSON-RPC。1行1つ）でやりとりする（160番で試した形）。
+/// - 選択肢の質問（item/tool/requestUserInput）は実験の機能なので、initialize で experimentalApi を有効にする
+/// - 子プロセスの動かし方・書き込みの期限・止め方・順番の決まりは LineProcess（共通）。
+///   この型の状態も LineProcess の queue の列の中でだけ触る。
+/// - 知らない種類の要求（ログインの更新など）は、つなぎを止めずに「できません」と返して続ける。数は unknownRequests に残す
+/// - 会話を始めたら、返ってきた作業場所・隔離の範囲・承認の方針を照らし合わせ、頼んだより弱ければ送らずに止める（175番 必須3）
+public final class CodexConnection: AgentConnection, @unchecked Sendable {
+    static let knownPaths = [
+        "/opt/homebrew/bin/codex",
+        "/usr/local/bin/codex",
+        NSHomeDirectory() + "/.local/bin/codex",
+    ]
+    /// こちらからの呼び出しの返事を待つ時間。過ぎたらつなぎを止める（利用上限の取得だけは止めない）
+    static let callTimeout: TimeInterval = 30
+    /// 承認の方針の強さ（小さいほど強い）。これ以外の形（細かく分けた指定など）は判定できないので止める
+    static let approvalRank = ["untrusted": 0, "on-request": 1, "never": 2]
+    /// 頼んだ隔離の範囲ごとに、返ってきてよい種類（160番・175番で本物が返した形）
+    static let allowedSandboxTypes = ["read-only": ["readOnly"], "workspace-write": ["readOnly", "workspaceWrite"]]
+
+    /// 本物の codex の場所。cmux の中継は除く
+    public static func findExecutable() -> String? {
+        LineProcess.find("codex", knownPaths: knownPaths)
+    }
+
+    public let events: AsyncStream<ConnectionEvent>
+    public let generation: Int
+    /// 標準エラーに出た量（中身は読まない）
+    public var stderrBytes: Int { proc.queue.sync { proc.stderrCount } }
+    /// 「できません」と返した知らない要求の数
+    public var unknownRequests: Int { proc.queue.sync { unknownCount } }
+
+    private struct QuestionSpec {
+        let id: String
+        let text: String
+        let options: [String]
+    }
+
+    private struct Pending {
+        /// 届いた要求 ID（数か文字列）。答えるときにそのまま返す
+        let rawId: Any
+        let kind: ConnectionRequest.Kind
+        let allowable: Bool
+        /// 選択肢の質問のとき、質問ごとの ID・文・選択肢
+        let questions: [QuestionSpec]
+        /// 答えを送っている途中（二重に送らない）
+        var responding = false
+        /// 相手が片づけた（serverRequest/resolved）。まだ書き始めていない答えは送らない
+        var peerResolved = false
+    }
+
+    private let continuation: AsyncStream<ConnectionEvent>.Continuation
+    private let executable: String?
+    private let sandbox: String
+    private let approvalPolicy: String
+    private let model: String?
+    private let proc = LineProcess(label: "CodexConnection")
+
+    // ここから下は proc.queue の列の中でだけ触る
+    private var started = false
+    private var nextCallId = 0
+    private var calls: [Int: (Result<[String: Any], ConnectionError>) -> Void] = [:]
+    private var pending: [String: Pending] = [:]
+    private var seenRequestIds: Set<String> = []
+    private var unknownCount = 0
+    private var threadId: String?
+    private var threadModel: String?
+    /// 照らし合わせて確かめた作業場所（実体のパス）
+    private var threadCwd: String?
+    private var currentTurnId: String?
+
+    /// sandbox: "read-only" / "workspace-write"。approvalPolicy: "untrusted" / "on-request" / "never"（160番）
+    public init(executable: String? = nil, sandbox: String = "workspace-write", approvalPolicy: String = "on-request",
+                model: String? = nil) {
+        self.executable = executable ?? Self.findExecutable()
+        self.sandbox = sandbox
+        self.approvalPolicy = approvalPolicy
+        self.model = model
+        generation = ConnectionGeneration.next()
+        (events, continuation) = AsyncStream.makeStream(of: ConnectionEvent.self)
+        proc.onLine = { [weak self] line in self?.handle(line: line) }
+        proc.onFinish = { [weak self] reason in self?.finish(reason: reason) }
+    }
+
+    /// 起動して、会話を始める（resume があればその threadId の会話を再開する）。会話の用意と照らし合わせが済むまで待つ
+    public func start(folder: URL, resume threadId: String?) throws {
+        try proc.queue.sync {
+            guard !started else { throw ConnectionError.alreadyStarted }
+            started = true
+        }
+        guard let executable else {
+            proc.finishWithoutProcess("見つからない")
+            throw ConnectionError.notFound
+        }
+        do { try proc.start(executable: executable, arguments: ["app-server", "--listen", "stdio://"], folder: folder) } catch {
+            proc.finishWithoutProcess("起動できなかった")
+            throw error
+        }
+        do {
+            let hello = try call("initialize", ["clientInfo": ["name": "agent_dashboard", "title": "Agent Dashboard", "version": "0.1"],
+                                                "capabilities": ["experimentalApi": true]])
+            try proc.write(["method": "initialized"])
+            var params: [String: Any] = ["cwd": folder.path, "sandbox": sandbox, "approvalPolicy": approvalPolicy]
+            if let model { params["model"] = model }
+            let opened: [String: Any]
+            if let threadId {
+                params["threadId"] = threadId
+                opened = try call("thread/resume", params)
+            } else {
+                params["ephemeral"] = false
+                opened = try call("thread/start", params)
+            }
+            let id = (opened["thread"] as? [String: Any])?["id"] as? String
+            let problem: String?
+            if id == nil {
+                problem = "会話の ID が返らなかった"
+            } else if let threadId, id != threadId {
+                problem = "再開した会話の ID がちがう"
+            } else {
+                problem = protectionProblem(opened, folder: folder)
+            }
+            if let problem {
+                proc.queue.sync { proc.fail(problem) }
+                throw ConnectionError.launchFailed
+            }
+            proc.queue.sync {
+                self.threadId = id
+                threadModel = opened["model"] as? String
+                threadCwd = Self.realPath(folder.path)
+                continuation.yield(.started(sessionId: id!, version: hello["userAgent"] as? String, tools: []))
+            }
+            // 利用上限は、返事を待たずに頼む。返事が無くても、つなぎは止めない（175番 必須4）
+            _ = try? request("account/rateLimits/read", [:], failOnTimeout: false) { [weak self] result in
+                if case .success(let r) = result { self?.yieldRateLimits(r["rateLimits"] as? [String: Any]) }
+            }
+        } catch {
+            proc.stop()
+            throw error
+        }
+    }
+
+    public func send(_ text: String) throws {
+        try send(text, planMode: false)
+    }
+
+    /// planMode: 計画モードで送る（160番で、選択肢の質問はこのモードで確かめた）
+    public func send(_ text: String, planMode: Bool) throws {
+        let (threadId, model): (String, String?) = try proc.queue.sync {
+            guard proc.accepting, let id = self.threadId else { throw ConnectionError.notRunning }
+            // 書く前に流す（相手がすぐ答えても、running が idle の後に来ないように）
+            continuation.yield(.status(.running))
+            return (id, threadModel)
+        }
+        var params: [String: Any] = ["threadId": threadId, "input": [["type": "text", "text": text]]]
+        if planMode, let model {
+            params["collaborationMode"] = ["mode": "plan", "settings": ["model": model, "reasoning_effort": NSNull(),
+                                                                         "developer_instructions": NSNull()]]
+        }
+        // turn/start の返事は待たない（答えは知らせで届く）。断られた・期限までに返事が無いときは、答えの終わり（エラー）として知らせる
+        _ = try request("turn/start", params) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success(let r): currentTurnId = (r["turn"] as? [String: Any])?["id"] as? String
+            case .failure:
+                continuation.yield(.turnFinished(isError: true))
+                continuation.yield(.status(pending.isEmpty ? .idle : .waiting))
+            }
+        }
+    }
+
+    /// 選択肢の質問に答える。answers は「質問の文 → 選んだ選択肢」。全問に、その質問の選択肢から1つずつ答える（175番 必須5）
+    public func answer(requestId: String, generation: Int, answers: [String: String]) throws {
+        let entry = try reserve(requestId: requestId, generation: generation, allow: true, matches: {
+            if case .question = $0 { return true } else { return false }
+        }, check: { entry in
+            guard Set(answers.keys) == Set(entry.questions.map(\.text)) else { throw ConnectionError.wrongAnswerKind }
+            for q in entry.questions {
+                guard let a = answers[q.text], q.options.contains(a) else { throw ConnectionError.wrongAnswerKind }
+            }
+        })
+        var byId: [String: Any] = [:]
+        for q in entry.questions { byId[q.id] = ["answers": [answers[q.text]!]] }
+        try respond(requestId: requestId, rawId: entry.rawId, ["result": ["answers": byId]])
+    }
+
+    public func decide(requestId: String, generation: Int, allow: Bool) throws {
+        let entry = try reserve(requestId: requestId, generation: generation, allow: allow) {
+            switch $0 {
+            case .permission: return true
+            case .unsupported: return !allow
+            case .question: return false
+            }
+        }
+        switch entry.kind {
+        case .permission:
+            try respond(requestId: requestId, rawId: entry.rawId, ["result": ["decision": allow ? "accept" : "decline"]])
+        default:
+            try respond(requestId: requestId, rawId: entry.rawId,
+                        ["error": ["code": -32000, "message": "ユーザーが拒否しました"]])
+        }
+    }
+
+    /// 作業を止める（turn/interrupt。仕様で確かめた形。まだ試していない）
+    public func interrupt() throws {
+        let (threadId, turnId): (String, String) = try proc.queue.sync {
+            guard proc.accepting, let id = self.threadId, let turn = self.currentTurnId else { throw ConnectionError.notRunning }
+            return (id, turn)
+        }
+        _ = try request("turn/interrupt", ["threadId": threadId, "turnId": turnId]) { _ in }
+    }
+
+    public func stop() { proc.stop() }
+
+    // MARK: - 会話を始めたときの照らし合わせ
+
+    private static func realPath(_ path: String) -> String? {
+        guard let p = realpath(path, nil) else { return nil }
+        defer { free(p) }
+        return String(cString: p)
+    }
+
+    /// 返ってきた作業場所・隔離の範囲・承認の方針・承認の判断役が、頼んだ通りかそれより強いか。ちがう・判定できないときは理由を返す
+    private func protectionProblem(_ opened: [String: Any], folder: URL) -> String? {
+        guard let want = Self.realPath(folder.path), let cwd = opened["cwd"] as? String, Self.realPath(cwd) == want else {
+            return "作業場所がちがう・確かめられない"
+        }
+        guard let allowedTypes = Self.allowedSandboxTypes[sandbox],
+              let box = opened["sandbox"] as? [String: Any], let type = box["type"] as? String, allowedTypes.contains(type),
+              box["networkAccess"] as? Bool == false else {
+            return "隔離の範囲が頼んだより弱い・確かめられない"
+        }
+        if type == "workspaceWrite" {
+            guard let roots = box["writableRoots"] as? [String],
+                  roots.allSatisfy({ root in Self.realPath(root).map { $0 == want || $0.hasPrefix(want + "/") } ?? false }) else {
+                return "書き込める場所が作業場所の外にある・確かめられない"
+            }
+        }
+        guard let wantRank = Self.approvalRank[approvalPolicy], let got = opened["approvalPolicy"] as? String,
+              let gotRank = Self.approvalRank[got], gotRank <= wantRank else {
+            return "承認の方針が頼んだより弱い・確かめられない"
+        }
+        guard opened["approvalsReviewer"] as? String == "user" else {
+            return "承認の判断がユーザーに来ない設定になっている"
+        }
+        return nil
+    }
+
+    // MARK: - こちらからの呼び出し（JSON-RPC）
+
+    /// 呼び出しを送る。返事は done に（queue の列の中で）渡す。期限までに返事が無ければ done に失敗を渡し、
+    /// failOnTimeout ならつなぎも止める
+    private func request(_ method: String, _ params: [String: Any], failOnTimeout: Bool = true,
+                         done: @escaping (Result<[String: Any], ConnectionError>) -> Void) throws -> Int {
+        let id: Int = proc.queue.sync {
+            nextCallId += 1
+            calls[nextCallId] = done
+            return nextCallId
+        }
+        do { try proc.write(["id": id, "method": method, "params": params]) } catch {
+            proc.queue.sync { _ = calls.removeValue(forKey: id) }
+            throw error
+        }
+        proc.queue.asyncAfter(deadline: .now() + Self.callTimeout) { [weak self] in
+            // 返事が先に来ていれば、もう表に無い
+            guard let self, let done = self.calls.removeValue(forKey: id) else { return }
+            done(.failure(.notRunning))
+            if failOnTimeout { self.proc.fail("\(method) の返事が来なかった") }
+        }
+        return id
+    }
+
+    /// 呼び出しを送って返事を待つ（queue の列の外から呼ぶ）。期限は request の側で見る
+    private func call(_ method: String, _ params: [String: Any]) throws -> [String: Any] {
+        final class Box: @unchecked Sendable { var result: Result<[String: Any], ConnectionError>? }
+        let box = Box()
+        let done = DispatchSemaphore(value: 0)
+        _ = try request(method, params) { result in box.result = result; done.signal() }
+        done.wait()
+        return try proc.queue.sync { try box.result!.get() }
+    }
+
+    // MARK: - 答える
+
+    /// 待っている要求を「答えている途中」にする。世代ちがい・無い・途中・種類ちがい・許可できない形・答えの中身が合わないときは断り、
+    /// 要求はそのまま残す（選び直せる）
+    private func reserve(requestId: String, generation: Int, allow: Bool,
+                         matches: (ConnectionRequest.Kind) -> Bool,
+                         check: (Pending) throws -> Void = { _ in }) throws -> Pending {
+        try proc.queue.sync {
+            guard proc.accepting, generation == self.generation, var entry = pending[requestId],
+                  !entry.responding, !entry.peerResolved else {
+                throw ConnectionError.staleRequest
+            }
+            guard matches(entry.kind) else { throw ConnectionError.wrongAnswerKind }
+            if allow, case .permission = entry.kind, !entry.allowable { throw ConnectionError.notAllowable }
+            try check(entry)
+            entry.responding = true
+            pending[requestId] = entry
+            continuation.yield(.status(.running))
+            return entry
+        }
+    }
+
+    /// 答えを書く。書き始める直前に、要求がまだ答え途中で残っていて、相手が片づけていないかを確かめる。
+    /// 相手が先に片づけて書かなかったときは cancelled（175番 必須1）。書いたあとに片づいた知らせが来たときは answered
+    private func respond(requestId: String, rawId: Any, _ body: [String: Any]) throws {
+        var message = body
+        message["id"] = rawId
+        do {
+            try proc.write(message, skipError: .staleRequest, valid: { [unowned self] in
+                guard let e = pending[requestId] else { return false }
+                return e.responding && !e.peerResolved
+            })
+        } catch {
+            proc.queue.sync {
+                if pending[requestId]?.peerResolved == true {
+                    pending[requestId] = nil
+                    continuation.yield(.requestResolved(id: requestId, how: .cancelled))
+                }
+            }
+            throw error
+        }
+        proc.queue.sync {
+            if pending.removeValue(forKey: requestId) != nil {
+                continuation.yield(.requestResolved(id: requestId, how: .answered))
+            }
+        }
+    }
+
+    // MARK: - proc.queue の列の中
+
+    private func finish(reason: String) {
+        for id in pending.keys { continuation.yield(.requestResolved(id: id, how: .disconnected)) }
+        pending.removeAll()
+        let waiting = calls.values
+        calls.removeAll()
+        for done in waiting { done(.failure(.notRunning)) }
+        continuation.yield(.ended(reason: reason))
+        continuation.finish()
+    }
+
+    private func handle(line: Data) {
+        guard let json = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any] else { return }
+        let method = json["method"] as? String
+        if let method, let rawId = json["id"] {
+            handleServerRequest(method: method, rawId: rawId, params: json["params"] as? [String: Any] ?? [:])
+        } else if let method {
+            handleNotification(method, json["params"] as? [String: Any] ?? [:])
+        } else if let id = json["id"] as? Int, let done = calls.removeValue(forKey: id) {
+            if let result = json["result"] as? [String: Any] { done(.success(result)) }
+            else if json["result"] != nil { done(.success([:])) }
+            else { done(.failure(.writeFailed)) }
+        }
+    }
+
+    private func handleNotification(_ method: String, _ params: [String: Any]) {
+        switch method {
+        case "thread/status/changed":
+            let status = params["status"] as? [String: Any] ?? [:]
+            switch status["type"] as? String {
+            case "active":
+                let flags = status["activeFlags"] as? [String] ?? []
+                continuation.yield(.status(flags.isEmpty ? .running : .waiting))
+            case "idle": continuation.yield(.status(.idle))
+            case "systemError": continuation.yield(.status(.unknown))
+            default: break
+            }
+        case "turn/started":
+            currentTurnId = (params["turn"] as? [String: Any])?["id"] as? String
+        case "item/completed":
+            let item = params["item"] as? [String: Any] ?? [:]
+            if item["type"] as? String == "agentMessage", let text = item["text"] as? String, !text.isEmpty {
+                let date = (params["completedAtMs"] as? Double).map { Date(timeIntervalSince1970: $0 / 1000) }
+                continuation.yield(.message(ConnectionMessage(role: .assistant, text: text, date: date)))
+            }
+        case "turn/completed":
+            let turn = params["turn"] as? [String: Any] ?? [:]
+            currentTurnId = nil
+            continuation.yield(.turnFinished(isError: turn["status"] as? String == "failed"))
+        case "serverRequest/resolved":
+            // 答え途中なら印だけ付ける（まだ書き始めていなければ書かない。片づけは答えた側で）。それ以外は相手が取り消した
+            // 今の会話の知らせだけ反映する（176番 必須1）
+            if isCurrentThread(params), let id = params["requestId"].map(Self.key), var entry = pending[id] {
+                if entry.responding {
+                    entry.peerResolved = true
+                    pending[id] = entry
+                } else {
+                    pending[id] = nil
+                    continuation.yield(.requestResolved(id: id, how: .cancelled))
+                }
+            }
+        case "thread/tokenUsage/updated":
+            let usage = params["tokenUsage"] as? [String: Any] ?? [:]
+            let used = (usage["last"] as? [String: Any])?["totalTokens"] as? Double
+            if let used, let window = usage["modelContextWindow"] as? Double, window > 0 {
+                continuation.yield(.usage(ConnectionUsage(window: nil, status: nil, utilization: nil,
+                                                          contextPercent: used / window * 100)))
+            }
+        case "account/rateLimits/updated":
+            yieldRateLimits(params["rateLimits"] as? [String: Any])
+        default:
+            break
+        }
+    }
+
+    /// 利用上限。5h・7d は返ってくる順ではなく、窓の長さ（分）で見分ける（160番）
+    private func yieldRateLimits(_ snapshot: [String: Any]?) {
+        for key in ["primary", "secondary"] {
+            guard let w = snapshot?[key] as? [String: Any], let used = w["usedPercent"] as? Double else { continue }
+            let minutes = w["windowDurationMins"] as? Int
+            let name = minutes == 300 ? "five_hour" : minutes == 10080 ? "seven_day" : minutes.map { "\($0)m" }
+            continuation.yield(.usage(ConnectionUsage(window: name, status: nil, utilization: used, contextPercent: nil)))
+        }
+    }
+
+    /// 確かめた今の会話の知らせ・要求か。会話が決まる前・ID が無い・型ちがい・別の会話は false（176番 必須1）
+    private func isCurrentThread(_ params: [String: Any]) -> Bool {
+        guard let threadId, let got = params["threadId"] as? String else { return false }
+        return got == threadId
+    }
+
+    private static func key(_ rawId: Any) -> String {
+        if let n = rawId as? Int { return "n:\(n)" }
+        return "s:\(rawId)"
+    }
+
+    private func handleServerRequest(method: String, rawId: Any, params: [String: Any]) {
+        let id = Self.key(rawId)
+        guard !seenRequestIds.contains(id) else { return proc.fail("同じ要求 ID が2回届いた") }
+        seenRequestIds.insert(id)
+
+        // 確認・質問は、今の会話のものだけ受け付ける。ほかは画面に出さず、答えもしない（176番 必須1）
+        let threadBound = ["item/commandExecution/requestApproval", "item/fileChange/requestApproval", "item/tool/requestUserInput"]
+        if threadBound.contains(method), !isCurrentThread(params) { return }
+
+        let kind: ConnectionRequest.Kind
+        var allowable = false
+        var questions: [QuestionSpec] = []
+        switch method {
+        case "item/commandExecution/requestApproval":
+            let command = params["command"] as? String
+            kind = .permission(tool: "command", command: command, cwd: params["cwd"] as? String, detail: params["reason"] as? String)
+            // 許可できるのは、次をすべて満たすものだけ（175番 必須2）。ほかは拒否だけ
+            // - 命令が空でない文字列。種類が command（無い・型ちがいは不可）
+            // - 実行場所が、会話を始めたときに確かめた作業場所と同じ（無い・型ちがい・別の場所は不可）
+            // - 追加の権限・ネットワークの許可が付いていない
+            // - 返せる判断が無い、または一覧で accept を含む（一覧でない形は不可）
+            let decisionsOK: Bool
+            if Self.isNull(params["availableDecisions"]) {
+                decisionsOK = true
+            } else if let list = params["availableDecisions"] as? [Any] {
+                decisionsOK = list.contains { $0 as? String == "accept" }
+            } else {
+                decisionsOK = false
+            }
+            let cwdOK = (params["cwd"] as? String).flatMap(Self.realPath).map { $0 == threadCwd } ?? false
+            allowable = command.map { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? false
+                && params["kind"] as? String == "command"
+                && cwdOK
+                && Self.isNull(params["additionalPermissions"])
+                && Self.isNull(params["networkApprovalContext"])
+                && decisionsOK
+        case "item/fileChange/requestApproval":
+            // 変更の中身が要求に入っていないので、拒否だけ
+            kind = .permission(tool: "fileChange", command: nil, cwd: nil, detail: params["reason"] as? String)
+        case "item/tool/requestUserInput":
+            // 全問に、重ならない ID・文と、1つ以上の選択肢があり、秘密の入力でないときだけ質問として出す（175番 必須5）
+            let raw = params["questions"] as? [[String: Any]] ?? []
+            var usable = !raw.isEmpty
+            for q in raw {
+                let rawOptions = q["options"] as? [[String: Any]] ?? []
+                let options = rawOptions.compactMap { $0["label"] as? String }
+                guard let qid = q["id"] as? String, let text = q["question"] as? String,
+                      q["isSecret"] as? Bool == false, !options.isEmpty, options.count == rawOptions.count,
+                      !questions.contains(where: { $0.id == qid || $0.text == text }) else { usable = false; break }
+                questions.append(QuestionSpec(id: qid, text: text, options: options))
+            }
+            if usable {
+                kind = .question(questions.enumerated().map { i, q in
+                    InputRequest.Question(header: raw[i]["header"] as? String, text: q.text, options: q.options, multiSelect: false)
+                })
+            } else {
+                kind = .unsupported("requestUserInput")
+                questions = []
+            }
+        default:
+            // 知らない種類（ログインの更新など）: つなぎは止めず、「できません」と返す
+            unknownCount += 1
+            let reply: [String: Any] = ["id": rawId, "error": ["code": -32601, "message": "Agent Dashboard はこの要求に対応していません"]]
+            DispatchQueue.global().async { [weak self] in try? self?.proc.write(reply) }
+            return
+        }
+        pending[id] = Pending(rawId: rawId, kind: kind, allowable: allowable, questions: questions)
+        continuation.yield(.request(ConnectionRequest(id: id, generation: generation, kind: kind, allowable: allowable)))
+        continuation.yield(.status(.waiting))
+    }
+
+    private static func isNull(_ value: Any?) -> Bool { value == nil || value is NSNull }
+}

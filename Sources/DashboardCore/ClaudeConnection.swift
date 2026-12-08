@@ -1,0 +1,231 @@
+import Foundation
+
+/// Claude Code を画面なしで動かし、stream-json でやりとりする（161番 9節で試した形）。
+/// - `--permission-prompt-tool stdio` で、「実行してよいか」と選択肢の質問がこちらに届く。
+///   この指定は `--help` に単独の説明が無く、版が上がると変わるおそれがある（161番 4節）。
+/// - 子プロセスの動かし方・書き込みの期限・止め方・順番の決まりは LineProcess（共通）。
+///   この型の状態も LineProcess の queue の列の中でだけ触る。
+public final class ClaudeConnection: AgentConnection, @unchecked Sendable {
+    static let knownPaths = [
+        NSHomeDirectory() + "/.local/bin/claude",
+        "/opt/homebrew/bin/claude",
+        "/usr/local/bin/claude",
+    ]
+    /// 許可してよい Bash の要求の、届いた中身の項目（試して確かめた形。すべて画面に出せる）
+    static let allowableBashKeys: Set<String> = ["command", "description"]
+
+    /// 本物の claude の場所。cmux の中継は除く
+    public static func findExecutable() -> String? {
+        LineProcess.find("claude", knownPaths: knownPaths)
+    }
+
+    public let events: AsyncStream<ConnectionEvent>
+    public let generation: Int
+    /// 標準エラーに出た量（中身は読まない）
+    public var stderrBytes: Int { proc.queue.sync { proc.stderrCount } }
+
+    private struct Pending {
+        let kind: ConnectionRequest.Kind
+        let input: [String: Any]
+        let allowable: Bool
+        /// 答えを送っている途中（二重に送らない）
+        var responding = false
+    }
+
+    private let continuation: AsyncStream<ConnectionEvent>.Continuation
+    private let executable: String?
+    private let extraArgs: [String]
+    private let proc = LineProcess(label: "ClaudeConnection")
+
+    // ここから下は proc.queue の列の中でだけ触る
+    private var started = false
+    private var pending: [String: Pending] = [:]
+    private var seenRequestIds: Set<String> = []
+
+    /// extraArgs: 道具・設定の読み方・モデルなど、足したい指定
+    public init(executable: String? = nil, extraArgs: [String] = []) {
+        self.executable = executable ?? Self.findExecutable()
+        self.extraArgs = extraArgs
+        generation = ConnectionGeneration.next()
+        (events, continuation) = AsyncStream.makeStream(of: ConnectionEvent.self)
+        proc.onLine = { [weak self] line in self?.handle(line: line) }
+        proc.onFinish = { [weak self] reason in self?.finish(reason: reason) }
+    }
+
+    public func start(folder: URL, resume sessionId: String?) throws {
+        try proc.queue.sync {
+            guard !started else { throw ConnectionError.alreadyStarted }
+            started = true
+        }
+        guard let executable else {
+            proc.finishWithoutProcess("見つからない")
+            throw ConnectionError.notFound
+        }
+        var args = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+                    "--permission-prompts", "host", "--permission-prompt-tool", "stdio"]
+        if let sessionId { args += ["--resume", sessionId] }
+        args += extraArgs
+        do { try proc.start(executable: executable, arguments: args, folder: folder) } catch {
+            proc.finishWithoutProcess("起動できなかった")
+            throw error
+        }
+    }
+
+    public func send(_ text: String) throws {
+        try proc.queue.sync {
+            guard proc.accepting else { throw ConnectionError.notRunning }
+            // 書く前に流す（相手がすぐ答えても、running が idle の後に来ないように）
+            continuation.yield(.status(.running))
+        }
+        try proc.write(["type": "user", "message": ["role": "user", "content": text], "parent_tool_use_id": NSNull()])
+    }
+
+    public func answer(requestId: String, generation: Int, answers: [String: String]) throws {
+        let entry = try reserve(requestId: requestId, generation: generation, allow: true) {
+            if case .question = $0 { return true } else { return false }
+        }
+        var updated = entry.input
+        updated["answers"] = answers
+        try respond(requestId: requestId, ["behavior": "allow", "updatedInput": updated])
+    }
+
+    public func decide(requestId: String, generation: Int, allow: Bool) throws {
+        let entry = try reserve(requestId: requestId, generation: generation, allow: allow) {
+            switch $0 {
+            case .permission: return true
+            case .unsupported: return !allow
+            case .question: return false
+            }
+        }
+        if allow {
+            try respond(requestId: requestId, ["behavior": "allow", "updatedInput": entry.input])
+        } else {
+            try respond(requestId: requestId, ["behavior": "deny", "message": "ユーザーが拒否しました"])
+        }
+    }
+
+    /// 作業を止める（SDK の作りから読んだ形。まだ試していない）
+    public func interrupt() throws {
+        try proc.queue.sync { guard proc.accepting else { throw ConnectionError.notRunning } }
+        try proc.write(["type": "control_request", "request_id": UUID().uuidString, "request": ["subtype": "interrupt"]])
+    }
+
+    public func stop() { proc.stop() }
+
+    // MARK: - 答える
+
+    /// 待っている要求を「答えている途中」にする。世代ちがい・無い・途中・種類ちがい・許可できない形は断る
+    private func reserve(requestId: String, generation: Int, allow: Bool,
+                         matches: (ConnectionRequest.Kind) -> Bool) throws -> Pending {
+        try proc.queue.sync {
+            guard proc.accepting, generation == self.generation, var entry = pending[requestId], !entry.responding else {
+                throw ConnectionError.staleRequest
+            }
+            guard matches(entry.kind) else { throw ConnectionError.wrongAnswerKind }
+            if allow, case .permission = entry.kind, !entry.allowable { throw ConnectionError.notAllowable }
+            entry.responding = true
+            pending[requestId] = entry
+            continuation.yield(.status(.running))
+            return entry
+        }
+    }
+
+    /// 答えを書く。書き始める直前に、要求がまだ答え途中で残っているかを確かめる（取り消し・止めたあとは書かない）
+    private func respond(requestId: String, _ response: [String: Any]) throws {
+        try proc.write(["type": "control_response",
+                        "response": ["subtype": "success", "request_id": requestId, "response": response]],
+                       skipError: .staleRequest,
+                       valid: { [unowned self] in pending[requestId]?.responding == true })
+        proc.queue.sync {
+            if pending.removeValue(forKey: requestId) != nil {
+                continuation.yield(.requestResolved(id: requestId, how: .answered))
+            }
+        }
+    }
+
+    // MARK: - proc.queue の列の中
+
+    private func finish(reason: String) {
+        for id in pending.keys { continuation.yield(.requestResolved(id: id, how: .disconnected)) }
+        pending.removeAll()
+        continuation.yield(.ended(reason: reason))
+        continuation.finish()
+    }
+
+    private func handle(line: Data) {
+        guard let json = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any] else { return }
+        switch json["type"] as? String {
+        case "system":
+            if json["subtype"] as? String == "init", let sessionId = json["session_id"] as? String {
+                continuation.yield(.started(sessionId: sessionId, version: json["claude_code_version"] as? String,
+                                            tools: json["tools"] as? [String] ?? []))
+            }
+        case "assistant":
+            let content = (json["message"] as? [String: Any])?["content"] as? [[String: Any]] ?? []
+            let text = content.compactMap { $0["type"] as? String == "text" ? $0["text"] as? String : nil }.joined()
+            if !text.isEmpty {
+                continuation.yield(.message(ConnectionMessage(role: .assistant, text: text,
+                                                              date: Pairs.parseDate(json["timestamp"] as? String))))
+            }
+        case "control_request":
+            handleRequest(json)
+        case "control_cancel_request":
+            if let id = json["request_id"] as? String, pending.removeValue(forKey: id) != nil {
+                continuation.yield(.requestResolved(id: id, how: .cancelled))
+            }
+        case "rate_limit_event":
+            let info = json["rate_limit_info"] as? [String: Any] ?? [:]
+            continuation.yield(.usage(ConnectionUsage(window: info["rateLimitType"] as? String,
+                                                      status: info["status"] as? String,
+                                                      utilization: info["utilization"] as? Double,
+                                                      contextPercent: nil)))
+        case "result":
+            continuation.yield(.turnFinished(isError: json["is_error"] as? Bool ?? false))
+            continuation.yield(.status(pending.isEmpty ? .idle : .waiting))
+        default:
+            break
+        }
+    }
+
+    private func handleRequest(_ json: [String: Any]) {
+        let request = json["request"] as? [String: Any] ?? [:]
+        // 要求 ID・種類が無い・同じ ID が2回・知らない種類は、黙って捨てずに、つなぎの失敗にする
+        guard let id = json["request_id"] as? String else { return proc.fail("要求 ID の無い要求が届いた") }
+        guard !seenRequestIds.contains(id) else { return proc.fail("同じ要求 ID が2回届いた") }
+        seenRequestIds.insert(id)
+        guard request["subtype"] as? String == "can_use_tool" else { return proc.fail("知らない種類の要求が届いた") }
+        guard let tool = request["tool_name"] as? String else { return proc.fail("道具の名前の無い要求が届いた") }
+        let input = request["input"] as? [String: Any] ?? [:]
+
+        let kind: ConnectionRequest.Kind
+        let allowable: Bool
+        if tool == "AskUserQuestion" {
+            if let questions = Self.questions(input), !questions.isEmpty {
+                kind = .question(questions)
+            } else {
+                kind = .unsupported("AskUserQuestion")
+            }
+            allowable = false
+        } else {
+            let command = input["command"] as? String
+            kind = .permission(tool: tool, command: command, cwd: nil, detail: input["description"] as? String)
+            // 試して確かめた形（Bash で、中身が命令と説明だけ）だけ許可できる。ほかは拒否だけ
+            allowable = tool == "Bash" && command != nil && Set(input.keys).isSubset(of: Self.allowableBashKeys)
+        }
+        pending[id] = Pending(kind: kind, input: input, allowable: allowable)
+        continuation.yield(.request(ConnectionRequest(id: id, generation: generation, kind: kind, allowable: allowable)))
+        continuation.yield(.status(.waiting))
+    }
+
+    private static func questions(_ input: [String: Any]) -> [InputRequest.Question]? {
+        guard let raw = input["questions"] as? [[String: Any]] else { return nil }
+        var result: [InputRequest.Question] = []
+        for q in raw {
+            guard let text = q["question"] as? String else { return nil }
+            let options = (q["options"] as? [[String: Any]] ?? []).compactMap { $0["label"] as? String }
+            result.append(InputRequest.Question(header: q["header"] as? String, text: text, options: options,
+                                                multiSelect: q["multiSelect"] as? Bool ?? false))
+        }
+        return result
+    }
+}

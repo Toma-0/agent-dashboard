@@ -1,0 +1,131 @@
+#!/usr/bin/env -S python3 -I
+"""Claude Code のふりをする試し用（171番）。--scenario <名前> で動きを変える。本物の Claude は呼ばない。"""
+import json, sys, threading, time
+
+args = sys.argv
+sc = args[args.index("--scenario") + 1]
+out = sys.stdout.buffer
+
+def emit(o):
+    out.write(json.dumps(o, ensure_ascii=False).encode() + b"\n"); out.flush()
+
+def emit_split(o):
+    # 7バイトずつ送る（行の途中・UTF-8 の文字の途中でも切れる）
+    data = json.dumps(o, ensure_ascii=False).encode() + b"\n"
+    for i in range(0, len(data), 7):
+        out.write(data[i:i + 7]); out.flush(); time.sleep(0.0005)
+
+def readline():
+    line = sys.stdin.buffer.readline()
+    return json.loads(line) if line else None
+
+def init(): emit({"type": "system", "subtype": "init", "session_id": "mock-session", "claude_code_version": "mock", "tools": ["Bash"]})
+def text(t): return {"type": "assistant", "message": {"content": [{"type": "text", "text": t}]}}
+def result(err=False): emit({"type": "result", "subtype": "success", "is_error": err, "result": "ok"})
+def request(rid, tool, inp, subtype="can_use_tool"):
+    emit({"type": "control_request", "request_id": rid, "request": {"subtype": subtype, "tool_name": tool, "input": inp}})
+
+if sc == "pair":
+    # 直接の組の試し（178番）: 送られるたびに答える。"ask" を含むと選択肢の質問を出し、届いた答えを発言にする
+    n = 0
+    while True:
+        m = readline()
+        if m is None: break
+        if m.get("type") != "user": continue
+        init()
+        if "ask" in m["message"]["content"]:
+            n += 1
+            request(f"q{n}", "AskUserQuestion", {"questions": [{"question": "好きな色は？", "header": "色", "multiSelect": False,
+                                                              "options": [{"label": "青"}, {"label": "水色"}]}]})
+            r = readline()
+            ans = (r or {}).get("response", {}).get("response", {}).get("updatedInput", {}).get("answers")
+            emit(text("answer=" + json.dumps(ans, ensure_ascii=False))); result()
+        else:
+            emit(text("pong")); result()
+elif sc == "burst":
+    readline(); init()
+    def spam():
+        for _ in range(4000): sys.stderr.write("x" * 500 + "\n")
+        sys.stderr.flush()
+    th = threading.Thread(target=spam); th.start()
+    for i in range(300):
+        (emit_split if i % 10 == 0 else emit)(text(f"あいう漢字-{i}"))
+    th.join(); result()
+    readline()
+elif sc == "result-then-exit":
+    readline(); init(); emit(text("最後の発言")); result()
+    sys.exit(0)
+elif sc in ("permission", "permission-extra"):
+    readline(); init()
+    inp = {"command": "touch x", "description": "d"}
+    if sc == "permission-extra": inp["dangerouslyDisableSandbox"] = True
+    request("r1", "Bash", inp)
+    behaviors = []
+    while True:
+        msg = readline()
+        if msg is None: break
+        if msg.get("type") == "control_response":
+            behaviors.append(msg["response"]["response"]["behavior"])
+            emit(text("behaviors=" + ",".join(behaviors))); result()
+elif sc == "dup-id":
+    readline(); init()
+    request("r1", "Bash", {"command": "ls", "description": "d"})
+    request("r1", "Bash", {"command": "rm -rf x", "description": "d"})
+    time.sleep(30)
+elif sc == "unknown":
+    readline(); init()
+    request("r9", "Bash", {}, subtype="mystery")
+    time.sleep(30)
+elif sc == "no-read":
+    init()
+    time.sleep(30)
+
+# ---- 172番で足した場面 ----
+import os, select, signal
+raw = b""
+def read_raw(timeout):
+    """os.read で読む（select と合わせるため）。timeout 秒なにも来なければ戻る。None は入力が閉じた"""
+    global raw
+    lines = []
+    while True:
+        r, _, _ = select.select([0], [], [], timeout)
+        if not r: return lines
+        chunk = os.read(0, 1 << 20)
+        if not chunk:
+            lines.append(None); return lines
+        raw += chunk
+        while b"\n" in raw:
+            l, raw = raw.split(b"\n", 1)
+            lines.append(json.loads(l))
+def report(lines):
+    kinds = [m.get("type") for m in lines if m]
+    emit(text("got=" + ",".join(kinds)))
+
+if sc == "stop-queue":
+    # 要求を出して3秒読まない → そのあと入力が閉じるまで読み、届いたものを知らせる
+    init(); request("r1", "Bash", {"command": "ls", "description": "d"})
+    time.sleep(3)
+    got = []
+    while not got or got[-1] is not None:
+        got += read_raw(20)
+        if not got: break
+    report(got); result()
+elif sc == "cancel-queue":
+    # 要求を出し、1秒後に取り消す。3秒後から読み、1.5秒なにも来なくなったら届いたものを知らせる
+    init(); request("r1", "Bash", {"command": "ls", "description": "d"})
+    time.sleep(1)
+    emit({"type": "control_cancel_request", "request_id": "r1"})
+    time.sleep(2)
+    got = read_raw(1.5)
+    report(got); result()
+    while True:
+        more = read_raw(30)
+        if not more or more[-1] is None: break
+elif sc == "close-stdout":
+    init()
+    os.close(1)
+    time.sleep(60)
+elif sc == "ignore-term":
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    init()
+    time.sleep(60)

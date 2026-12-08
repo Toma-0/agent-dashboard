@@ -1,0 +1,118 @@
+import AppKit
+import SwiftUI
+import DashboardCore
+
+struct PaneTerminal: NSViewRepresentable {
+    let lines: [String]
+    let kind: AgentKind
+    let muted: Bool
+    var followsBottom = true
+    let select: () -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(followsBottom: followsBottom) }
+
+    func makeNSView(context: Context) -> NSScrollView {
+        Self.makeScroll(coordinator: context.coordinator)
+    }
+
+    static func makeScroll(coordinator: Coordinator) -> NSScrollView {
+        let scroll = NSScrollView()
+        scroll.drawsBackground = false
+        scroll.hasVerticalScroller = true
+        scroll.hasHorizontalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.scrollerStyle = .legacy
+        scroll.scrollerKnobStyle = .light
+        scroll.contentView.postsBoundsChangedNotifications = true
+
+        let text = PaneTextView(frame: .zero)
+        text.isEditable = false
+        text.isSelectable = false
+        text.drawsBackground = false
+        text.textContainerInset = coordinator.followsBottom
+            ? PreviewTypography.inset
+            : NSSize(width: PreviewTypography.inset.width, height: 2)
+        text.isHorizontallyResizable = true
+        text.isVerticallyResizable = true
+        text.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        text.textContainer?.widthTracksTextView = false
+        text.textContainer?.containerSize = NSSize(width: CGFloat.greatestFiniteMagnitude,
+                                                   height: CGFloat.greatestFiniteMagnitude)
+        text.setAccessibilityLabel("画面の末尾")
+        scroll.documentView = text
+        coordinator.attach(scroll)
+        return scroll
+    }
+
+    func updateNSView(_ scroll: NSScrollView, context: Context) {
+        (scroll.documentView as? PaneTextView)?.select = select
+        context.coordinator.receive(lines, kind: kind, muted: muted)
+    }
+
+    final class PaneTextView: NSTextView {
+        var select: (() -> Void)?
+
+        override func mouseDown(with event: NSEvent) {
+            select?()
+        }
+    }
+
+    final class Coordinator: NSObject {
+        private struct Snapshot: Equatable {
+            let lines: [String]
+            let kind: AgentKind
+            let muted: Bool
+        }
+
+        private weak var scroll: NSScrollView?
+        private var shown: Snapshot?
+        private var latest: Snapshot?
+        private var applying = false
+        let followsBottom: Bool
+
+        init(followsBottom: Bool = true) {
+            self.followsBottom = followsBottom
+        }
+
+        func attach(_ scroll: NSScrollView) {
+            self.scroll = scroll
+            NotificationCenter.default.addObserver(self, selector: #selector(boundsChanged),
+                                                   name: NSView.boundsDidChangeNotification, object: scroll.contentView)
+        }
+
+        deinit { NotificationCenter.default.removeObserver(self) }
+
+        func receive(_ lines: [String], kind: AgentKind, muted: Bool) {
+            latest = Snapshot(lines: lines, kind: kind, muted: muted)
+            applyLatest()
+        }
+
+        @objc private func boundsChanged(_ note: Notification) {
+            applyLatest()
+        }
+
+        private func applyLatest() {
+            guard !applying, let scroll, let text = scroll.documentView as? PaneTextView,
+                  let latest, latest != shown else { return }
+            let visible = scroll.documentVisibleRect
+            // An old snapshot remains readable while newer output is arriving.
+            guard !followsBottom || shown == nil || text.bounds.maxY - visible.maxY <= 2 else { return }
+            applying = true
+            defer { applying = false }
+            text.textStorage?.setAttributedString(PreviewTypography.text(latest.lines, kind: latest.kind, muted: latest.muted))
+            if let layout = text.layoutManager, let container = text.textContainer {
+                layout.ensureLayout(for: container)
+                let used = layout.usedRect(for: container)
+                text.setFrameSize(NSSize(
+                    width: max(scroll.contentSize.width, ceil(used.maxX) + 2 * text.textContainerInset.width),
+                    height: max(scroll.contentSize.height, ceil(used.maxY) + 2 * text.textContainerInset.height)
+                ))
+            }
+            shown = latest
+            let clip = scroll.contentView
+            let bottom = max(0, text.frame.height - clip.bounds.height)
+            clip.scroll(to: NSPoint(x: visible.minX, y: followsBottom ? bottom : min(visible.minY, bottom)))
+            scroll.reflectScrolledClipView(clip)
+        }
+    }
+}

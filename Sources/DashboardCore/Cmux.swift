@@ -1,0 +1,114 @@
+import Foundation
+
+/// cmux のコマンドを呼ぶ。アプリは cmux の外（Finder など）から開かれ、PATH が短いことがあるので、決まった場所も探す。
+public enum Cmux {
+    static let knownPaths = [
+        "/Applications/cmux.app/Contents/Resources/bin/cmux",
+        "/opt/homebrew/bin/cmux",
+        "/usr/local/bin/cmux",
+    ]
+
+    static let executable: String? = {
+        let fromPath = (ProcessInfo.processInfo.environment["PATH"] ?? "").split(separator: ":")
+            .map { "\($0)/cmux" }
+        return (fromPath + knownPaths).first { FileManager.default.isExecutableFile(atPath: $0) }
+    }()
+
+    /// 終わるまで待って、標準出力を返す。失敗したら CmuxError。
+    /// 送る本文が入ることがあるので、引数・標準出力・標準エラーはエラーの文にも記録にも使わない。
+    static func run(_ args: [String], timeout: TimeInterval = 5) throws -> String {
+        guard let executable else { throw CmuxError.notFound }
+        return try runProcess(executable, args, timeout: timeout)
+    }
+}
+
+/// cmux の操作の失敗。画面に出す文は、送る本文を含まない決まった文だけにする。
+public enum CmuxError: Error, Equatable, CustomStringConvertible {
+    case notFound
+    case timedOut
+    case launchFailed
+    /// 宛先に書きかけの入力がある
+    case targetHasDraft
+    /// 宛先が質問または確認への入力待ち
+    case targetAwaitingAnswer
+    case failed(exitCode: Int32)
+    case workspaceStillOpen(String)
+
+    public var description: String {
+        switch self {
+        case .notFound: return "cmux が見つかりません"
+        case .timedOut: return "cmux が時間内に終わりませんでした"
+        case .launchFailed: return "cmux を実行できませんでした"
+        case .targetHasDraft: return "宛先に書きかけの入力があります"
+        case .targetAwaitingAnswer: return "宛先が質問または確認への入力待ちです"
+        case .failed(let code): return "cmux が失敗しました（終了コード \(code)）"
+        case .workspaceStillOpen(let ref): return "ワークスペース \(ref) を閉じられませんでした"
+        }
+    }
+
+    /// cmux の返事から、わかっている理由だけを見分ける（今の版の _KNOWN_CMUX_ERRORS と同じ言葉）
+    static func from(answer: String, exitCode: Int32) -> CmuxError {
+        if answer.contains("holds text someone is typing") { return .targetHasDraft }
+        if answer.contains("waiting on a question or dialog") { return .targetAwaitingAnswer }
+        if answer.contains("timed out") { return .timedOut }
+        return .failed(exitCode: exitCode)
+    }
+}
+
+/// プロセスを動かして待つ。時間切れなら止めて CmuxError.timedOut。
+func runProcess(_ path: String, _ args: [String], timeout: TimeInterval = 5) throws -> String {
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: path)
+    process.arguments = args
+    let out = Pipe()
+    let err = Pipe()
+    process.standardOutput = out
+    process.standardError = err
+    do { try process.run() } catch { throw CmuxError.launchFailed }
+    // 出力が大きいと詰まるので、待つ前に読み始める
+    var outData = Data()
+    var errData = Data()
+    let group = DispatchGroup()
+    group.enter()
+    DispatchQueue.global().async { outData = out.fileHandleForReading.readDataToEndOfFile(); group.leave() }
+    group.enter()
+    DispatchQueue.global().async { errData = err.fileHandleForReading.readDataToEndOfFile(); group.leave() }
+    if group.wait(timeout: .now() + timeout) == .timedOut {
+        process.terminate()
+        throw CmuxError.timedOut
+    }
+    process.waitUntilExit()
+    guard process.terminationStatus == 0 else {
+        let answer = String(decoding: errData, as: UTF8.self) + "\n" + String(decoding: outData, as: UTF8.self)
+        throw CmuxError.from(answer: answer, exitCode: process.terminationStatus)
+    }
+    return String(decoding: outData, as: UTF8.self)
+}
+
+/// ペインへの操作（今の版の actions.py と同じ手順）
+public enum Actions {
+    /// 文章を送る: 本文を貼り付け（--paste。本文中の改行を Enter にしない）→ 0.5秒待つ → Enter。
+    /// force: 質問・確認の画面が開いていても送る（その画面への回答として、画面ではっきり確定したときだけ使う）。
+    /// force でないときは、送っている途中に許可の確認が出ても承認しないよう、Enter も force しない。
+    /// 時間がかかるので、画面の外の処理から呼ぶこと。
+    public static func sendMessage(to agent: Agent, text: String, force: Bool = false) throws {
+        var args = ["send", "--paste", "--workspace", agent.workspaceRef, "--surface", agent.surfaceRef]
+        if force { args.append("--force") }
+        _ = try Cmux.run(args + ["--", text])
+        Thread.sleep(forTimeInterval: 0.5)
+        try sendKey(to: agent, key: "enter", force: force)
+    }
+
+    /// キーを送る（例: "enter"、"escape"、"up"）。force は sendMessage と同じ。
+    public static func sendKey(to agent: Agent, key: String, force: Bool = false) throws {
+        var args = ["send-key", "--workspace", agent.workspaceRef, "--surface", agent.surfaceRef]
+        if force { args.append("--force") }
+        _ = try Cmux.run(args + [key])
+    }
+
+    /// cmux でそのペインを手前に出す
+    public static func focus(_ agent: Agent) throws {
+        _ = try Cmux.run(["select-workspace", "--workspace", agent.workspaceRef])
+        _ = try Cmux.run(["focus-pane", "--pane", agent.paneRef, "--workspace", agent.workspaceRef])
+    }
+}
