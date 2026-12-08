@@ -154,6 +154,10 @@ public final class CmuxSource: TerminalPairSource, @unchecked Sendable {
             let stillOpen = after.sections.isDialog
                 || (after.status == .waiting && ops.request(Self.rawId(key.target.pairId) ?? "", after)?.id == request.id)
             guard !stillOpen else { throw PairHubError.failed(PairActions.Failure.questionStillOpen.description) }
+            // 同じペインで別の入力待ちに移っていたら、前の答えを入れない（182番 必須2）
+            guard after.status != .waiting else { throw PairHubError.changedQuestion }
+            // 画面を読めず、閉じたか確かめられないときも送らない（184番 必須1）
+            guard after.status != .unknown else { throw PairHubError.failed(PairActions.Failure.questionStillOpen.description) }
             try ops.sendMessage(after, PairActions.answerText(request, cleaned), false)
         }
     }

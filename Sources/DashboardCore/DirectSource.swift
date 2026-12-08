@@ -7,14 +7,16 @@ import Foundation
 /// - 履歴は、このアプリが開いている間に送ったもの・届いた発言だけ（再開前の会話は出ない。178番 D）
 /// - 相方への取り次ぎは、まだ作らない（やり方が決まっていない。178番 D）
 public actor DirectSource: ManagedPairSource {
-    /// つなぎを作る（試しでは、ふりに差し替える）
+    /// つなぎを作る（試しでは、ふりに差し替える）。渡す値は子に渡す環境変数（AGENT_DASHBOARD_PAIR_ID）
     public struct Factory: Sendable {
-        public var claude: @Sendable () -> AgentConnection
-        public var codex: @Sendable () -> AgentConnection
+        public var claude: @Sendable (_ environment: [String: String]) -> AgentConnection
+        public var codex: @Sendable (_ environment: [String: String]) -> AgentConnection
 
-        public static let live = Factory(claude: { ClaudeConnection() }, codex: { CodexConnection() })
+        public static let live = Factory(claude: { ClaudeConnection(environment: $0) },
+                                         codex: { CodexConnection(environment: $0) })
 
-        public init(claude: @escaping @Sendable () -> AgentConnection, codex: @escaping @Sendable () -> AgentConnection) {
+        public init(claude: @escaping @Sendable ([String: String]) -> AgentConnection,
+                    codex: @escaping @Sendable ([String: String]) -> AgentConnection) {
             self.claude = claude
             self.codex = codex
         }
@@ -41,17 +43,29 @@ public actor DirectSource: ManagedPairSource {
     }
 
     public nonisolated let origin = PairOrigin.direct
+    /// 子に渡す、組の ID の環境変数の名前。作業内容の一言は ~/.claude/cmux/task/direct-<UUID>.json から読む
+    public static let pairIdEnvironment = "AGENT_DASHBOARD_PAIR_ID"
     private let store: PairStore
+    private let taskDir: URL
     private let factory: Factory
     private var pairs: [String: Runtime] = [:]
     private var order: [String] = []
+    /// 保存した一覧を読めなかった（このあいだは保存しない。ファイルはそのまま）
+    private var loadError: String?
+    /// 会話の ID などを保存できなかった
+    private var saveWarning: String?
 
-    public init(store: PairStore = PairStore(), factory: Factory = .live) {
+    public init(store: PairStore = PairStore(), factory: Factory = .live, taskDir: URL = Collector.taskDir) {
         self.store = store
         self.factory = factory
-        for stored in store.load() {
-            pairs[stored.id] = Runtime(stored: stored)
-            order.append(stored.id)
+        self.taskDir = taskDir
+        do {
+            for stored in try store.load() {
+                pairs[stored.id] = Runtime(stored: stored)
+                order.append(stored.id)
+            }
+        } catch {
+            loadError = "保存した組の一覧（direct-pairs.json）を読めませんでした。ファイルはそのままにして、保存を止めています"
         }
     }
 
@@ -63,12 +77,13 @@ public actor DirectSource: ManagedPairSource {
 
     private func state(_ id: String, _ runtime: Runtime) -> PairState {
         let pairId = PairOrigin.direct.prefix + id
+        let tasks = readTasks(id)
         let members = [AgentKind.claude, .codex].map { kind -> MemberState in
             let m = runtime.members[kind] ?? Member()
             let target = TargetKey(pairId: pairId, agent: kind, generation: m.generation, conversation: m.conversation, pane: nil)
             let pending = m.pending.map { Self.pending($0, target: target, date: m.pendingDates[$0.id]) }
             return MemberState(target: target, status: m.status, connection: m.state, contextPercent: m.contextPercent,
-                               fiveHour: m.fiveHour, sevenDay: m.sevenDay, task: nil, pending: pending, cmuxAgent: nil)
+                               fiveHour: m.fiveHour, sevenDay: m.sevenDay, task: tasks[kind.rawValue], pending: pending, cmuxAgent: nil)
         }
         return PairState(id: pairId, name: runtime.stored.name, origin: .direct, folder: runtime.stored.folder,
                          members: members, capabilities: .manage, watchedBy: nil)
@@ -91,6 +106,16 @@ public actor DirectSource: ManagedPairSource {
         return PendingRequest(key: RequestKey(target: target, requestId: request.id), kind: kind, date: date, cmuxOrigin: nil)
     }
 
+    /// 作業内容の一言（set-task.sh と同じ形の JSON。{"claude": ..., "codex": ...}）。無ければ空
+    private func readTasks(_ id: String) -> [String: String] {
+        let url = taskDir.appendingPathComponent("direct-\(id).json")
+        guard let data = try? Data(contentsOf: url),
+              let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return [:] }
+        return dict.compactMapValues { $0 as? String }
+    }
+
+    public func warning() async -> String? { loadError ?? saveWarning }
+
     public func history(pairId: String) async -> [PairMessage] {
         guard let id = Self.rawId(pairId) else { return [] }
         return pairs[id]?.messages ?? []
@@ -104,9 +129,11 @@ public actor DirectSource: ManagedPairSource {
             throw PairHubError.failed("フォルダが見つかりません")
         }
         let id = UUID().uuidString
-        pairs[id] = Runtime(stored: StoredPair(id: id, name: name, folder: folder.path))
+        let stored = StoredPair(id: id, name: name, folder: folder.path)
+        // 保存できてから一覧に入れる（182番 必須1）
+        try persist(storedList() + [stored])
+        pairs[id] = Runtime(stored: stored)
         order.append(id)
-        try persist()
         try await openPair(PairOrigin.direct.prefix + id)
         return PairOrigin.direct.prefix + id
     }
@@ -117,7 +144,8 @@ public actor DirectSource: ManagedPairSource {
         let folder = URL(fileURLWithPath: runtime.stored.folder)
         for kind in [AgentKind.claude, .codex] {
             runtime.members[kind]?.connection?.stop()
-            let connection = kind == .claude ? factory.claude() : factory.codex()
+            let environment = [Self.pairIdEnvironment: "direct-" + id]
+            let connection = kind == .claude ? factory.claude(environment) : factory.codex(environment)
             var member = Member()
             member.connection = connection
             member.generation = connection.generation
@@ -155,11 +183,19 @@ public actor DirectSource: ManagedPairSource {
 
     /// つなぎを止めて、一覧と保存から外す。会話の記録は消さない（179番 必須3）
     public func removePair(_ pairId: String) async throws {
+        guard let id = Self.rawId(pairId), pairs[id] != nil else { throw PairHubError.notFound }
+        try persist(storedList().filter { $0.id != id })
         try await closePair(pairId)
-        guard let id = Self.rawId(pairId) else { return }
         pairs[id] = nil
         order.removeAll { $0 == id }
-        try persist()
+    }
+
+    public func renamePair(_ pairId: String, name: String) async throws {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { throw PairHubError.failed("名前が空です") }
+        guard let id = Self.rawId(pairId), pairs[id] != nil else { throw PairHubError.notFound }
+        try persist(storedList().map { $0.id == id ? { var s = $0; s.name = trimmed; return s }($0) : $0 })
+        pairs[id]?.stored.name = trimmed
     }
 
     // MARK: - 送る・答える
@@ -169,8 +205,10 @@ public actor DirectSource: ManagedPairSource {
         // 画像は、Claude 側をまだ試していないので受けない。直接の組の要求は answer・decide で答える
         guard attachments.isEmpty, replyTo == nil else { throw PairHubError.notSupported }
         let (id, connection) = try current(target)
-        pairs[id]?.messages.append(PairMessage(source: target.agent, from: .user, to: .agent(target.agent), text: text, date: Date()))
+        let date = Date()
         try await Self.run { try connection.send(text) }
+        // 送れてから履歴に入れる（182番 任意2）
+        pairs[id]?.messages.append(PairMessage(source: target.agent, from: .user, to: .agent(target.agent), text: text, date: date))
     }
 
     public func answer(_ key: RequestKey, answers: [String: [String]]) async throws {
@@ -179,13 +217,22 @@ public actor DirectSource: ManagedPairSource {
             throw PairHubError.staleRequest
         }
         guard case .question(let questions) = request.kind else { throw PairHubError.invalidAnswer }
-        // 番号 → 質問の文に戻す。全問に1つずつ（複数選べる質問は「、」でつなぐ。Claude での形はまだ確かめていない）
+        // 番号 → 質問の文に戻す。正しく戻せない形は答えない（182番 必須3）
+        // - 同じ文の質問が2つあると、文を鍵にした答えが上書きされる
+        // - 複数選べる質問は、Claude への渡し方をまだ確かめていない
+        guard Set(questions.map(\.text)).count == questions.count else {
+            throw PairHubError.failed("同じ文の質問が2つあるので、ここからは答えられません")
+        }
+        guard !questions.contains(where: \.multiSelect) else {
+            throw PairHubError.failed("複数選べる質問には、まだ答えられません")
+        }
         guard Set(answers.keys) == Set(questions.indices.map(String.init)) else { throw PairHubError.invalidAnswer }
         var byText: [String: String] = [:]
         for (index, q) in questions.enumerated() {
             let chosen = answers[String(index)] ?? []
-            guard !chosen.isEmpty, q.multiSelect || chosen.count == 1 else { throw PairHubError.invalidAnswer }
-            byText[q.text] = chosen.joined(separator: "、")
+            // 出した選択肢のどれか1つだけ
+            guard chosen.count == 1, q.options.contains(chosen[0]) else { throw PairHubError.invalidAnswer }
+            byText[q.text] = chosen[0]
         }
         let generation = key.target.generation, requestId = key.requestId
         try await Self.run { try connection.answer(requestId: requestId, generation: generation, answers: byText) }
@@ -230,8 +277,15 @@ public actor DirectSource: ManagedPairSource {
         }
     }
 
-    private func persist() throws {
-        try store.save(order.compactMap { pairs[$0]?.stored })
+    private func storedList() -> [StoredPair] {
+        order.compactMap { pairs[$0]?.stored }
+    }
+
+    /// 保存する。読めなかった一覧があるあいだは保存しない（上書きしない）
+    private func persist(_ list: [StoredPair]) throws {
+        if let loadError { throw PairHubError.failed(loadError) }
+        do { try store.save(list) } catch { throw PairHubError.failed("保存できませんでした") }
+        saveWarning = nil
     }
 
     /// 起動し終えた。途中で切れていなければ「つながっている」にする
@@ -258,7 +312,9 @@ public actor DirectSource: ManagedPairSource {
                 pairs[id]?.stored.codexThread = sessionId
                 pairs[id]?.stored.codexVersion = version
             }
-            try? persist()
+            do { try persist(storedList()) } catch {
+                saveWarning = "会話の ID を保存できませんでした（アプリを閉じたあと、今回の会話を再開できないかもしれません）"
+            }
         case .status(let status):
             member.status = status
         case .message(let message):

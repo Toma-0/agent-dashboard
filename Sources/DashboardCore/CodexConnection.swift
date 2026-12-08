@@ -55,6 +55,7 @@ public final class CodexConnection: AgentConnection, @unchecked Sendable {
     private let sandbox: String
     private let approvalPolicy: String
     private let model: String?
+    private let environment: [String: String]
     private let proc = LineProcess(label: "CodexConnection")
 
     // ここから下は proc.queue の列の中でだけ触る
@@ -72,8 +73,9 @@ public final class CodexConnection: AgentConnection, @unchecked Sendable {
 
     /// sandbox: "read-only" / "workspace-write"。approvalPolicy: "untrusted" / "on-request" / "never"（160番）
     public init(executable: String? = nil, sandbox: String = "workspace-write", approvalPolicy: String = "on-request",
-                model: String? = nil) {
+                model: String? = nil, environment: [String: String] = [:]) {
         self.executable = executable ?? Self.findExecutable()
+        self.environment = environment
         self.sandbox = sandbox
         self.approvalPolicy = approvalPolicy
         self.model = model
@@ -93,7 +95,8 @@ public final class CodexConnection: AgentConnection, @unchecked Sendable {
             proc.finishWithoutProcess("見つからない")
             throw ConnectionError.notFound
         }
-        do { try proc.start(executable: executable, arguments: ["app-server", "--listen", "stdio://"], folder: folder) } catch {
+        do { try proc.start(executable: executable, arguments: ["app-server", "--listen", "stdio://"], folder: folder,
+                            environment: environment) } catch {
             proc.finishWithoutProcess("起動できなかった")
             throw error
         }

@@ -55,11 +55,13 @@ final class LineProcess: @unchecked Sendable {
     }
 
     /// 起動する。CMUX_ で始まる環境変数と、PATH の cmux の中継は渡さない
-    func start(executable: String, arguments: [String], folder: URL) throws {
+    /// environment: 足す環境変数（直接の組の ID など）。秘密は入れない
+    func start(executable: String, arguments: [String], folder: URL, environment: [String: String] = [:]) throws {
         // 閉じた pipe に書いたときにアプリが落ちないようにする（書き込みはエラーになる）
         signal(SIGPIPE, SIG_IGN)
         var env = ProcessInfo.processInfo.environment.filter { !$0.key.hasPrefix("CMUX_") }
         env["PATH"] = (env["PATH"] ?? "").split(separator: ":").filter { !$0.contains("cmux-cli-shims") }.joined(separator: ":")
+        env.merge(environment) { _, new in new }
 
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)

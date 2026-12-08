@@ -35,6 +35,7 @@ public final class ClaudeConnection: AgentConnection, @unchecked Sendable {
     private let continuation: AsyncStream<ConnectionEvent>.Continuation
     private let executable: String?
     private let extraArgs: [String]
+    private let environment: [String: String]
     private let proc = LineProcess(label: "ClaudeConnection")
 
     // ここから下は proc.queue の列の中でだけ触る
@@ -42,10 +43,11 @@ public final class ClaudeConnection: AgentConnection, @unchecked Sendable {
     private var pending: [String: Pending] = [:]
     private var seenRequestIds: Set<String> = []
 
-    /// extraArgs: 道具・設定の読み方・モデルなど、足したい指定
-    public init(executable: String? = nil, extraArgs: [String] = []) {
+    /// extraArgs: 道具・設定の読み方・モデルなど、足したい指定。environment: 子に足す環境変数（秘密は入れない）
+    public init(executable: String? = nil, extraArgs: [String] = [], environment: [String: String] = [:]) {
         self.executable = executable ?? Self.findExecutable()
         self.extraArgs = extraArgs
+        self.environment = environment
         generation = ConnectionGeneration.next()
         (events, continuation) = AsyncStream.makeStream(of: ConnectionEvent.self)
         proc.onLine = { [weak self] line in self?.handle(line: line) }
@@ -65,7 +67,7 @@ public final class ClaudeConnection: AgentConnection, @unchecked Sendable {
                     "--permission-prompts", "host", "--permission-prompt-tool", "stdio"]
         if let sessionId { args += ["--resume", sessionId] }
         args += extraArgs
-        do { try proc.start(executable: executable, arguments: args, folder: folder) } catch {
+        do { try proc.start(executable: executable, arguments: args, folder: folder, environment: environment) } catch {
             proc.finishWithoutProcess("起動できなかった")
             throw error
         }

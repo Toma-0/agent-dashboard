@@ -421,6 +421,7 @@ final class FakeCmux: @unchecked Sendable {
     private(set) var sent: [(String, String, Bool)] = []   // (surfaceRef, 種類, force)
     private(set) var screens: [String] = []
     var escapeDelay: Double = 0
+    var messageDelay: Double = 0
     func set(_ list: [Agent], afterEscape: [Agent]? = nil) { lock.withLock { agents = list; self.afterEscape = afterEscape } }
     func setFail(_ v: Bool) { lock.withLock { fail = v } }
     var log: [(String, String, Bool)] { lock.withLock { sent } }
@@ -433,7 +434,10 @@ final class FakeCmux: @unchecked Sendable {
                     return agents.filter { only == nil || ($0.workspaceId ?? $0.workspaceRef) == only }
                 }
             },
-            sendMessage: { [self] agent, _, force in lock.withLock { sent.append((agent.surfaceRef, "message", force)) } },
+            sendMessage: { [self] agent, _, force in
+                if messageDelay > 0 { Thread.sleep(forTimeInterval: messageDelay) }
+                lock.withLock { sent.append((agent.surfaceRef, "message", force)) }
+            },
             sendKey: { [self] agent, key, force in
                 if key == "escape", escapeDelay > 0 { Thread.sleep(forTimeInterval: escapeDelay) }
                 lock.withLock {
@@ -513,6 +517,49 @@ if CommandLine.arguments.contains("--hub-mock-probe"), let index = CommandLine.a
     await expectHub("返信先が別の相手", .staleTarget) { try await hub.send("x", to: otherTarget, replyTo: req.key, check: nil) }
     await expectHub("キーの返信先が別の相手", .staleTarget) { try await hub.sendKey("down", to: otherTarget, replyTo: req.key) }
 
+    print("== cmux ④b: 宛先は同じでも、返信先の要求が消えた・変わったら送らない（180番 必須1）")
+    fake.set([claude(), codex])
+    let changed = RequestKey(target: target, requestId: "claude-record:ちがう")
+    await expectHub("要求が変わった", .staleRequest) { try await hub.send("x", to: target, replyTo: changed, check: nil) }
+    fake.set([claude(status: .idle, reason: nil), codex])
+    await expectHub("要求が消えた（入力待ちでない）", .staleRequest) { try await hub.send("x", to: target, replyTo: req.key, check: nil) }
+    await expectHub("キーでも、要求が消えた", .staleRequest) { try await hub.sendKey("down", to: target, replyTo: req.key) }
+    fake.set([claude(), codex])
+    let before4b = fake.log.count
+    await expectHub("選択肢の質問に文で答える", .failed(PairActions.Failure.requestNeedsChoice.description)) {
+        try await hub.send("x", to: target, replyTo: req.key, check: check1)
+    }
+    check(fake.log.count == before4b, "どれも送っていない")
+    // 文で答える質問（記録の無い Claude の文の質問）に、同じ鍵で同時に2回 → 2回目は断る
+    var textAgent = claude()
+    textAgent = Agent.forTesting(kind: .claude, status: .waiting, waitingReason: .question, workspaceRef: "workspace:1",
+                                 workspaceId: "W1", paneRef: "pane:1", surfaceRef: "surface:1", tty: "ttys001", screenTail: ["a"])
+    fake.set([textAgent, codex])
+    let textSnap = await hub.snapshot()
+    if let textReq = textSnap.pairs[0].members.first(where: { $0.target.agent == .claude })?.pending.first {
+        check(textReq.cmuxOrigin == .textQuestion, "文の質問として出た")
+        fake.messageDelay = 0.8
+        let firstText = Task { try await hub.send("答え", to: textReq.key.target, replyTo: textReq.key, check: check1) }
+        try? await Task.sleep(for: .milliseconds(200))
+        await expectHub("文の答えの2回目", .staleRequest) { try await hub.send("答え", to: textReq.key.target, replyTo: textReq.key, check: check1) }
+        if case .success = await firstText.result { check(true, "1回目は送れた") } else { check(false, "1回目が送れなかった") }
+        fake.messageDelay = 0
+    } else { check(false, "文の質問が出なかった") }
+
+    print("== cmux ③b: Esc のあと同じペインで別の文の質問が出たら、前の答えを入れない（182番 必須2）")
+    let otherQuestion = Agent.forTesting(kind: .claude, status: .waiting, waitingReason: .question, workspaceRef: "workspace:1",
+                                         workspaceId: "W1", paneRef: "pane:1", surfaceRef: "surface:1", tty: "ttys001", screenTail: ["a"])
+    fake.set([claude(), codex], afterEscape: [otherQuestion, codex])
+    let before3b = fake.log.count
+    await expectHub("別の質問に移った", .changedQuestion) { try await hub.answer(req.key, answers: ["0": ["青"]]) }
+    check(fake.log[before3b...].map(\.1) == ["key:escape"], "送ったのは Esc だけ")
+
+    print("== cmux ③c: Esc のあと同じペインは残るが画面を読めない → 送らない（184番 必須1）")
+    fake.set([claude(), codex], afterEscape: [claude(status: .unknown, reason: nil), codex])
+    let before3c = fake.log.count
+    await expectHub("画面を読めない", .failed(PairActions.Failure.questionStillOpen.description)) { try await hub.answer(req.key, answers: ["0": ["青"]]) }
+    check(fake.log[before3c...].map(\.1) == ["key:escape"], "送ったのは Esc だけ")
+
     print("== cmux ⑤: 同じ鍵の答えを同時に2回 → 2回目は断る")
     fake.set([claude(), codex], afterEscape: [claude(status: .idle, reason: nil), codex])
     fake.escapeDelay = 0.8
@@ -543,9 +590,11 @@ if CommandLine.arguments.contains("--hub-mock-probe"), let index = CommandLine.a
     try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
     let storeURL = base.appendingPathComponent("store/direct-pairs.json")
     let factory = DirectSource.Factory(
-        claude: { ClaudeConnection(executable: mockClaude, extraArgs: ["--scenario", "pair"]) },
-        codex: { CodexConnection(executable: mockCodex) })
-    let direct = DirectSource(store: PairStore(url: storeURL), factory: factory)
+        claude: { ClaudeConnection(executable: mockClaude, extraArgs: ["--scenario", "pair"], environment: $0) },
+        codex: { CodexConnection(executable: mockCodex, environment: $0) })
+    let taskDir = base.appendingPathComponent("task")
+    try? FileManager.default.createDirectory(at: taskDir, withIntermediateDirectories: true)
+    let direct = DirectSource(store: PairStore(url: storeURL), factory: factory, taskDir: taskDir)
     fake.setFail(true)   // cmux 側が失敗しても、直接の組は読めて操作できる
     let hub2 = PairHub(sources: [CmuxSource(operations: fake.ops), direct])
     func pairState(_ hub: PairHub) async -> PairState? { await hub.snapshot().pairs.first { $0.origin == .direct } }
@@ -571,6 +620,8 @@ if CommandLine.arguments.contains("--hub-mock-probe"), let index = CommandLine.a
         let q = await member(hub2, .claude)!.pending[0]
         await expectHub("番号の違う答え", .invalidAnswer) { try await hub2.answer(q.key, answers: ["1": ["青"]]) }
         await expectHub("答えが2つ", .invalidAnswer) { try await hub2.answer(q.key, answers: ["0": ["青", "水色"]]) }
+        await expectHub("選択肢にない答え", .invalidAnswer) { try await hub2.answer(q.key, answers: ["0": ["赤"]]) }
+        await expectHub("空の答え", .invalidAnswer) { try await hub2.answer(q.key, answers: ["0": [""]]) }
         try await hub2.answer(q.key, answers: ["0": ["青"]])
         check(await until(10) { await texts(hub2, pairId).contains(#"answer={"好きな色は？": "青"}"#) }, "Claude に質問の文で答えが届いた")
         check(await member(hub2, .claude)?.pending.isEmpty == true, "質問は片づいた")
@@ -589,6 +640,36 @@ if CommandLine.arguments.contains("--hub-mock-probe"), let index = CommandLine.a
         let results = await [r1, r2]
         check(results.filter { $0 }.count == 1, "同じ鍵の2回のうち、通ったのは1回（\(results)）")
         check(await until(10) { await texts(hub2, pairId).contains("decision=decline") }, "Codex に拒否が届いた")
+
+        print("== 直接の組: 名前の変更・作業内容・組の ID")
+        try await hub2.renameDirectPair(pairId, name: "新しい名前")
+        let renamed = await pairState(hub2)?.name
+        check(renamed == "新しい名前" && ((try? PairStore(url: storeURL).load()) ?? []).first?.name == "新しい名前", "名前が変わり、保存された")
+        await expectHub("空の名前", .failed("名前が空です")) { try await hub2.renameDirectPair(pairId, name: "  ") }
+        let uuid = String(pairId.dropFirst("direct:".count))
+        try? #"{"claude": "調べもの", "codex": "確かめ"}"#.write(to: taskDir.appendingPathComponent("direct-\(uuid).json"), atomically: true, encoding: .utf8)
+        let tc = await member(hub2, .claude)?.task, tx = await member(hub2, .codex)?.task
+        check(tc == "調べもの" && tx == "確かめ", "作業内容の一言が出る")
+        let c2 = await member(hub2, .claude)!.target
+        try await hub2.send("env", to: c2)
+        check(await until(10) { await texts(hub2, pairId).contains("env=direct-" + uuid) }, "子に組の ID（AGENT_DASHBOARD_PAIR_ID）が渡った")
+        await expectHub("直接の組で返信先つきの文", .notSupported) {
+            try await hub2.send("x", to: c2, replyTo: RequestKey(target: c2, requestId: "q9"))
+        }
+
+        print("== 直接の組: 正しく戻せない質問には答えない（182番 必須3）")
+        for (word, label, message) in [("askmulti", "複数選べる質問", "複数選べる質問には、まだ答えられません"),
+                                       ("askdup", "同じ文の質問が2つ", "同じ文の質問が2つあるので、ここからは答えられません")] {
+            let ct = await member(hub2, .claude)!.target
+            try await hub2.send(word, to: ct)
+            check(await until(10) { await member(hub2, .claude)?.pending.isEmpty == false }, "\(label)が出た")
+            if let mq = await member(hub2, .claude)?.pending.last {
+                let ans: [String: [String]] = word == "askdup" ? ["0": ["青"], "1": ["青"]] : ["0": ["青"]]
+                await expectHub(label, .failed(message)) { try await hub2.answer(mq.key, answers: ans) }
+            }
+            try await hub2.openDirectPair(pairId)   // 答えない質問を片づける（開き直すと消える）
+            check(await until(15) { await pairState(hub2)?.members.allSatisfy { $0.connection == .connected } == true }, "開き直した")
+        }
 
         print("== 直接の組: 開き直すと、前の宛先・要求は断る")
         let oldTarget = await member(hub2, .codex)!.target
@@ -613,7 +694,7 @@ if CommandLine.arguments.contains("--hub-mock-probe"), let index = CommandLine.a
             guard let p = await pairState(hub2) else { return false }
             return p.members.allSatisfy { if case .disconnected = $0.connection { return true }; return false }
         }, "閉じると2人とも切れた（\(await pairState(hub2)?.members.map { "\($0.target.agent.rawValue)=\($0.connection)" } ?? [])）")
-        let saved = PairStore(url: storeURL).load()
+        let saved = ((try? PairStore(url: storeURL).load()) ?? [])
         check(saved.count == 1 && saved[0].codexThread == "T1" && saved[0].claudeSession == "mock-session", "会話の ID が保存された")
         let direct2 = DirectSource(store: PairStore(url: storeURL), factory: factory)
         let hub3 = PairHub(sources: [direct2])
@@ -624,8 +705,49 @@ if CommandLine.arguments.contains("--hub-mock-probe"), let index = CommandLine.a
         do { try await hub3.send("hello", to: x2) } catch { check(false, "保存から開き直したあとに送れない（\(error)）") }
         check(await until(15) { await texts(hub3, pairId).contains("pong") }, "保存から開き直した Codex から答えが来た")
         try await hub3.removeDirectPair(pairId)
-        check(await pairState(hub3) == nil && PairStore(url: storeURL).load().isEmpty, "外すと一覧と保存から消える")
+        check(await pairState(hub3) == nil && ((try? PairStore(url: storeURL).load()) ?? []).isEmpty, "外すと一覧と保存から消える")
         check(FileManager.default.fileExists(atPath: folder.path), "フォルダは消さない")
+
+        print("== 直接の組: 保存の読み書きに失敗したとき（182番 必須1）")
+        // 壊れた保存ファイル: 上書きしない・知らせる・作らない
+        let brokenURL = base.appendingPathComponent("broken/direct-pairs.json")
+        try? FileManager.default.createDirectory(at: brokenURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? "{壊れている".write(to: brokenURL, atomically: true, encoding: .utf8)
+        let hub4 = PairHub(sources: [DirectSource(store: PairStore(url: brokenURL), factory: factory, taskDir: taskDir)])
+        let snap4 = await hub4.snapshot()
+        check(snap4.pairs.isEmpty && snap4.sourceErrors[.direct]?.contains("読めませんでした") == true, "読めないことを知らせる")
+        await expectHub("壊れた保存のまま作る", .failed("保存した組の一覧（direct-pairs.json）を読めませんでした。ファイルはそのままにして、保存を止めています")) {
+            _ = try await hub4.createDirectPair(name: "x", folder: folder)
+        }
+        check((try? String(contentsOf: brokenURL, encoding: .utf8)) == "{壊れている", "壊れたファイルは上書きしない")
+        check((await hub4.snapshot()).pairs.isEmpty, "一覧にも入らない")
+        // 書けない場所: 作るのも、名前の変更・外すのも失敗にして、一覧は変えない
+        let lockedDir = base.appendingPathComponent("locked")
+        let lockedURL = lockedDir.appendingPathComponent("direct-pairs.json")
+        let direct5 = DirectSource(store: PairStore(url: lockedURL), factory: factory, taskDir: taskDir)
+        let hub5 = PairHub(sources: [direct5])
+        let pair5 = try await hub5.createDirectPair(name: "前の名前", folder: folder)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: lockedDir.path)
+        await expectHub("書けないときの作成", .failed("保存できませんでした")) { _ = try await hub5.createDirectPair(name: "y", folder: folder) }
+        await expectHub("書けないときの名前の変更", .failed("保存できませんでした")) { try await hub5.renameDirectPair(pair5, name: "新") }
+        await expectHub("書けないときの外す", .failed("保存できませんでした")) { try await hub5.removeDirectPair(pair5) }
+        let snap5 = await hub5.snapshot()
+        check(snap5.pairs.count == 1 && snap5.pairs[0].name == "前の名前", "画面の一覧は保存と同じまま")
+        // 会話の ID の保存だけ失敗 → 一覧は出たまま警告。書けるようになって開き直すと、警告が消えて最新の ID が残る（184番 任意1）
+        check(await until(15) { await pairState(hub5)?.members.allSatisfy { $0.connection == .connected } == true }, "書けない組もつながった")
+        let c5 = await member(hub5, .claude)!.target
+        try? await hub5.send("hello", to: c5)
+        check(await until(10) { await hub5.snapshot().sourceErrors[.direct]?.contains("会話の ID を保存できませんでした") == true }, "会話の ID を保存できないと警告が出る")
+        check(await pairState(hub5) != nil, "警告が出ても組は一覧に出る")
+        try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: lockedDir.path)
+        try await hub5.openDirectPair(pair5)
+        check(await until(15) { await member(hub5, .claude)?.connection == .connected }, "開き直した")
+        let c5b = await member(hub5, .claude)!.target
+        try? await hub5.send("hello", to: c5b)
+        check(await until(10) { await hub5.snapshot().sourceErrors[.direct] == nil }, "保存できると警告が消える")
+        check(((try? PairStore(url: lockedURL).load()) ?? []).first?.claudeSession == "mock-session", "読み直すと最新の会話の ID が取れる")
+        try? await hub5.removeDirectPair(pair5)
+        check((await hub5.snapshot()).pairs.isEmpty, "書けるようになれば外せる")
         await expectHub("会話の削除の指定は無い・外した組は開けない", .notFound) { try await hub3.openDirectPair(pairId) }
     } catch {
         check(false, "直接の組: \(error)")

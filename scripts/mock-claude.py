@@ -33,7 +33,17 @@ if sc == "pair":
         if m is None: break
         if m.get("type") != "user": continue
         init()
-        if "ask" in m["message"]["content"]:
+        if "env" in m["message"]["content"]:
+            import os
+            emit(text("env=" + os.environ.get("AGENT_DASHBOARD_PAIR_ID", "")) ); result()
+        elif "askmulti" in m["message"]["content"] or "askdup" in m["message"]["content"]:
+            n += 1
+            multi = "askmulti" in m["message"]["content"]
+            qs = [{"question": "好きな色は？", "header": "色", "multiSelect": multi, "options": [{"label": "青"}, {"label": "水色"}]}]
+            if not multi: qs = qs * 2
+            # 答えを待たない（アプリが断ることだけを試す。開き直すと消える）
+            request(f"q{n}", "AskUserQuestion", {"questions": qs})
+        elif "ask" in m["message"]["content"]:
             n += 1
             request(f"q{n}", "AskUserQuestion", {"questions": [{"question": "好きな色は？", "header": "色", "multiSelect": False,
                                                               "options": [{"label": "青"}, {"label": "水色"}]}]})

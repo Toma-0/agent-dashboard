@@ -26,11 +26,12 @@ public final class PairStore: @unchecked Sendable {
         self.url = url
     }
 
-    /// 読めない・無いときは空（壊れたファイルは上書きしないよう、save は呼ぶ側が load のあとにだけ行う）
-    public func load() -> [StoredPair] {
-        lock.withLock {
-            guard let data = try? Data(contentsOf: url) else { return [] }
-            return (try? JSONDecoder().decode([StoredPair].self, from: data)) ?? []
+    /// 無いときは空。あるのに読めない・形が違うときは投げる（ファイルには触らない。182番 必須1）
+    public func load() throws -> [StoredPair] {
+        try lock.withLock {
+            guard FileManager.default.fileExists(atPath: url.path) else { return [] }
+            let data = try Data(contentsOf: url)
+            return try JSONDecoder().decode([StoredPair].self, from: data)
         }
     }
 

@@ -204,6 +204,12 @@ public protocol PairSource: AnyObject, Sendable {
     func answer(_ key: RequestKey, answers: [String: [String]]) async throws
     func decide(_ key: RequestKey, allow: Bool) async throws
     func interrupt(_ target: TargetKey) async throws
+    /// 組は出せるが知らせたいこと（保存の失敗など）。無ければ nil
+    func warning() async -> String?
+}
+
+extension PairSource {
+    public func warning() async -> String? { nil }
 }
 
 /// 端末の操作ができる持ち主（cmux だけ。178番 追記1 任意1）
@@ -218,6 +224,7 @@ public protocol ManagedPairSource: PairSource {
     func openPair(_ pairId: String) async throws
     func closePair(_ pairId: String) async throws
     func removePair(_ pairId: String) async throws
+    func renamePair(_ pairId: String, name: String) async throws
 }
 
 public actor PairHub {
@@ -235,7 +242,10 @@ public actor PairHub {
         var pairs: [PairState] = []
         var errors: [PairOrigin: String] = [:]
         for source in sources {
-            do { pairs += try await source.snapshot() } catch {
+            do {
+                pairs += try await source.snapshot()
+                if let warning = await source.warning() { errors[source.origin] = warning }
+            } catch {
                 errors[source.origin] = (error as? CustomStringConvertible)?.description ?? "読めませんでした"
             }
         }
@@ -251,7 +261,11 @@ public actor PairHub {
     public func send(_ text: String, attachments: [String] = [], to target: TargetKey, replyTo: RequestKey? = nil,
                      check: SendCheck? = nil) async throws {
         if let replyTo, replyTo.target != target { throw PairHubError.staleTarget }
-        try await owner(target.pairId).send(text, attachments: attachments, to: target, replyTo: replyTo, check: check)
+        let source = try owner(target.pairId)
+        // 返信先つきの文は、その要求への答えとして確定する操作なので、同じ鍵の2回目を断る（180番 必須1）
+        if let replyTo { try reserve(replyTo) }
+        defer { if let replyTo { inFlight.remove(replyTo) } }
+        try await source.send(text, attachments: attachments, to: target, replyTo: replyTo, check: check)
     }
 
     public func answer(_ key: RequestKey, answers: [String: [String]]) async throws {
@@ -305,6 +319,11 @@ public actor PairHub {
     /// つなぎを止めて、一覧と保存から外す。会話の記録は消さない（179番 必須3）
     public func removeDirectPair(_ pairId: String) async throws {
         try await managed(pairId).removePair(pairId)
+    }
+
+    /// 組の名前を変える（保存も変える）
+    public func renameDirectPair(_ pairId: String, name: String) async throws {
+        try await managed(pairId).renamePair(pairId, name: name)
     }
 
     // MARK: - 振り分け
