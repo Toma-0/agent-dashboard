@@ -5,6 +5,8 @@ private let accent = DashboardTheme.blue
 
 @main
 struct AgentDashboardMacApp: App {
+    @NSApplicationDelegateAdaptor(DashboardQuitDelegate.self) private var quitDelegate
+
     var body: some Scene {
         Window("Agent Dashboard", id: "dashboard") {
             DashboardView()
@@ -17,6 +19,19 @@ struct AgentDashboardMacApp: App {
 
 struct DashboardView: View {
     @StateObject private var model = DashboardModel()
+    /// 直接の組（186番 追記3）。cmux の組は model のまま
+    @StateObject private var direct = DirectModel()
+    private enum DirectSheet: Identifiable {
+        case create
+        case rename(PairState)
+        var id: String {
+            switch self {
+            case .create: "create"
+            case .rename(let pair): "rename:" + pair.id
+            }
+        }
+    }
+    @State private var directSheet: DirectSheet?
     @State private var focusRequest = 0
     @State private var pairID: String?
     @State private var threads: [PairMessage] = []
@@ -52,8 +67,11 @@ struct DashboardView: View {
     var body: some View {
         GeometryReader { geometry in
             VStack(alignment: .leading, spacing: 12) {
-                pairList.frame(height: min(28 + CGFloat(max(3, pairs.count)) * 23, geometry.size.height * 0.34))
-                if let pair {
+                pairList.frame(height: min(28 + CGFloat(max(3, pairs.count + direct.pairs.count)) * 23,
+                                           geometry.size.height * 0.34))
+                if let directPair = direct.selectedPair {
+                    directPairView(directPair)
+                } else if let pair {
                     if showingScreen {
                         screenPreview
                     } else {
@@ -94,12 +112,26 @@ struct DashboardView: View {
             }
         }
         .overlay {
-            if model.sending {
+            if model.sending || direct.sending {
                 SendingOverlay()
                     .allowsHitTesting(false)
             }
         }
         .tint(accent)
+        .background(DraftCloseGuard(hasDraft: hasDraft))
+        .sheet(item: $directSheet) { sheet in
+            switch sheet {
+            case .create:
+                PairNameSheet { name, folder in
+                    guard let folder else { throw PairHubError.failed("フォルダを選んでください") }
+                    try await direct.create(name: name, folder: folder)
+                    selectDirect(direct.selectedPairID)
+                }
+            case .rename(let pair):
+                PairNameSheet(pair: pair) { name, _ in try await direct.rename(pair.id, name: name) }
+            }
+        }
+        .task { await direct.poll() }
         .task { await model.poll(showQuestions: false) }
         .task(id: pairID) {
             guard let id = pairID else { return }
@@ -135,7 +167,7 @@ struct DashboardView: View {
             }
         }
         .onChange(of: pairs.map(\.id)) { _, ids in
-            if !ids.contains(pairID ?? "") { selectPair(pairs.first) }
+            if direct.selectedPairID == nil, !ids.contains(pairID ?? "") { selectPair(pairs.first) }
         }
         .onChange(of: model.selection) { _, _ in focusComposer() }
         .task(id: model.sentLetters) {
@@ -153,12 +185,32 @@ struct DashboardView: View {
         }
     }
 
+    /// cmux の組・直接の組の下書きが残っているか（閉じるときの確認）
+    private var hasDraft: Bool {
+        let filled = { (text: String) in !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        return filled(model.draft) || drafts.values.contains { $0.values.contains(where: filled) }
+            || recordDrafts.values.contains { $0.values.contains { filled($0.custom) || !$0.options.isEmpty } }
+            || direct.hasDraft
+    }
+
+    /// 直接の組を選ぶ（cmux の組の選択は外す。cmux の下書きは残す）
+    private func selectDirect(_ id: String?) {
+        guard let id else { return }
+        if let pairID { drafts[pairID, default: [:]]["regular"] = model.draft }
+        pairID = nil
+        model.selection = nil
+        model.draft = ""
+        model.clearFeedback()
+        direct.select(id)
+    }
+
     private func selectPair(_ next: Pair?) {
+        if direct.selectedPairID != nil { direct.select(nil) }
         guard next?.id != pairID else { return }
         if let pairID { drafts[pairID, default: [:]]["regular"] = model.draft }
         pairID = next?.id
         model.selection = next.flatMap { $0.agent(.claude) ?? $0.agent(.codex) }?.id
-        model.draft = next.flatMap { drafts[$0.id]?["regular"] } ?? ""
+        model.draft = next.flatMap { drafts[$0.id]?.removeValue(forKey: "regular") } ?? ""
         model.clearFeedback()
     }
 
@@ -166,6 +218,10 @@ struct DashboardView: View {
         VStack(spacing: 0) {
             pairRow {
                 Text("ワークスペース")
+                Button { directSheet = .create } label: { Image(systemName: "plus") }
+                    .buttonStyle(.plain)
+                    .help("直接の組を作る")
+                    .accessibilityLabel("直接の組を作る")
             } claude: {
                 Text("Claude")
             } codex: {
@@ -177,6 +233,9 @@ struct DashboardView: View {
             .foregroundStyle(DashboardTheme.muted)
             .background(DashboardTheme.surface)
             if let error = model.collectionError {
+                Text(error).font(.caption).foregroundStyle(DashboardTheme.warning)
+            }
+            if let error = direct.sourceErrors[.direct] {
                 Text(error).font(.caption).foregroundStyle(DashboardTheme.warning)
             }
             ScrollView {
@@ -207,9 +266,163 @@ struct DashboardView: View {
                         .accessibilityAddTraits(pair.id == pairID ? .isSelected : [])
                         .disabled(model.sending || model.confirmation != nil || model.composing || answerComposing)
                     }
+                    ForEach(direct.pairs) { pair in
+                        Button { selectDirect(pair.id) } label: {
+                            pairRow {
+                                Text(pair.name).lineLimit(1)
+                                Text("直接").font(.caption2).foregroundStyle(DashboardTheme.sky)
+                            } claude: {
+                                directStatus(pair, .claude)
+                            } codex: {
+                                directStatus(pair, .codex)
+                            } count: {
+                                let count = pair.members.reduce(0) { $0 + $1.pending.count }
+                                Text(count == 0 ? "—" : "\(count) 件")
+                                    .monospacedDigit()
+                                    .foregroundStyle(count == 0 ? DashboardTheme.muted : DashboardTheme.pink)
+                            }
+                            .background(pair.id == direct.selectedPairID ? DashboardTheme.blueTint : DashboardTheme.paper)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(pair.id == direct.selectedPairID ? .isSelected : [])
+                        .disabled(model.sending || model.confirmation != nil || model.composing || answerComposing
+                                  || direct.sending || direct.composing)
+                    }
                 }
             }
         }
+        .dashboardSurface()
+    }
+
+    @ViewBuilder private func directStatus(_ pair: PairState, _ kind: AgentKind) -> some View {
+        if let member = pair.members.first(where: { $0.target.agent == kind }) {
+            HStack(spacing: 4) {
+                PaneCat(kind: kind, status: member.status)
+                switch member.connection {
+                case .connected: AgentStatusLabel(kind: kind, state: member.status)
+                case .connecting: Text("起動中").font(.system(size: 11)).foregroundStyle(DashboardTheme.muted)
+                case .disconnected, .failed: Text("切断").font(.system(size: 11)).foregroundStyle(DashboardTheme.muted)
+                }
+            }
+        } else {
+            Text("—").foregroundStyle(DashboardTheme.muted)
+        }
+    }
+
+    // MARK: - 直接の組
+
+    private func directPairView(_ pair: PairState) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("会話 · \(pair.name)").font(.headline)
+                if let folder = pair.folder {
+                    Text(verbatim: folder).font(.caption).foregroundStyle(DashboardTheme.muted)
+                        .lineLimit(1).truncationMode(.middle)
+                }
+                Spacer()
+                PairManagementMenu(pair: pair) { action in manage(action, pair) }
+                    .fixedSize()
+            }
+            HStack(alignment: .top, spacing: 10) {
+                ForEach(pair.members, id: \.target.agent) { member in
+                    let kind = member.target.agent
+                    DirectMemberCard(member: member, selected: direct.selectedAgent == kind,
+                                     history: direct.messages,
+                                     select: { direct.selectedAgent = kind },
+                                     reconnect: direct.reconnect,
+                                     interrupt: { direct.interrupt(kind) })
+                }
+            }
+            directConversation(pair)
+            if let request = direct.pending.first {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("回答待ち · \(kindName(request.key.target.agent))").font(.headline)
+                    DirectRequestView(request: request, answer: direct.answer, decide: direct.decide)
+                }
+                .padding(12).frame(maxWidth: .infinity, alignment: .leading).dashboardSurface()
+            } else {
+                directComposer
+            }
+        }
+    }
+
+    private func manage(_ action: PairManagementAction, _ pair: PairState) {
+        switch action {
+        case .rename: directSheet = .rename(pair)
+        case .open: direct.run { try await direct.open(pair.id) }
+        case .close: direct.run { try await direct.close(pair.id) }
+        case .remove: direct.run { try await direct.remove(pair.id) }
+        }
+    }
+
+    private func directConversation(_ pair: PairState) -> some View {
+        ScrollViewReader { scroll in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 9) {
+                    if direct.messages.isEmpty {
+                        Text("このアプリで開いてからの会話がここに出ます").foregroundStyle(DashboardTheme.muted)
+                    } else {
+                        ForEach(direct.messages.indices, id: \.self) { index in
+                            let message = direct.messages[index]
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("\(message.date?.formatted(date: .omitted, time: .shortened) ?? "時刻不明")  \(participant(message.from)) → \(participant(message.to))")
+                                    .font(.caption.monospacedDigit()).foregroundStyle(DashboardTheme.sky)
+                                Text(verbatim: message.text).textSelection(.enabled)
+                            }
+                        }
+                    }
+                    Color.clear.frame(height: 1).id("recent")
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .onChange(of: direct.messages.count, initial: true) { _, _ in scroll.scrollTo("recent", anchor: .bottom) }
+        }
+        .padding(12).frame(maxHeight: .infinity, alignment: .top).dashboardSurface()
+    }
+
+    private var directComposer: some View {
+        let connected = direct.member(direct.selectedAgent)?.connection == .connected
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 7) {
+                Picker("宛先", selection: $direct.selectedAgent) {
+                    Text("Claude").tag(AgentKind.claude)
+                    Text("Codex").tag(AgentKind.codex)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 180)
+                Spacer()
+                Button { Task { await direct.send() } } label: { Label("送信", systemImage: "paperplane") }
+                    .buttonStyle(DashboardButtonStyle(primary: true))
+                    .disabled(!direct.canSend || direct.composing
+                              || direct.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+            Composer(text: $direct.draft, composing: $direct.composing, enabled: connected && !direct.sending,
+                     focusRequest: focusRequest, onSubmit: { Task { await direct.send() } }, onKey: { _ in })
+                .frame(height: 16 + 18 * CGFloat(min(4, max(1, direct.draft.split(omittingEmptySubsequences: false,
+                                                                                    whereSeparator: \.isNewline).count))))
+                .background(DashboardTheme.surface, in: RoundedRectangle(cornerRadius: 8))
+                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(DashboardTheme.line))
+                .overlay(alignment: .topLeading) {
+                    if direct.draft.isEmpty && !direct.composing {
+                        Text(connected ? "送信する文章" : "つながっていません")
+                            .foregroundStyle(.secondary)
+                            .padding(.leading, 12).padding(.top, 8)
+                            .allowsHitTesting(false).accessibilityHidden(true)
+                    }
+                }
+            HStack(spacing: 10) {
+                if let message = direct.feedback {
+                    Label(message, systemImage: direct.failed ? "exclamationmark.circle" : "checkmark.circle")
+                        .foregroundStyle(direct.failed ? DashboardTheme.warning : DashboardTheme.muted)
+                    Spacer(minLength: 4)
+                }
+                Text("Enter で送信 · Shift+Enter で改行").foregroundStyle(.secondary)
+            }
+            .font(.caption)
+        }
+        .padding(7)
         .dashboardSurface()
     }
 
@@ -243,6 +456,12 @@ struct DashboardView: View {
             HStack {
                 Text("会話 · \(pair.name)").font(.headline)
                 Spacer()
+                ForEach(pair.members.filter { $0.kind != .watcher }) { agent in
+                    HStack(spacing: 3) {
+                        Text(kindName(agent.kind)).font(.caption)
+                        MemberHistoryButton(kind: agent.kind, path: agent.historyPath)
+                    }
+                }
                 Button("画面の末尾") { showingScreen = true }
                     .buttonStyle(DashboardButtonStyle(primary: false))
             }

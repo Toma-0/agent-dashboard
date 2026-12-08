@@ -1,0 +1,75 @@
+import DashboardCore
+import SwiftUI
+
+struct DirectRequestView: View {
+    let request: PendingRequest
+    let answer: (RequestKey, [String: [String]]) async throws -> Void
+    let decide: (RequestKey, Bool) async throws -> Void
+
+    var body: some View {
+        Contents(request: request, answer: answer, decide: decide).id(request.key)
+    }
+
+    private struct Contents: View {
+        let request: PendingRequest
+        let answer: (RequestKey, [String: [String]]) async throws -> Void
+        let decide: (RequestKey, Bool) async throws -> Void
+        @State private var selections: [String: [String]] = [:]
+        @State private var other: [String: String] = [:]
+        @State private var busy = false
+        @State private var submitted = false
+        @State private var failure: String?
+
+        var body: some View {
+            VStack(alignment: .leading, spacing: 8) {
+                switch request.kind {
+                case .unsupported(let name): Text(verbatim: name)
+                case let .permission(tool, command, cwd, detail, allowable):
+                    Text("\(tool) の実行を許可しますか？").font(.headline)
+                    if let cwd { Text(verbatim: cwd).font(.caption.monospaced()) }
+                    if let command { Text(verbatim: command).font(.body.monospaced()).textSelection(.enabled) }
+                    if let detail { Text(verbatim: detail).foregroundStyle(.secondary) }
+                    HStack {
+                        Button("拒否") { run { try await decide(request.key, false) } }
+                        Button("今回だけ許可") { run { try await decide(request.key, true) } }.disabled(!allowable)
+                    }
+                case .question(let questions):
+                    ForEach(questions, id: \.id) { q in
+                        if let header = q.header { Text(header).font(.caption) }
+                        Text(verbatim: q.text).font(.headline)
+                        ForEach(q.options, id: \.self) { option in
+                            let chosen = selections[q.id] ?? []
+                            Button {
+                                other[q.id] = nil
+                                if q.multiSelect {
+                                    selections[q.id] = chosen.contains(option) ? chosen.filter { $0 != option } : chosen + [option]
+                                } else { selections[q.id] = [option] }
+                            } label: {
+                                Label(option, systemImage: chosen.contains(option) ? "checkmark.circle.fill" : "circle")
+                            }
+                        }
+                        if q.allowsOther {
+                            let binding = Binding(get: { other[q.id] ?? "" }, set: { other[q.id] = $0; selections[q.id] = nil })
+                            if q.isSecret { SecureField("回答", text: binding) }
+                            else { TextField("回答", text: binding) }
+                        }
+                    }
+                    let values = selections.merging(other.filter { !$0.value.isEmpty }.mapValues { [$0] }) { _, new in new }
+                    Button("回答を送る") { run { try await answer(request.key, values) } }
+                        .disabled(!questions.allSatisfy { values[$0.id]?.isEmpty == false })
+                }
+                if let failure { Text(failure).foregroundStyle(DashboardTheme.pink) }
+            }.disabled(busy || submitted).padding(12).dashboardSurface()
+        }
+
+        private func run(_ action: @escaping () async throws -> Void) {
+            guard !busy && !submitted else { return }
+            busy = true
+            Task {
+                defer { busy = false }
+                do { try await action(); submitted = true; other.removeAll() }
+                catch { failure = (error as? PairHubError)?.description ?? "要求に回答できませんでした。" }
+            }
+        }
+    }
+}

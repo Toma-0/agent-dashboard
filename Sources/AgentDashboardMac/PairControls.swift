@@ -1,0 +1,173 @@
+import AppKit
+import DashboardCore
+import SwiftUI
+
+/// 作成時はフォルダを選ぶ。名前変更時は対象の組を開いた時点で固定する。
+struct PairNameSheet: View {
+    let pair: PairState?
+    let save: (String, URL?) async throws -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var name: String
+    @State private var folder: URL?
+    @State private var busy = false
+    @State private var error: String?
+
+    init(pair: PairState? = nil, save: @escaping (String, URL?) async throws -> Void) {
+        self.pair = pair
+        self.save = save
+        _name = State(initialValue: pair?.name ?? "")
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text(pair == nil ? "直接の組を作る" : "組の名前を変更").font(.headline)
+            TextField("組の名前", text: $name)
+            if pair == nil {
+                HStack {
+                    Button("フォルダを選ぶ") {
+                        let panel = NSOpenPanel()
+                        panel.canChooseFiles = false
+                        panel.canChooseDirectories = true
+                        if panel.runModal() == .OK, let url = panel.url {
+                            folder = url
+                            if name.isEmpty { name = url.lastPathComponent }
+                        }
+                    }
+                    Text(folder?.path ?? "未選択").lineLimit(2).truncationMode(.middle)
+                }
+            }
+            if let error { Text(error).foregroundStyle(DashboardTheme.pink) }
+            HStack {
+                Spacer()
+                Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button(pair == nil ? "作成" : "変更") {
+                    busy = true
+                    Task {
+                        defer { busy = false }
+                        do { try await save(name.trimmingCharacters(in: .whitespacesAndNewlines), folder); dismiss() }
+                        catch { self.error = (error as? PairHubError)?.description ?? "保存できませんでした。" }
+                    }
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || (pair == nil && folder == nil))
+            }
+        }
+        .disabled(busy).interactiveDismissDisabled(busy).padding(20).frame(width: 420)
+    }
+}
+
+enum PairManagementAction { case open, close, remove, rename }
+
+struct PairManagementMenu: View {
+    let pair: PairState
+    let perform: (PairManagementAction) -> Void
+    @State private var confirmation: PairManagementAction?
+
+    var body: some View {
+        if pair.capabilities.contains(.manage) {
+            Menu("組の管理") {
+                Button("名前を変更") { perform(.rename) }
+                let active = pair.members.contains { $0.connection == .connected || $0.connection == .connecting }
+                if active {
+                    Button("つなぎ直す…") { confirmation = .open }
+                    Button("接続を閉じる…") { confirmation = .close }
+                } else {
+                    Button("開く") { perform(.open) }
+                }
+                Button("一覧から外す…") { confirmation = .remove }
+            }
+            .alert("「\(pair.name)」\(prompt)", isPresented: Binding(get: { confirmation != nil }, set: { if !$0 { confirmation = nil } }), presenting: confirmation) { action in
+                Button("取消", role: .cancel) {}
+                Button(action == .remove ? "一覧から外す" : action == .open ? "つなぎ直す" : "閉じる", role: .destructive) { perform(action) }
+            } message: { _ in Text("組の接続を終了します。会話の記録は残ります。") }
+        }
+    }
+
+    private var prompt: String {
+        switch confirmation {
+        case .remove: "を一覧から外しますか？"
+        case .open: "をつなぎ直しますか？"
+        default: "の接続を閉じますか？"
+        }
+    }
+}
+
+struct MemberActivity: View {
+    let member: MemberState
+    let reconnect: () -> Void
+    let interrupt: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            if let task = member.task, !task.isEmpty { Text(task).font(.callout) }
+            HStack {
+                switch member.connection {
+                case .connecting: ProgressView().controlSize(.small); Text("起動中")
+                case .failed(let reason), .disconnected(let reason):
+                    Text(reason).foregroundStyle(.secondary)
+                    if member.target.pane == nil { Button("つなぎ直す", action: reconnect) }
+                case .connected:
+                    if member.target.pane == nil && member.status == .running {
+                        Button("作業を止める", action: interrupt)
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct TaskProgressRing: View {
+    let done: Int
+    let total: Int
+
+    var body: some View {
+        HStack(spacing: 5) {
+            ZStack {
+                Circle().stroke(DashboardTheme.line, lineWidth: 3)
+                Circle().trim(from: 0, to: total > 0 ? CGFloat(done) / CGFloat(total) : 0)
+                    .stroke(DashboardTheme.sky, style: StrokeStyle(lineWidth: 3, lineCap: .round))
+                    .rotationEffect(.degrees(-90))
+            }.frame(width: 18, height: 18)
+            Text("\(done)/\(total)").font(.caption.monospacedDigit())
+        }.accessibilityElement(children: .ignore).accessibilityLabel("進み具合、\(total)件中\(done)件完了")
+    }
+}
+
+/// 選択と管理操作は親に渡し、履歴は押した人の分だけを開く。
+struct DirectMemberCard: View {
+    let member: MemberState
+    let selected: Bool
+    let history: [PairMessage]
+    let select: () -> Void
+    let reconnect: () -> Void
+    let interrupt: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Button(action: select) {
+                    HStack {
+                        PaneCat(kind: member.target.agent, status: member.status)
+                        Text(kindName(member.target.agent)).font(.headline)
+                        if selected { Image(systemName: "checkmark.circle.fill") }
+                        Spacer()
+                    }.contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(selected ? .isSelected : [])
+                MemberHistoryButton(kind: member.target.agent, messages: history)
+            }
+            MemberActivity(member: member, reconnect: reconnect, interrupt: interrupt)
+            UsageMeter(label: "ctx", value: member.contextPercent, tint: DashboardTheme.sky)
+            if let progress = member.progress {
+                TaskProgressRing(done: progress.done, total: progress.total)
+            }
+            HStack {
+                UsageMeter(label: "5h", value: member.fiveHour, tint: DashboardTheme.mint)
+                UsageMeter(label: "7d", value: member.sevenDay, tint: DashboardTheme.violet)
+            }
+        }
+        .padding(10).frame(maxWidth: .infinity, alignment: .topLeading).dashboardSurface()
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(selected ? DashboardTheme.sky : .clear))
+    }
+}

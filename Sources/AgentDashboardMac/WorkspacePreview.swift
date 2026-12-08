@@ -103,29 +103,35 @@ private struct PanePreview: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Button(action: select) {
-                HStack(spacing: 6) {
-                    if agent.kind != .watcher {
-                        PaneCat(kind: agent.kind, status: agent.status)
+            HStack(spacing: 0) {
+                Button(action: select) {
+                    HStack(spacing: 6) {
+                        if agent.kind != .watcher {
+                            PaneCat(kind: agent.kind, status: agent.status)
+                        }
+                        Text(kindName(agent.kind)).fontWeight(.semibold).foregroundStyle(DashboardTheme.terminalInk)
+                        if selected {
+                            Text("選択中").fontWeight(.semibold).foregroundStyle(DashboardTheme.sky)
+                        }
+                        Text(titleDetail)
+                            .foregroundStyle(DashboardTheme.terminalMuted)
+                            .lineLimit(1)
+                        Spacer(minLength: 0)
                     }
-                    Text(kindName(agent.kind)).fontWeight(.semibold).foregroundStyle(DashboardTheme.terminalInk)
-                    if selected {
-                        Text("選択中").fontWeight(.semibold).foregroundStyle(DashboardTheme.sky)
-                    }
-                    Text(titleDetail)
-                        .foregroundStyle(DashboardTheme.terminalMuted)
-                        .lineLimit(1)
-                    Spacer(minLength: 0)
+                    .font(.system(size: 12))
+                    .lineLimit(1)
+                    .padding(.horizontal, 11)
+                    .frame(height: 31)
+                    .contentShape(Rectangle())
                 }
-                .font(.system(size: 12))
-                .lineLimit(1)
-                .padding(.horizontal, 11)
-                .frame(height: 31)
-                .contentShape(Rectangle())
+                .buttonStyle(.plain)
+                .accessibilityValue(frameState.label)
+                .help(titleDetail)
+                if agent.kind != .watcher {
+                    MemberHistoryButton(kind: agent.kind, path: agent.historyPath)
+                        .padding(.trailing, 8)
+                }
             }
-            .buttonStyle(.plain)
-            .accessibilityValue(frameState.label)
-            .help(titleDetail)
             .background {
                 (selected ? selectedHeading : paneHeader)
                 Canvas { context, size in
@@ -161,9 +167,14 @@ private struct PanePreview: View {
                             .frame(maxHeight: .infinity)
                             .accessibilityLabel("\(kindName(agent.kind)) のチャット")
                         if agent.kind != .watcher {
-                            HStack(spacing: 6) {
-                                LimitLevelMeter(label: "5h", value: agent.fiveHour)
-                                LimitLevelMeter(label: "7d", value: agent.sevenDay)
+                            VStack(spacing: 4) {
+                                if let progress = agent.taskProgress {
+                                    TaskProgressRing(done: progress.done, total: progress.total)
+                                }
+                                HStack(spacing: 6) {
+                                    LimitLevelMeter(label: "5h", value: agent.fiveHour)
+                                    LimitLevelMeter(label: "7d", value: agent.sevenDay)
+                                }
                             }
                             .padding(.horizontal, 6)
                             .padding(.vertical, 5)
