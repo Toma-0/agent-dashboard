@@ -5,6 +5,7 @@ struct MemberHistoryButton: View {
     let kind: AgentKind
     var path: String?
     var messages: [PairMessage]? = nil
+    @EnvironmentObject private var direct: DirectModel
     @State private var history: PaneHistory?
 
     var body: some View {
@@ -12,7 +13,8 @@ struct MemberHistoryButton: View {
             let memberMessages = messages?.filter {
                 $0.source == kind || $0.from == .agent(kind) || $0.to == .agent(kind)
             }
-            history = PaneHistory(kind: kind, path: path, messages: memberMessages)
+            history = PaneHistory(kind: kind, path: path, messages: memberMessages,
+                                  pairID: memberMessages == nil ? nil : direct.selectedPairID)
         }
         .buttonStyle(.borderless)
         .foregroundStyle(DashboardTheme.sky)
@@ -26,15 +28,19 @@ private struct PaneHistory: Identifiable {
     let kind: AgentKind
     let path: String?
     let messages: [PairMessage]?
+    let pairID: String?
 }
 
 private struct PaneHistoryView: View {
     let history: PaneHistory
+    @EnvironmentObject private var direct: DirectModel
+    @State private var openedImage: ConversationImageSelection?
     @Environment(\.dismiss) private var dismiss
     private struct Entry {
         let speaker: String
         let date: Date?
         let text: String
+        var images: [PairImage] = []
     }
     @State private var items: [Entry] = []
     @State private var more = false
@@ -86,6 +92,11 @@ private struct PaneHistoryView: View {
                                     Text(verbatim: item.text)
                                         .textSelection(.enabled)
                                         .frame(maxWidth: .infinity, alignment: .leading)
+                                    if let pairID = history.pairID {
+                                        ConversationImages(images: item.images) { image in
+                                            openedImage = ConversationImageSelection(image: image, pairID: pairID)
+                                        }
+                                    }
                                 }
                             }
                             Color.clear.frame(height: 1).id("latest")
@@ -104,10 +115,14 @@ private struct PaneHistoryView: View {
         }
         .padding(18)
         .frame(minWidth: 460, idealWidth: 620, minHeight: 360, idealHeight: 520)
+        .sheet(item: $openedImage) { selection in
+            ConversationImageSheet(selection: selection, model: direct)
+        }
         .task(id: maxBytes) {
             if let messages = history.messages {
                 items = messages.map {
-                    Entry(speaker: participant($0.from) + " → " + participant($0.to), date: $0.date, text: $0.text)
+                    Entry(speaker: participant($0.from) + " → " + participant($0.to), date: $0.date,
+                          text: $0.text, images: $0.images)
                 }
                 loading = false
                 return

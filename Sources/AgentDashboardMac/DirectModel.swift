@@ -181,7 +181,7 @@ final class DirectModel: ObservableObject {
     }
 
     /// 画像を、選んでいる組の kind の人に送る（会話の画像を相方に渡すときなど。195番）。下書きは触らない。
-    /// text が空なら「画像を送ります。」を付ける（Claude は空の文の塊を受けないため）
+    /// text が空白だけなら「画像を送ります。」を添える
     @discardableResult
     func sendImages(_ paths: [String], text: String, to kind: AgentKind) async -> Bool {
         guard !sending, !paths.isEmpty, let pairId = selectedPairID, let seen = member(kind)?.target else { return false }

@@ -32,6 +32,7 @@ struct DashboardView: View {
         }
     }
     @State private var directSheet: DirectSheet?
+    @State private var openedImage: ConversationImageSelection?
     @State private var focusRequest = 0
     @State private var pairID: String?
     @State private var threads: [PairMessage] = []
@@ -71,6 +72,7 @@ struct DashboardView: View {
                                            geometry.size.height * 0.34))
                 if let directPair = direct.selectedPair {
                     directPairView(directPair)
+                        .id(directPair.id)
                 } else if let pair {
                     if showingScreen {
                         screenPreview
@@ -118,6 +120,8 @@ struct DashboardView: View {
             }
         }
         .tint(accent)
+        .environmentObject(direct)
+        .onChange(of: direct.selectedPairID) { _, _ in openedImage = nil }
         .background(DraftCloseGuard(hasDraft: hasDraft))
         .sheet(item: $directSheet) { sheet in
             switch sheet {
@@ -369,6 +373,9 @@ struct DashboardView: View {
                                 Text("\(message.date?.formatted(date: .omitted, time: .shortened) ?? "時刻不明")  \(participant(message.from)) → \(participant(message.to))")
                                     .font(.caption.monospacedDigit()).foregroundStyle(DashboardTheme.sky)
                                 Text(verbatim: message.text).textSelection(.enabled)
+                                ConversationImages(images: message.images) { image in
+                                    openedImage = ConversationImageSelection(image: image, pairID: pair.id)
+                                }
                             }
                         }
                     }
@@ -379,6 +386,9 @@ struct DashboardView: View {
             .onChange(of: direct.messages.count, initial: true) { _, _ in scroll.scrollTo("recent", anchor: .bottom) }
         }
         .padding(12).frame(maxHeight: .infinity, alignment: .top).dashboardSurface()
+        .sheet(item: $openedImage) { selection in
+            ConversationImageSheet(selection: selection, model: direct)
+        }
     }
 
     private var directComposer: some View {
