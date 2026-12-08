@@ -348,7 +348,12 @@ struct DashboardView: View {
                                      interrupt: { direct.interrupt(kind) })
                 }
             }
-            directConversation(pair)
+            conversationColumns(messages: direct.messages, emptyText: "このアプリで開いてからの会話がここに出ます") { image in
+                openedImage = ConversationImageSelection(image: image, pairID: pair.id)
+            }
+            .sheet(item: $openedImage) { selection in
+                ConversationImageSheet(selection: selection, model: direct)
+            }
             if let request = direct.pending.first {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("回答待ち · \(kindName(request.key.target.agent))").font(.headline)
@@ -370,41 +375,46 @@ struct DashboardView: View {
         }
     }
 
-    private func directConversation(_ pair: PairState) -> some View {
+    private func conversationColumns(messages: [PairMessage], emptyText: String,
+                                     openImage: ((PairImage) -> Void)? = nil) -> some View {
         HStack(alignment: .top, spacing: 10) {
-            directConversationColumn(.claude, pair: pair)
-            directConversationColumn(.codex, pair: pair)
-        }
-        .sheet(item: $openedImage) { selection in
-            ConversationImageSheet(selection: selection, model: direct)
+            ForEach([AgentKind.claude, .codex], id: \.self) { kind in
+                conversationColumn(kind, messages: messages.filter { $0.from == .agent(kind) || $0.to == .agent(kind) },
+                                   emptyText: emptyText, openImage: openImage)
+            }
         }
     }
 
-    private func directConversationColumn(_ kind: AgentKind, pair: PairState) -> some View {
-        let messages = direct.messages.filter { $0.from == .agent(kind) || $0.to == .agent(kind) }
-        return ScrollViewReader { scroll in
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 9) {
-                    if messages.isEmpty {
-                        Text("このアプリで開いてからの会話がここに出ます").foregroundStyle(DashboardTheme.muted)
-                    } else {
-                        ForEach(messages.indices, id: \.self) { index in
-                            let message = messages[index]
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text("\(message.date?.formatted(date: .omitted, time: .shortened) ?? "時刻不明")  \(participant(message.from)) → \(participant(message.to))")
-                                    .font(.caption.monospacedDigit()).foregroundStyle(DashboardTheme.sky)
-                                Text(verbatim: message.text).textSelection(.enabled)
-                                ConversationImages(images: message.images) { image in
-                                    openedImage = ConversationImageSelection(image: image, pairID: pair.id)
+    private func conversationColumn(_ kind: AgentKind, messages: [PairMessage], emptyText: String,
+                                    openImage: ((PairImage) -> Void)?) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(kindName(kind)).font(.subheadline.weight(.semibold))
+                .accessibilityAddTraits(.isHeader)
+            ScrollViewReader { scroll in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 9) {
+                        if messages.isEmpty {
+                            Text(emptyText).foregroundStyle(DashboardTheme.muted)
+                        } else {
+                            ForEach(messages.indices, id: \.self) { index in
+                                let message = messages[index]
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text("\(message.date?.formatted(date: .omitted, time: .shortened) ?? "時刻不明")  \(participant(message.from)) → \(participant(message.to))")
+                                        .font(.caption.monospacedDigit()).foregroundStyle(DashboardTheme.sky)
+                                    Text(verbatim: message.text).textSelection(.enabled)
+                                    if let openImage {
+                                        ConversationImages(images: message.images, open: openImage)
+                                    }
                                 }
                             }
                         }
+                        Color.clear.frame(height: 1).id(kind)
                     }
-                    Color.clear.frame(height: 1).id(kind)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .onChange(of: messages.last, initial: true) { _, _ in scroll.scrollTo(kind, anchor: .bottom) }
+                .onChange(of: messages.count) { _, _ in scroll.scrollTo(kind, anchor: .bottom) }
             }
-            .onChange(of: messages.count, initial: true) { _, _ in scroll.scrollTo(kind, anchor: .bottom) }
         }
         .padding(12)
         .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -495,33 +505,14 @@ struct DashboardView: View {
                 Button("画面の末尾") { showingScreen = true }
                     .buttonStyle(DashboardButtonStyle(primary: false))
             }
-            ScrollViewReader { scroll in
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 9) {
-                        if loadedPairID != pair.id {
-                            ProgressView("会話を読み込み中…")
-                        } else if threads.isEmpty {
-                            Text("表示できる会話はありません").foregroundStyle(DashboardTheme.muted)
-                        } else {
-                            ForEach(threads.indices, id: \.self) { index in
-                                let message = threads[index]
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text("\(message.date?.formatted(date: .omitted, time: .shortened) ?? "時刻不明")  \(participant(message.from)) → \(participant(message.to))")
-                                        .font(.caption.monospacedDigit()).foregroundStyle(DashboardTheme.sky)
-                                    Text(verbatim: message.text).textSelection(.enabled)
-                                }
-                            }
-                        }
-                        Color.clear.frame(height: 1).id("recent")
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .onChange(of: loadedPairID, initial: true) { _, id in
-                    if id == pair.id { scroll.scrollTo("recent", anchor: .bottom) }
-                }
+            if loadedPairID == pair.id {
+                conversationColumns(messages: threads, emptyText: "表示できる会話はありません")
+                    .id(pair.id)
+            } else {
+                ProgressView("会話を読み込み中…")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .padding(12).frame(maxHeight: .infinity, alignment: .top).dashboardSurface()
     }
 
     private func participant(_ participant: PairMessage.Participant) -> String {
