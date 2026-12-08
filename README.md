@@ -69,10 +69,9 @@ swift build
 .build/debug/dashboard-dump --hub-dump        # 本物の cmux を読むだけ
 ```
 
-`--claude-probe`・`--codex-probe`・`--relay-real-probe`（本物の子が `notify.sh` を動かせるか）は本物を動かし、それぞれの利用枠を少し使う。
+`--claude-probe`・`--codex-probe`・`--relay-real-probe`（本物の子が `notify.sh` を動かせるか）・`--image-real-probe <空のフォルダ>`（Codex が生成した画像を、直接の組の履歴から Claude に渡して読めるか）は本物を動かし、それぞれの利用枠を少し使う。
 
 ## 未確認のこと
 
 - Finder から開いたとき、Claude・Codex が中で使う道具（git など）が見つかるか（PATH が短い）
-- Claude に画像を送ること（直接の組では、今は添付を受けない）
 - 別の Mac での公証なしの開き方

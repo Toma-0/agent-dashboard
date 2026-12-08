@@ -1,6 +1,13 @@
 import Foundation
 import DashboardCore
 
+// --image-real-probe の引数は、ほかの試しの分かれ道より前に確かめる。空のフォルダが無ければ、ほかの処理（一覧を出す・--hub-dump など）に進まず止める（219番 必須1・221番 必須1）
+if let index = CommandLine.arguments.firstIndex(of: "--image-real-probe"),
+   !(index + 1 < CommandLine.arguments.count && !CommandLine.arguments[index + 1].hasPrefix("--")) {
+    print("使い方: dashboard-dump --image-real-probe <空のフォルダ>")
+    exit(2)
+}
+
 // 試し用: ClaudeConnection の試し（171番）。出すのは知らせの種類・数・合否だけ（本文は出さない）。
 // --claude-mock-probe <ふりをするスクリプト>: 本物を使わず、失敗させる試し（許可を送る試しはここだけ）
 // --claude-probe <空のフォルダ>: 本物の Claude で、拒否だけの試し。ユーザーさんの利用枠を少し使う（haiku）
@@ -1617,6 +1624,136 @@ if let index = CommandLine.arguments.firstIndex(of: "--relay-real-probe"), index
         summary(kind.rawValue, log, from: 0)
         try? FileManager.default.removeItem(at: dir)
     }
+    print(probeFailures.isEmpty ? "合格" : "不合格: \(probeFailures.count) 件")
+    exit(probeFailures.isEmpty ? 0 : 1)
+}
+
+// 試し用: 本物での画像の通しの確かめ（217番）。ユーザーさんの利用枠を少し使う（Codex の画像の生成・Claude の haiku）。要求はすべて拒否する
+// --image-real-probe <空のフォルダ>: DirectSource（PairHub 経由）で組を作り、Codex に画像を1枚生成させ、履歴の画像を Claude に渡して読めるかを確かめる。
+// 出すのは、はい・いいえ・大きさ・数・道具の名前だけ（本文や答えの中身は出さない。191-3 と同じ）
+if let index = CommandLine.arguments.firstIndex(of: "--image-real-probe") {
+    // 引数は、ファイルの頭で確かめ済み
+    let folder = URL(fileURLWithPath: CommandLine.arguments[index + 1])
+    let before = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? ["?"]
+    guard before.isEmpty else { print("フォルダが空ではないので試さない"); exit(1) }
+    func yesNo(_ b: Bool) -> String { b ? "はい" : "いいえ" }
+    // 組の一覧は一時フォルダに保存する（ユーザーさんの保存した組の一覧には触らない）
+    let storeDir = FileManager.default.temporaryDirectory.appendingPathComponent("image-probe-store-\(UUID().uuidString.prefix(8))")
+    // Claude は haiku（--relay-real-probe と同じ引数。--allowedTools は DirectSource.Factory.live と同じ文字列）。Codex は Factory.live と同じ形
+    let factory = DirectSource.Factory(
+        claude: { ClaudeConnection(extraArgs: ["--setting-sources", "local", "--strict-mcp-config", "--tools", "Bash",
+                                               "--permission-mode", "manual", "--model", "haiku",
+                                               "--allowedTools", "Bash(bash ~/.claude/cmux/scripts/notify.sh:*)",
+                                               "Bash(bash ~/.claude/cmux/scripts/set-task.sh:*)"], environment: $0) },
+        codex: { CodexConnection(environment: $0) })
+    let hub = PairHub(sources: [DirectSource(store: PairStore(url: storeDir.appendingPathComponent("direct-pairs.json")), factory: factory)])
+    func pair(_ id: String) async -> PairState? { await hub.snapshot().pairs.first { $0.id == id } }
+    func member(_ id: String, _ kind: AgentKind) async -> MemberState? { await pair(id)?.members.first { $0.target.agent == kind } }
+
+    /// 来た要求をすべて拒否する（質問は止める）。種類ごとに、「誰の・道具の名前」と、拒否・中断が通ったかだけを残す（219番 必須3）
+    final class Requests: @unchecked Sendable {
+        enum Kind: String { case permission = "許可の要求", question = "質問", unsupported = "形の分からない要求" }
+        private let lock = NSLock()
+        private var seen: Set<String> = []
+        private var items: [(kind: Kind, label: String, ok: Bool)] = []
+        /// 初めての要求なら true（同じ要求を二度扱わない）
+        func first(_ key: String) -> Bool { lock.withLock { seen.insert(key).inserted } }
+        func record(_ kind: Kind, _ label: String, ok: Bool) { lock.withLock { items.append((kind, label, ok)) } }
+        func summary(_ kind: Kind, action: String) -> String {
+            let list = lock.withLock { items.filter { $0.kind == kind } }
+            guard !list.isEmpty else { return "\(kind.rawValue): 0 件" }
+            let ok = list.filter(\.ok).count
+            return "\(kind.rawValue): \(list.count) 件（\(list.map(\.label).joined(separator: " / "))。\(action)が通った \(ok)・通らなかった \(list.count - ok)）"
+        }
+    }
+    let requests = Requests()
+    var pairId: String?
+    var imagePath: String?
+    do {
+        let id = try await hub.createDirectPair(name: "画像の確かめ", folder: folder)
+        pairId = id
+        let denier = Task {
+            while !Task.isCancelled {
+                for m in await pair(id)?.members ?? [] {
+                    for r in m.pending where requests.first("\(m.target.agent.rawValue):\(r.key.requestId)") {
+                        let who = m.target.agent.rawValue
+                        switch r.kind {
+                        case .permission(let tool, _, _, _, _):
+                            let ok = (try? await hub.decide(r.key, allow: false)) != nil
+                            requests.record(.permission, "\(who):\(tool)", ok: ok)
+                        case .question:
+                            // 質問は拒否できないので、止める
+                            let ok = (try? await hub.interrupt(m.target)) != nil
+                            requests.record(.question, who, ok: ok)
+                        case .unsupported:
+                            let ok = (try? await hub.decide(r.key, allow: false)) != nil
+                            requests.record(.unsupported, who, ok: ok)
+                        }
+                    }
+                }
+                try? await Task.sleep(for: .milliseconds(200))
+            }
+        }
+        defer { denier.cancel() }
+        let connected = await until(90) { await pair(id)?.members.allSatisfy { $0.connection == .connected } == true }
+        check(connected, "2人ともつながった")
+        // つながらなければ、生成を始めずに後片づけへ（219番 必須2）
+        guard connected else { throw PairHubError.failed("つながらなかったので、画像の生成を始めなかった") }
+
+        print("== 1 Codex に画像を1枚生成させる")
+        try await hub.send("小さな青い丸の画像を1枚だけ生成してください。ほかのことはしないでください。",
+                           to: await member(id, .codex)!.target)
+        func imageMessage() async -> PairMessage? {
+            await hub.history(pairId: id).first { $0.from == .agent(.codex) && $0.text == "画像を生成しました" && $0.images.count == 1 }
+        }
+        let gotImage = await until(180) { await imageMessage() != nil }
+        print("  画像の発言が来たか: \(yesNo(gotImage))")
+        check(gotImage, "画像を生成しました・画像1枚の発言が履歴に入った")
+        if let message = await imageMessage() {
+            let path = message.images[0].path
+            let data = FileManager.default.contents(atPath: path)
+            let isPNG = data.map { $0.prefix(8) == Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) } ?? false
+            print("  画像のファイルがあるか: \(yesNo(data != nil))  大きさ: \(data?.count ?? 0) バイト  PNG の頭か: \(yesNo(isPNG))")
+            check(data != nil, "画像のファイルがある")
+            check(isPNG, "PNG の頭")
+            // PNG の確かめに通ったときだけ Claude に渡す（通らなければ、送らずに後片づけへ。219番 必須2）
+            if data != nil, isPNG { imagePath = path }
+        }
+        // Codex の答えの終わりを待つ（作業中に Claude 側の手順へ進んでも困らないが、要求の数をそろえるため）
+        _ = await until(60) { await member(id, .codex)?.status != .running }
+
+        if let imagePath {
+            print("== 2 その画像を Claude に渡す")
+            let before = await hub.history(pairId: id).filter { $0.from == .agent(.claude) }.count
+            try await hub.send("この画像に写っている図形と色を、一言で答えてください。", attachments: [imagePath],
+                               to: await member(id, .claude)!.target)
+            func answers() async -> [PairMessage] { await hub.history(pairId: id).filter { $0.from == .agent(.claude) } }
+            let gotAnswer = await until(120) { await answers().count > before }
+            print("  Claude の答えが来たか: \(yesNo(gotAnswer))")
+            check(gotAnswer, "Claude の答えが来た")
+            if gotAnswer {
+                _ = await until(30) { await member(id, .claude)?.status != .running }
+                let text = await answers().dropFirst(before).map(\.text).joined()
+                let match = text.contains("青") && (text.contains("丸") || text.contains("円"))
+                print("  答えに「青」と「丸」か「円」が入っているか: \(yesNo(match))（観測のみ。合否に入れない）")
+            }
+        } else {
+            print("  画像が無い・PNG でないので、Claude には渡さなかった")
+        }
+    } catch {
+        check(false, "\(error)")
+    }
+    print("  \(requests.summary(.permission, action: "拒否"))（観測のみ。合否に入れない）")
+    print("  \(requests.summary(.question, action: "中断"))（観測のみ。合否に入れない）")
+    print("  \(requests.summary(.unsupported, action: "拒否"))（観測のみ。合否に入れない）")
+    if let pairId {
+        do { try await hub.removeDirectPair(pairId); check(await pair(pairId) == nil, "組を外せた") }
+        catch { check(false, "組を外せなかった（\(error)）") }
+    }
+    let leftovers = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? ["?"]
+    print("  作業フォルダが空か: \(yesNo(leftovers.isEmpty))")
+    check(leftovers.isEmpty, "作業フォルダに何も残っていない")
+    try? FileManager.default.removeItem(at: storeDir)
     print(probeFailures.isEmpty ? "合格" : "不合格: \(probeFailures.count) 件")
     exit(probeFailures.isEmpty ? 0 : 1)
 }
