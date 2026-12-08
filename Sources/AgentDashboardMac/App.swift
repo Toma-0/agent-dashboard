@@ -33,6 +33,7 @@ struct DashboardView: View {
     }
     @State private var directSheet: DirectSheet?
     @State private var openedImage: ConversationImageSelection?
+    @State private var collectionErrorHidden = false
     @State private var focusRequest = 0
     @State private var pairID: String?
     @State private var threads: [PairMessage] = []
@@ -122,6 +123,7 @@ struct DashboardView: View {
         .tint(accent)
         .environmentObject(direct)
         .onChange(of: direct.selectedPairID) { _, _ in openedImage = nil }
+        .onChange(of: model.collectionError) { _, _ in collectionErrorHidden = false }
         .background(DraftCloseGuard(hasDraft: hasDraft))
         .sheet(item: $directSheet) { sheet in
             switch sheet {
@@ -236,8 +238,16 @@ struct DashboardView: View {
             .font(.system(size: 11, weight: .semibold))
             .foregroundStyle(DashboardTheme.muted)
             .background(DashboardTheme.surface)
-            if let error = model.collectionError {
-                Text(error).font(.caption).foregroundStyle(DashboardTheme.warning)
+            if let error = model.collectionError, !collectionErrorHidden {
+                HStack(spacing: 6) {
+                    Text(error).font(.caption).foregroundStyle(DashboardTheme.warning)
+                    Button { collectionErrorHidden = true } label: {
+                        Image(systemName: "xmark").font(.caption).padding(3)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("cmux のエラーを隠す")
+                    .help("このエラーを隠す")
+                }
             }
             if let error = direct.sourceErrors[.direct] {
                 Text(error).font(.caption).foregroundStyle(DashboardTheme.warning)
@@ -361,14 +371,25 @@ struct DashboardView: View {
     }
 
     private func directConversation(_ pair: PairState) -> some View {
-        ScrollViewReader { scroll in
+        HStack(alignment: .top, spacing: 10) {
+            directConversationColumn(.claude, pair: pair)
+            directConversationColumn(.codex, pair: pair)
+        }
+        .sheet(item: $openedImage) { selection in
+            ConversationImageSheet(selection: selection, model: direct)
+        }
+    }
+
+    private func directConversationColumn(_ kind: AgentKind, pair: PairState) -> some View {
+        let messages = direct.messages.filter { $0.from == .agent(kind) || $0.to == .agent(kind) }
+        return ScrollViewReader { scroll in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 9) {
-                    if direct.messages.isEmpty {
+                    if messages.isEmpty {
                         Text("このアプリで開いてからの会話がここに出ます").foregroundStyle(DashboardTheme.muted)
                     } else {
-                        ForEach(direct.messages.indices, id: \.self) { index in
-                            let message = direct.messages[index]
+                        ForEach(messages.indices, id: \.self) { index in
+                            let message = messages[index]
                             VStack(alignment: .leading, spacing: 3) {
                                 Text("\(message.date?.formatted(date: .omitted, time: .shortened) ?? "時刻不明")  \(participant(message.from)) → \(participant(message.to))")
                                     .font(.caption.monospacedDigit()).foregroundStyle(DashboardTheme.sky)
@@ -379,16 +400,15 @@ struct DashboardView: View {
                             }
                         }
                     }
-                    Color.clear.frame(height: 1).id("recent")
+                    Color.clear.frame(height: 1).id(kind)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .onChange(of: direct.messages.count, initial: true) { _, _ in scroll.scrollTo("recent", anchor: .bottom) }
+            .onChange(of: messages.count, initial: true) { _, _ in scroll.scrollTo(kind, anchor: .bottom) }
         }
-        .padding(12).frame(maxHeight: .infinity, alignment: .top).dashboardSurface()
-        .sheet(item: $openedImage) { selection in
-            ConversationImageSheet(selection: selection, model: direct)
-        }
+        .padding(12)
+        .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .dashboardSurface()
     }
 
     private var directComposer: some View {
