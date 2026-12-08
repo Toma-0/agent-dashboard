@@ -282,13 +282,18 @@ public actor DirectSource: ManagedPairSource {
 
     public func send(_ text: String, attachments: [String], to target: TargetKey, replyTo: RequestKey?,
                      check: SendCheck?) async throws {
-        // 画像は、Claude 側をまだ試していないので受けない。直接の組の要求は answer・decide で答える
-        guard attachments.isEmpty, replyTo == nil else { throw PairHubError.notSupported }
+        // 直接の組の要求は answer・decide で答える
+        guard replyTo == nil else { throw PairHubError.notSupported }
+        // 添付は画像のファイルの場所（195番）。種類・あるか・大きさを、送る前に確かめる
+        let images = attachments.map { URL(fileURLWithPath: $0) }
+        guard attachments.allSatisfy({ $0.hasPrefix("/") }), images.allSatisfy({ ImageFile.read($0) != nil }) else {
+            throw PairHubError.failed(ConnectionError.unreadableImage.description)
+        }
         let (id, connection) = try current(target)
         let date = Date()
         // 送る前に手元で running にする（running の知らせが届くまでのあいだに、取り次ぎが割り込まないように）
         let before = markRunning(id: id, kind: target.agent, generation: target.generation)
-        do { try await Task.detached(priority: .userInitiated) { try connection.send(text) }.value } catch {
+        do { try await Task.detached(priority: .userInitiated) { try connection.send(text, images: images) }.value } catch {
             // 書き始めたあとの失敗（writeUnconfirmed）は届いたかもしれないので、running のままにする（取り次ぎが割り込まないように。
             // 状態は子からの知らせで直る）。ほかの失敗は届いていないので元に戻す（201番 追記1）
             if (error as? ConnectionError) != .writeUnconfirmed {
@@ -297,7 +302,8 @@ public actor DirectSource: ManagedPairSource {
             throw (error as? ConnectionError).map(Self.hubError) ?? error
         }
         // 送れてから履歴に入れる（182番 任意2）
-        pairs[id]?.messages.append(PairMessage(source: target.agent, from: .user, to: .agent(target.agent), text: text, date: date))
+        pairs[id]?.messages.append(PairMessage(source: target.agent, from: .user, to: .agent(target.agent), text: text, date: date,
+                                               images: attachments.map { PairImage(path: $0, caption: nil) }))
     }
 
     public func answer(_ key: RequestKey, answers: [String: [String]]) async throws {
@@ -596,7 +602,8 @@ public actor DirectSource: ManagedPairSource {
             member.status = status
         case .message(let message):
             pairs[id]?.messages.append(PairMessage(source: kind, from: .agent(kind), to: .user, text: message.text,
-                                                   date: message.date ?? Date()))
+                                                   date: message.date ?? Date(),
+                                                   images: message.images.map { PairImage(path: $0.path, caption: $0.prompt) }))
         case .request(let request):
             member.pending.append(request)
             member.pendingDates[request.id] = Date()

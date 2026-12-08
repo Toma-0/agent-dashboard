@@ -33,7 +33,14 @@ if sc == "pair":
         if m is None: break
         if m.get("type") != "user": continue
         init()
-        if "relay" in m["message"]["content"]:
+        content = m["message"]["content"]
+        if isinstance(content, list):
+            # 画像つき（195番）: 画像の塊の数と、中身が PNG かを返す
+            import base64
+            imgs = [b for b in content if b.get("type") == "image"]
+            png = all(base64.b64decode(b["source"]["data"]).startswith(b"\x89PNG") and b["source"]["media_type"] == "image/png" for b in imgs)
+            emit(text(f"image={len(imgs)} png={png}")); result()
+        elif "relay" in m["message"]["content"]:
             # 本物の notify.sh を通す（outbox に置き、アプリが Codex に取り次ぐ。190番）
             import os, subprocess
             rc = subprocess.run(["bash", os.path.expanduser("~/.claude/cmux/scripts/notify.sh"), "codex", "from-claude"],

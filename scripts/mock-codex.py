@@ -218,7 +218,17 @@ elif sc == "pair":
             message("late"); turn_done(); status("idle")
             continue
         reply(m, {"turn": {"id": "U1"}}); status("active")
-        if "approve" in text:
+        imgs = [i for i in m["params"]["input"] if i.get("type") == "localImage"]
+        if imgs:
+            # 画像つき（195番）: localImage の数と、場所にファイルがあるかを返す
+            message(f"image={len(imgs)} exists={all(os.path.exists(i['path']) for i in imgs)}")
+        elif "draw" in text:
+            # 画像の生成（195番）: 今の会話で、保存した画像の完了を知らせる
+            png = os.path.join(here, "gen.png")
+            with open(png, "wb") as f: f.write(b"\x89PNG\r\n\x1a\n" + b"\0" * 16)
+            note("item/completed", {"threadId": "T1", "turnId": "U1", "completedAtMs": 1700000005000,
+                                    "item": {"type": "imageGeneration", "id": "g", "status": "completed", "revisedPrompt": "blue circle", "result": "", "savedPath": png}})
+        elif "approve" in text:
             n += 1
             approval(940 + n, command="ls")
             status("active", ["waitingOnApproval"])

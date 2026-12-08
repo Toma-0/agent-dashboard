@@ -661,6 +661,38 @@ if CommandLine.arguments.contains("--hub-mock-probe"), let index = CommandLine.a
         check(results.filter { $0 }.count == 1, "同じ鍵の2回のうち、通ったのは1回（\(results)）")
         check(await until(10) { await texts(hub2, pairId).contains("decision=decline") }, "Codex に拒否が届いた")
 
+        print("== 直接の組: 画像（195番）")
+        let png = folder.appendingPathComponent("send.png")
+        try? Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A] + [UInt8](repeating: 0, count: 16)).write(to: png)
+        let pngDir = folder.appendingPathComponent("dir.png")
+        try? FileManager.default.createDirectory(at: pngDir, withIntermediateDirectories: true)
+        let notImage = folder.appendingPathComponent("note.txt")
+        try? Data("x".utf8).write(to: notImage)
+        func userImages(_ kind: AgentKind) async -> [String]? {
+            await hub2.history(pairId: pairId).last { $0.from == .user && $0.source == kind && $0.text == "look" }?.images.map(\.path)
+        }
+        try await hub2.send("look", attachments: [png.path], to: await member(hub2, .claude)!.target)
+        check(await until(10) { await texts(hub2, pairId).contains("image=1 png=True") }, "Claude に画像（base64 の PNG）が届いた")
+        check(await userImages(.claude) == [png.path], "Claude に送った文の履歴に画像が入る")
+        try await hub2.send("look", attachments: [png.path], to: await member(hub2, .codex)!.target)
+        check(await until(10) { await texts(hub2, pairId).contains("image=1 exists=True") }, "Codex に画像（localImage）が届いた")
+        check(await userImages(.codex) == [png.path], "Codex に送った文の履歴に画像が入る")
+        let c3 = await member(hub2, .claude)!.target
+        for (label, path) in [("無い画像", folder.appendingPathComponent("none.png").path), ("画像でないファイル", notImage.path),
+                              ("相対の場所", "send.png"), ("名前が .png のフォルダ", pngDir.path)] {
+            await expectHub("送れない添付: \(label)", .failed("送れない画像です")) { try await hub2.send("x", attachments: [path], to: c3) }
+        }
+        check(await hub2.history(pairId: pairId).filter { $0.from == .user && $0.text == "x" }.isEmpty, "送れない添付の文は履歴に入らない")
+        let before = await hub2.history(pairId: pairId).count
+        try await hub2.send("draw", to: await member(hub2, .codex)!.target)
+        check(await until(10) {
+            await hub2.history(pairId: pairId).dropFirst(before).contains {
+                $0.source == .codex && $0.text == "画像を生成しました" && $0.images.count == 1 && $0.images[0].caption == "blue circle"
+                    && FileManager.default.fileExists(atPath: $0.images[0].path)
+            }
+        }, "Codex が生成した画像が、画像つきの発言として履歴に入る")
+        check(await until(10) { await member(hub2, .codex)?.status == .idle }, "Codex が待機に戻った")
+
         print("== 直接の組: 名前の変更・作業内容・組の ID")
         try await hub2.renameDirectPair(pairId, name: "新しい名前")
         let renamed = await pairState(hub2)?.name

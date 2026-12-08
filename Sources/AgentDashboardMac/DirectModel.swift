@@ -180,6 +180,30 @@ final class DirectModel: ObservableObject {
         }
     }
 
+    /// 画像を、選んでいる組の kind の人に送る（会話の画像を相方に渡すときなど。195番）。下書きは触らない。
+    /// text が空なら「画像を送ります。」を付ける（Claude は空の文の塊を受けないため）
+    @discardableResult
+    func sendImages(_ paths: [String], text: String, to kind: AgentKind) async -> Bool {
+        guard !sending, !paths.isEmpty, let pairId = selectedPairID, let seen = member(kind)?.target else { return false }
+        sending = true
+        clearFeedback()
+        defer { sending = false }
+        guard let target = await confirmedTarget(pairId: pairId, kind: kind, seen: seen) else {
+            show(PairHubError.staleTarget)
+            return false
+        }
+        do {
+            try await hub.send(Self.filled(text) ? text : "画像を送ります。", attachments: paths, to: target)
+            sentLetters += 1
+            feedback = "画像を送信しました"
+            await refresh()
+            return true
+        } catch {
+            show(error)
+            return false
+        }
+    }
+
     /// 要求に答える（DirectRequestView から呼ぶ）
     func answer(_ key: RequestKey, _ answers: [String: [String]]) async throws {
         try await hub.answer(key, answers: answers)
