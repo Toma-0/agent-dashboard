@@ -44,6 +44,21 @@ ditto -c -k --keepParent "Agent Dashboard.app" AgentDashboard.zip   # 送ると�
 - 直接の組の作業用の場所: `$TMPDIR/agent-dashboard/direct-<UUID>/`（取り次ぎの `outbox/`・作業内容の `task.json`）。再起動で消えてよいもの
 - 会話そのものは、Claude・Codex それぞれの記録に残る（アプリは消さない）
 
+## 直接の組の取り次ぎ
+
+- 子が `bash ~/.claude/cmux/scripts/notify.sh <claude|codex> "<文>"` を動かすと、作業用の場所の `outbox/` に1件1ファイル（`{to, from, text}`）で置かれる
+- アプリは 0.7 秒ごとに、開いている組の `outbox/` を見回り、相方が「つながっている・作業中でも入力待ちでもない・答え待ちの要求が無い」ときだけ送る。送れたらファイルを消し、履歴に AI → AI の行を入れる
+  - 送る文の頭に `[Claude から]`・`[Codex から]`（送り主が分からないときは `[相方から]`）を付ける
+  - 宛先ごとに古い順（ファイル名の秒 → 作った時刻）に、1回の見回りで1件ずつ
+  - 閉じた組は見回らない。開き直すと、残っていたファイルを新しいつなぎに送る
+- 拾うのは `*.json` だけ（`.tmp` は拾わない）。宛先が claude・codex でない・宛先が送り主と同じ（自分宛て）・形が違う・64KB を超えるものは `outbox/failed/` に移し、警告を出す（本文は出さない）
+- 送るときは、先に `outbox/sending/` に移し、移せたものだけを送って、相手の受け付けを待つ（Codex は最長 30 秒。そのあいだ、ほかの取り次ぎも待つ）。`sending/` は見回りで拾わないので、同じ文を二度は送らない
+  - 受け付けた: `sending/` から消す
+  - 書く前に止まった（届いていない）: `outbox/` に戻し、次の見回りで送る
+  - 断られた・受け付けの返事が無い（届いたか分からない）: 送り直さずに `outbox/failed/` に移し、警告を出す
+  - 組を開いたとき（アプリを起動して開いたときも）に `sending/` に残っている文は、届いたか分からないので、送り直さずに `outbox/failed/` に移す
+- 本物の Claude には `--allowedTools "Bash(bash ~/.claude/cmux/scripts/notify.sh:*)" "Bash(bash ~/.claude/cmux/scripts/set-task.sh:*)"` を渡し、この2つを許可なしで動かせるようにしている（`DirectSource.Factory.live`。`--relay-real-probe` にも同じ指定がある）
+
 ## 試し（開発用）
 
 ```sh
@@ -54,7 +69,7 @@ swift build
 .build/debug/dashboard-dump --hub-dump        # 本物の cmux を読むだけ
 ```
 
-`--claude-probe`・`--codex-probe` は本物を動かし、それぞれの利用枠を少し使う。
+`--claude-probe`・`--codex-probe`・`--relay-real-probe`（本物の子が `notify.sh` を動かせるか）は本物を動かし、それぞれの利用枠を少し使う。
 
 ## 未確認のこと
 

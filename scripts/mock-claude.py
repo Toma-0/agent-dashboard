@@ -33,7 +33,13 @@ if sc == "pair":
         if m is None: break
         if m.get("type") != "user": continue
         init()
-        if "settask" in m["message"]["content"]:
+        if "relay" in m["message"]["content"]:
+            # 本物の notify.sh を通す（outbox に置き、アプリが Codex に取り次ぐ。190番）
+            import os, subprocess
+            rc = subprocess.run(["bash", os.path.expanduser("~/.claude/cmux/scripts/notify.sh"), "codex", "from-claude"],
+                                stdout=subprocess.DEVNULL).returncode
+            emit(text(f"relay={rc}")); result()
+        elif "settask" in m["message"]["content"]:
             # 本物の set-task.sh を通す（直接の組の作業用の場所に書けるか）
             import os, subprocess
             rc = subprocess.run(["bash", os.path.expanduser("~/.claude/cmux/scripts/set-task.sh"), "claude", "調べもの", "3/7"]).returncode

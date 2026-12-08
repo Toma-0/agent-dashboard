@@ -64,6 +64,10 @@ func runProcess(_ path: String, _ args: [String], timeout: TimeInterval = 5) thr
     let err = Pipe()
     process.standardOutput = out
     process.standardError = err
+    // 出力を閉じたあとも動き続けるプロセスでも、終わるのを待つところまで同じ期限で止める（200番 必須3）
+    let exited = DispatchSemaphore(value: 0)
+    process.terminationHandler = { _ in exited.signal() }
+    let deadline = DispatchTime.now() + timeout
     do { try process.run() } catch { throw CmuxError.launchFailed }
     // 出力が大きいと詰まるので、待つ前に読み始める
     var outData = Data()
@@ -73,11 +77,10 @@ func runProcess(_ path: String, _ args: [String], timeout: TimeInterval = 5) thr
     DispatchQueue.global().async { outData = out.fileHandleForReading.readDataToEndOfFile(); group.leave() }
     group.enter()
     DispatchQueue.global().async { errData = err.fileHandleForReading.readDataToEndOfFile(); group.leave() }
-    if group.wait(timeout: .now() + timeout) == .timedOut {
+    if group.wait(timeout: deadline) == .timedOut || exited.wait(timeout: deadline) == .timedOut {
         process.terminate()
         throw CmuxError.timedOut
     }
-    process.waitUntilExit()
     guard process.terminationStatus == 0 else {
         let answer = String(decoding: errData, as: UTF8.self) + "\n" + String(decoding: outData, as: UTF8.self)
         throw CmuxError.from(answer: answer, exitCode: process.terminationStatus)

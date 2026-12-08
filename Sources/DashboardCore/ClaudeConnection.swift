@@ -82,6 +82,21 @@ public final class ClaudeConnection: AgentConnection, @unchecked Sendable {
         try proc.write(["type": "user", "message": ["role": "user", "content": text], "parent_tool_use_id": NSNull()])
     }
 
+    /// 文と画像を送る。content を「文の塊・画像の塊（base64）」の並びにする（195番。本物の haiku で png を確かめた）
+    public func send(_ text: String, images: [URL]) throws {
+        guard !images.isEmpty else { return try send(text) }
+        var content: [[String: Any]] = [["type": "text", "text": text]]
+        for url in images {
+            guard let type = ImageFile.mediaType(url), let data = ImageFile.read(url) else { throw ConnectionError.unreadableImage }
+            content.append(["type": "image", "source": ["type": "base64", "media_type": type, "data": data.base64EncodedString()]])
+        }
+        try proc.queue.sync {
+            guard proc.accepting else { throw ConnectionError.notRunning }
+            continuation.yield(.status(.running))
+        }
+        try proc.write(["type": "user", "message": ["role": "user", "content": content], "parent_tool_use_id": NSNull()])
+    }
+
     public func answer(requestId: String, generation: Int, answers: [String: String]) throws {
         let entry = try reserve(requestId: requestId, generation: generation, allow: true) {
             if case .question = $0 { return true } else { return false }

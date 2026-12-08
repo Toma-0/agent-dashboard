@@ -9,12 +9,71 @@ public protocol AgentConnection: AnyObject {
     var generation: Int { get }
     func start(folder: URL, resume sessionId: String?) throws
     func send(_ text: String) throws
+    /// 文と画像を送る（195番）。images は画像のファイル（ImageFile.mediaType で受けられる種類）
+    func send(_ text: String, images: [URL]) throws
+    /// 送って、相手が受け付けたかまで待つ（取り次ぎ用。200番 必須1）。
+    /// 書き始める前に止めた → writeFailed・notRunning（届いていない）。はっきり断られた → rejected（届いていない）。
+    /// 書き始めてから確かめられなかった・返事が無いまま切れた・期限切れ・受け付けか分からない返事 → noReply
+    /// （届いたか分からない。同じ文を自動で送り直さない）
+    func sendConfirmed(_ text: String) throws
     /// 選択肢の質問に答える。answers は「質問の文 → 答え」
     func answer(requestId: String, generation: Int, answers: [String: String]) throws
     /// 「実行してよいか」に答える
     func decide(requestId: String, generation: Int, allow: Bool) throws
     func interrupt() throws
     func stop()
+}
+
+extension AgentConnection {
+    /// 画像を受けないつなぎの既定。画像が無ければ文だけ送る
+    public func send(_ text: String, images: [URL]) throws {
+        guard images.isEmpty else { throw ConnectionError.unreadableImage }
+        try send(text)
+    }
+
+    /// 受け付けの返事が無いつなぎの既定。書けたら受け付けたとみなす（Claude は stream-json に受け付けの返事が無い）
+    public func sendConfirmed(_ text: String) throws {
+        do { try send(text) } catch ConnectionError.writeUnconfirmed { throw ConnectionError.noReply }
+    }
+}
+
+/// 送れる画像のファイル（195番。Claude の stream-json・Codex の localImage で、png を本物で確かめた）
+public enum ImageFile {
+    /// 1枚の上限（Claude に base64 で渡すため。値は Anthropic の API の上限に合わせた推測で、まだ確かめていない）
+    public static let maxBytes = 5_000_000
+
+    public static func mediaType(_ url: URL) -> String? {
+        switch url.pathExtension.lowercased() {
+        case "png": "image/png"
+        case "jpg", "jpeg": "image/jpeg"
+        case "gif": "image/gif"
+        case "webp": "image/webp"
+        default: nil
+        }
+    }
+
+    /// 種類・あるか・大きさを確かめて、中身を返す。だめなら nil
+    public static func read(_ url: URL) -> Data? {
+        guard mediaType(url) != nil,
+              let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
+              attributes[.type] as? FileAttributeType == .typeRegular,
+              let size = attributes[.size] as? Int, size > 0, size <= maxBytes,
+              let data = try? Data(contentsOf: url), !data.isEmpty, data.count <= maxBytes else { return nil }
+        // 読むあいだに中身が変わっても、上限は実際に読んだ量で守る（200番 任意）
+        return data
+    }
+}
+
+/// 会話に出てきた画像（Codex が生成したものなど）
+public struct ConnectionImage: Sendable, Equatable {
+    public let path: String
+    /// 生成のときの指示文（Codex の revisedPrompt）。無ければ nil
+    public let prompt: String?
+
+    public init(path: String, prompt: String?) {
+        self.path = path
+        self.prompt = prompt
+    }
 }
 
 public enum ConnectionEvent: Sendable {
@@ -37,6 +96,8 @@ public struct ConnectionMessage: Sendable {
     public let role: Role
     public let text: String
     public let date: Date?
+    /// 画像（195番）。無ければ空
+    public var images: [ConnectionImage] = []
 }
 
 public enum RequestResolution: Sendable {
@@ -89,6 +150,14 @@ public enum ConnectionError: Error, Equatable, CustomStringConvertible {
     /// 中身を確かめられない要求なので、許可できない
     case notAllowable
     case writeFailed
+    /// 書き始めたが、書き終わりを確かめられなかった（一部が届いたかもしれない）
+    case writeUnconfirmed
+    /// 送れない画像（種類・大きさ・読めない）
+    case unreadableImage
+    /// 相手が受け付けを断った（届いていない）
+    case rejected
+    /// 受け付けの返事が来なかった（届いたか分からない）
+    case noReply
 
     public var description: String {
         switch self {
@@ -100,6 +169,10 @@ public enum ConnectionError: Error, Equatable, CustomStringConvertible {
         case .wrongAnswerKind: return "この要求には、その答え方はできません"
         case .notAllowable: return "中身を確かめられない要求なので、許可できません"
         case .writeFailed: return "エージェントに送れませんでした"
+        case .writeUnconfirmed: return "送り始めましたが、届いたか確かめられませんでした"
+        case .unreadableImage: return "送れない画像です"
+        case .rejected: return "エージェントが受け付けませんでした"
+        case .noReply: return "エージェントから受け付けの返事がありませんでした（届いたか分かりません）"
         }
     }
 }

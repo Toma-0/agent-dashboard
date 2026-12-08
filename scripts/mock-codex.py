@@ -206,16 +206,71 @@ elif sc == "pair":
         m = read(120)
         if not m: break
         if m.get("method") != "turn/start": continue
-        reply(m, {"turn": {"id": "U1"}}); status("active")
         text = m["params"]["input"][0]["text"]
+        # 取り次ぎの受け付け（201番）: "noreply" は返事をせずに終わる。"reject" は turn/start を断る
+        if "noreply" in text: sys.exit(0)
+        if "reject" in text:
+            emit({"id": m["id"], "error": {"code": -32000, "message": "no"}}); continue
+        if "bare" in text:
+            # 受け付けたか分からない返事（209番の回帰。210番）: 作業中を知らせ、識別子だけを返し、3秒たってから答え・終わり・待機を知らせる
+            status("active"); emit({"id": m["id"]})
+            time.sleep(3)
+            message("late"); turn_done(); status("idle")
+            continue
+        reply(m, {"turn": {"id": "U1"}}); status("active")
         if "approve" in text:
             n += 1
             approval(940 + n, command="ls")
             status("active", ["waitingOnApproval"])
             r = read(60)
             message("decision=" + (decision(r) if r else "none"))
+        elif "slow" in text:
+            # 3秒作業中のまま（取り次ぎが、作業中には送らないことを試す。190番）
+            time.sleep(3)
+            message("slow-done")
         else:
             message("pong")
         turn_done(); status("idle")
+elif sc == "image":
+    # 画像の生成（200番 必須1・2）: 今の会話 T1 の成功・失敗と、別の会話 T2 の成功。時刻は通知の引数に置く（codex-cli 0.174.0 の型）
+    handshake(); turn_start()
+    png = os.path.join(here, "gen.png")
+    with open(png, "wb") as f: f.write(b"\x89PNG\r\n\x1a\n" + b"\0" * 16)
+    def image(thread, item, at):
+        note("item/completed", {"threadId": thread, "turnId": "U1", "completedAtMs": at, "item": dict({"type": "imageGeneration", "id": "g"}, **item)})
+    image("T2", {"status": "completed", "revisedPrompt": "other", "result": "", "savedPath": png}, 1700000001000)
+    image("T1", {"status": "completed", "revisedPrompt": "blue circle", "result": "", "savedPath": png}, 1700000002000)
+    image("T1", {"status": "failed", "revisedPrompt": None, "result": "", "failure": {"message": "no"}}, 1700000003000)
+    image("T2", {"status": "failed", "revisedPrompt": None, "result": "", "failure": {"message": "no"}}, 1700000004000)
+    turn_done(); status("idle")
+    read(30)
+elif sc == "turn-exit":
+    # turn/start を受けたが、返事をせずに終わる（200番 必須1: 届いたか分からない）
+    handshake()
+    read()
+    sys.exit(0)
+elif sc in ("turn-null", "turn-bare", "turn-both", "turn-null-error", "turn-empty-error"):
+    # turn/start に、受け付けか分からない返事をする（203番 必須2・206番 必須）
+    handshake()
+    m = read()
+    emit({"turn-null": {"id": m["id"], "result": None},
+          "turn-bare": {"id": m["id"]},
+          "turn-both": {"id": m["id"], "result": {"turn": {"id": "U1"}}, "error": {"code": -32000, "message": "no"}},
+          "turn-null-error": {"id": m["id"], "error": None},
+          "turn-empty-error": {"id": m["id"], "error": {}}}[sc])
+    read(30)
+elif sc == "turn-bare-busy":
+    # 作業中を知らせ、turn/start に識別子だけ返し、1.5秒あとに答えを終えて待機を知らせる（209番 必須）
+    handshake()
+    m = read()
+    status("active")
+    emit({"id": m["id"]})
+    time.sleep(1.5)
+    message("late"); turn_done(); status("idle")
+    read(30)
+elif sc == "stall":
+    # 起動のあと入力を読まない（203番 必須1: 書き始めてから期限切れ）
+    handshake()
+    time.sleep(60)
 elif sc == "no-handshake":
     time.sleep(60)

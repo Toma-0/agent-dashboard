@@ -38,6 +38,20 @@ public struct PairMessage: Equatable, Sendable {
     public let to: Participant
     public let text: String
     public let date: Date?
+    /// 画像（195番。直接の組だけ。cmux の履歴は空）
+    public var images: [PairImage] = []
+}
+
+/// 会話の中の画像
+public struct PairImage: Equatable, Sendable {
+    public let path: String
+    /// 生成のときの指示文など。無ければ nil
+    public let caption: String?
+
+    public init(path: String, caption: String?) {
+        self.path = path
+        self.caption = caption
+    }
 }
 
 /// 答えを待っている質問

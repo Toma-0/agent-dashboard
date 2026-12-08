@@ -18,10 +18,28 @@ final class LineProcess: @unchecked Sendable {
 
     /// 本物のコマンドの場所。cmux の中継（cmux-cli-shims）は除く
     static func find(_ name: String, knownPaths: [String]) -> String? {
-        let fromPath = (ProcessInfo.processInfo.environment["PATH"] ?? "").split(separator: ":")
-            .filter { !$0.contains("cmux-cli-shims") }
-            .map { "\($0)/\(name)" }
+        let fromPath = childPath(ProcessInfo.processInfo.environment["PATH"]).split(separator: ":").map { "\($0)/\(name)" }
         return (knownPaths + fromPath).first { FileManager.default.isExecutableFile(atPath: $0) }
+    }
+
+    /// ログインシェルの PATH。Finder から開くと PATH が短く、子が git や brew の道具を見つけられないため、1回だけ読む。
+    /// .zprofile が文字を出すことがあるので、最後の行だけを使う。読めなければ nil
+    static let loginPath: String? = {
+        let shell = ProcessInfo.processInfo.environment["SHELL"].flatMap { $0.hasPrefix("/") ? $0 : nil } ?? "/bin/zsh"
+        guard let out = try? runProcess(shell, ["-l", "-c", "printf '\\n%s' \"$PATH\""], timeout: 3),
+              let last = out.split(separator: "\n").last.map(String.init), last.contains("/") else { return nil }
+        return last
+    }()
+
+    /// 子に渡す PATH: 今の PATH・ログインシェルの PATH・よく使う場所を、重なりなく並べる。cmux の中継は除く
+    static func childPath(_ current: String?) -> String {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let extra = ["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin", home + "/.local/bin",
+                     "/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+        var seen = Set<String>()
+        let all = (current ?? "").split(separator: ":").map(String.init)
+            + (loginPath ?? "").split(separator: ":").map(String.init) + extra
+        return all.filter { !$0.isEmpty && !$0.contains("cmux-cli-shims") && seen.insert($0).inserted }.joined(separator: ":")
     }
 
     /// 状態の列。使う側も、自分の状態をこの列の中でだけ触る
@@ -60,7 +78,7 @@ final class LineProcess: @unchecked Sendable {
         // 閉じた pipe に書いたときにアプリが落ちないようにする（書き込みはエラーになる）
         signal(SIGPIPE, SIG_IGN)
         var env = ProcessInfo.processInfo.environment.filter { !$0.key.hasPrefix("CMUX_") }
-        env["PATH"] = (env["PATH"] ?? "").split(separator: ":").filter { !$0.contains("cmux-cli-shims") }.joined(separator: ":")
+        env["PATH"] = Self.childPath(env["PATH"])
         env.merge(environment) { _, new in new }
 
         let process = Process()
@@ -117,7 +135,10 @@ final class LineProcess: @unchecked Sendable {
         data.append(0x0A)
         guard let handle = queue.sync(execute: { accepting ? stdin : nil }) else { throw ConnectionError.notRunning }
         /// ok は writer の列で書き、待ち終えてから読む。skipped・expired・abandoned は queue の列の中でだけ触る
-        final class Outcome: @unchecked Sendable { var ok = false; var skipped = false; var expired = false; var abandoned = false }
+        /// started は書き始めたか（queue の列の中でだけ触る）。書き始めたあとの失敗は、届いたか分からない（203番 必須1）
+        final class Outcome: @unchecked Sendable {
+            var ok = false; var skipped = false; var expired = false; var abandoned = false; var started = false
+        }
         let outcome = Outcome()
         let done = DispatchSemaphore(value: 0)
         // 待つ側と書く側で同じ期限の時刻を使う。書く側は、待つ側の印より先に時刻で判断できる
@@ -126,14 +147,15 @@ final class LineProcess: @unchecked Sendable {
             let go: Bool = queue.sync {
                 if DispatchTime.now() >= deadline { outcome.expired = true }
                 guard accepting, !outcome.abandoned, !outcome.expired, valid() else { outcome.skipped = true; return false }
+                outcome.started = true
                 return true
             }
             if go { do { try handle.write(contentsOf: data); outcome.ok = true } catch {} }
             done.signal()
         }
         if done.wait(timeout: deadline) == .timedOut {
-            queue.sync { outcome.abandoned = true; fail("書き込みが期限切れ") }
-            throw ConnectionError.writeFailed
+            let started: Bool = queue.sync { outcome.abandoned = true; fail("書き込みが期限切れ"); return outcome.started }
+            throw started ? ConnectionError.writeUnconfirmed : ConnectionError.writeFailed
         }
         if queue.sync(execute: { outcome.expired }) {
             queue.sync { fail("書き込みが期限切れ") }
@@ -143,8 +165,9 @@ final class LineProcess: @unchecked Sendable {
             throw skipError
         }
         if !outcome.ok {
+            // ここに来るのは書き始めたあと（一部は相手に届いたかもしれない）
             queue.sync { fail("書き込めなかった") }
-            throw ConnectionError.writeFailed
+            throw ConnectionError.writeUnconfirmed
         }
     }
 

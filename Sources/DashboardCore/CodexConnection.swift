@@ -147,28 +147,66 @@ public final class CodexConnection: AgentConnection, @unchecked Sendable {
         try send(text, planMode: false)
     }
 
+    /// 文と画像を送る。画像は localImage（ファイルの場所）で渡す（195番。本物で png を確かめた）
+    public func send(_ text: String, images: [URL]) throws {
+        try send(text, planMode: false, images: images)
+    }
+
+    /// turn/start の返事まで待つ（200番 必須1）。エラーの返事は rejected、返事が無いまま切れた・期限切れは noReply
+    public func sendConfirmed(_ text: String) throws {
+        final class Box: @unchecked Sendable { var result: Result<[String: Any], ConnectionError>? }
+        let box = Box()
+        let done = DispatchSemaphore(value: 0)
+        do {
+            try startTurn(text, planMode: false, images: []) { result in box.result = result; done.signal() }
+        } catch ConnectionError.writeUnconfirmed { throw ConnectionError.noReply }
+        done.wait()
+        // 受け付けは返事に始まった回の ID があるときだけ、断りはエラーの返事のときだけ。ほかは分からない（203番 必須2）
+        switch try proc.queue.sync(execute: { box.result! }) {
+        case .success(let r):
+            guard let id = (r["turn"] as? [String: Any])?["id"] as? String, !id.isEmpty else { throw ConnectionError.noReply }
+        case .failure(.writeFailed): throw ConnectionError.rejected
+        case .failure: throw ConnectionError.noReply
+        }
+    }
+
     /// planMode: 計画モードで送る（160番で、選択肢の質問はこのモードで確かめた）
-    public func send(_ text: String, planMode: Bool) throws {
+    public func send(_ text: String, planMode: Bool, images: [URL] = []) throws {
+        try startTurn(text, planMode: planMode, images: images, then: nil)
+    }
+
+    /// turn/start を送る。then は返事・失敗のあとに queue の列で呼ぶ
+    /// （エラーの返事は writeFailed、結果もエラーも無い返事は noReply、返事が無いまま切れた・期限切れは notRunning）
+    private func startTurn(_ text: String, planMode: Bool, images: [URL],
+                           then: ((Result<[String: Any], ConnectionError>) -> Void)?) throws {
+        var input: [[String: Any]] = [["type": "text", "text": text]]
+        for url in images {
+            guard ImageFile.read(url) != nil else { throw ConnectionError.unreadableImage }
+            input.append(["type": "localImage", "path": url.path])
+        }
         let (threadId, model): (String, String?) = try proc.queue.sync {
             guard proc.accepting, let id = self.threadId else { throw ConnectionError.notRunning }
             // 書く前に流す（相手がすぐ答えても、running が idle の後に来ないように）
             continuation.yield(.status(.running))
             return (id, threadModel)
         }
-        var params: [String: Any] = ["threadId": threadId, "input": [["type": "text", "text": text]]]
+        var params: [String: Any] = ["threadId": threadId, "input": input]
         if planMode, let model {
             params["collaborationMode"] = ["mode": "plan", "settings": ["model": model, "reasoning_effort": NSNull(),
                                                                          "developer_instructions": NSNull()]]
         }
-        // turn/start の返事は待たない（答えは知らせで届く）。断られた・期限までに返事が無いときは、答えの終わり（エラー）として知らせる
+        // turn/start の返事は待たない（答えは知らせで届く）。断られた・期限までに返事が無いときは、答えの終わり（エラー）として知らせる。
+        // 受け付けたか分からない返事（noReply）では、終わりも待機も出さない。相手が知らせる状態に任せる（209番 必須）
         _ = try request("turn/start", params) { [weak self] result in
             guard let self else { return }
             switch result {
             case .success(let r): currentTurnId = (r["turn"] as? [String: Any])?["id"] as? String
+            case .failure(.noReply): break
             case .failure:
                 continuation.yield(.turnFinished(isError: true))
                 continuation.yield(.status(pending.isEmpty ? .idle : .waiting))
             }
+            then?(result)
         }
     }
 
@@ -351,9 +389,15 @@ public final class CodexConnection: AgentConnection, @unchecked Sendable {
         } else if let method {
             handleNotification(method, json["params"] as? [String: Any] ?? [:])
         } else if let id = json["id"] as? Int, let done = calls.removeValue(forKey: id) {
-            if let result = json["result"] as? [String: Any] { done(.success(result)) }
-            else if json["result"] != nil { done(.success([:])) }
-            else { done(.failure(.writeFailed)) }
+            // 成功か断りの一方だけを裏付ける返事だけを採る。両方ある・中身の分からないエラーは noReply（206番 必須）
+            let result = json["result"].flatMap { $0 is NSNull ? nil : $0 }
+            let error = (json["error"] as? [String: Any]).flatMap { $0["code"] is Int || $0["message"] is String ? $0 : nil }
+            let errorPresent = json["error"].map { !($0 is NSNull) } ?? false
+            if result != nil, errorPresent { done(.failure(.noReply)) }
+            else if let result = result as? [String: Any] { done(.success(result)) }
+            else if json["result"] != nil, !errorPresent { done(.success([:])) }
+            else if error != nil { done(.failure(.writeFailed)) }
+            else { done(.failure(.noReply)) }
         }
     }
 
@@ -376,6 +420,20 @@ public final class CodexConnection: AgentConnection, @unchecked Sendable {
             if item["type"] as? String == "agentMessage", let text = item["text"] as? String, !text.isEmpty {
                 let date = (params["completedAtMs"] as? Double).map { Date(timeIntervalSince1970: $0 / 1000) }
                 continuation.yield(.message(ConnectionMessage(role: .assistant, text: text, date: date)))
+            } else if item["type"] as? String == "imageGeneration", isCurrentThread(params) {
+                // 画像の生成（195番。本物では savedPath に png が保存され、result に同じ中身の base64 が入っていた）。
+                // 相方に渡すこともあるので、今の会話のものだけ出す。時刻は通知の引数にある（200番 必須1・2）
+                let date = (params["completedAtMs"] as? Double).map { Date(timeIntervalSince1970: $0 / 1000) }
+                if item["failure"] is [String: Any] {
+                    continuation.yield(.message(ConnectionMessage(role: .assistant, text: "画像を生成できませんでした", date: date)))
+                } else if let path = item["savedPath"] as? String, FileManager.default.fileExists(atPath: path) {
+                    continuation.yield(.message(ConnectionMessage(
+                        role: .assistant, text: "画像を生成しました", date: date,
+                        images: [ConnectionImage(path: path, prompt: item["revisedPrompt"] as? String)])))
+                } else if item["status"] as? String == "completed" {
+                    continuation.yield(.message(ConnectionMessage(role: .assistant, text: "画像を生成しました（保存先が分かりません）",
+                                                                  date: date)))
+                }
             }
         case "turn/completed":
             let turn = params["turn"] as? [String: Any] ?? [:]

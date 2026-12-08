@@ -171,13 +171,20 @@ if let index = CommandLine.arguments.firstIndex(of: "--claude-mock-probe"), inde
         let (c, log) = make("no-read")
         try c.start(folder: folder, resume: nil)
         let begin = Date()
-        expectThrow("大きな送信", .writeFailed) { try c.send(String(repeating: "a", count: 2_000_000)) }
+        // 書き始めてから期限切れ: 一部が届いたかもしれない（203番 必須1）
+        expectThrow("大きな送信", .writeUnconfirmed) { try c.send(String(repeating: "a", count: 2_000_000)) }
         check(Date().timeIntervalSince(begin) < 8, "期限内に戻った（\(String(format: "%.1f", Date().timeIntervalSince(begin)))秒）")
         let stopBegin = Date()
         c.stop()
         check(await log.wait(from: 0, timeout: 15, isEnded) != nil, "終わりの知らせが来た（\(String(format: "%.1f", Date().timeIntervalSince(stopBegin)))秒）")
         expectThrow("止めたあとに送る", .notRunning) { try c.send("x") }
     } catch { check(false, "no-read: \(error)") }
+    do {
+        let (c, _) = make("no-read")
+        try c.start(folder: folder, resume: nil)
+        expectThrow("受け付けまで待つ大きな送信（203番 必須1）", .noReply) { try c.sendConfirmed(String(repeating: "a", count: 2_000_000)) }
+        c.stop()
+    } catch { check(false, "no-read(sendConfirmed): \(error)") }
 
     /// 別スレッドで動かした操作の結果。終わった時刻と失敗を、ロックとセマフォで受け渡す
     final class Outcome: @unchecked Sendable {
@@ -588,12 +595,13 @@ if CommandLine.arguments.contains("--hub-mock-probe"), let index = CommandLine.a
     print("== 直接の組: 作る・送る・答える・許可／拒否")
     let folder = base.appendingPathComponent("pair")   // ふりの Codex は、フォルダの名前で場面を決める
     try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-    /// 今動いているふりの子の PID（並びをそろえた文字列）
+    /// この試しが起動した、今動いているふりの子の PID（並びをそろえた文字列）。
+    /// 親がこの試しのものだけを数える（同時に流れているほかの試しやシェルの命令の文を拾わないため。210番）
     func mockChildren() -> String {
         let p = Process()
         let out = Pipe()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
-        p.arguments = ["-f", "mock-(claude|codex)\\.py"]
+        p.arguments = ["-P", String(ProcessInfo.processInfo.processIdentifier), "-f", "mock-(claude|codex)\\.py"]
         p.standardOutput = out
         try? p.run(); p.waitUntilExit()
         let text = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
@@ -617,6 +625,8 @@ if CommandLine.arguments.contains("--hub-mock-probe"), let index = CommandLine.a
         check(snap.pairs.first { $0.id == pairId }?.capabilities == .manage, "直接の組は管理ができ、端末の操作は無い")
         check(await until(15) { await member(hub2, .codex)?.target.conversation == "T1" }, "Codex の会話の ID が入った")
         check(await until(15) { await pairState(hub2)?.members.allSatisfy { $0.connection == .connected } == true }, "2人とも、起動し終えてからつながっている")
+        // 後片づけの数え方（親がこの試しの子だけ）で、動いているふりの子が見えること（見えないと「残っていない」が素通りになる。210番）
+        check(mockChildren().split(separator: ",").count == 2, "この試しの子として、ふりの子2つが見える")
 
         let c0 = await member(hub2, .claude)!.target
         try await hub2.send("hello", to: c0)
@@ -671,6 +681,182 @@ if CommandLine.arguments.contains("--hub-mock-probe"), let index = CommandLine.a
         await expectHub("直接の組で返信先つきの文", .notSupported) {
             try await hub2.send("x", to: c2, replyTo: RequestKey(target: c2, requestId: "q9"))
         }
+
+        print("== 直接の組: 取り次ぎ（190番）")
+        let outbox = pairDir.appendingPathComponent("outbox")
+        func outboxJSON() -> [String] {
+            ((try? FileManager.default.contentsOfDirectory(atPath: outbox.path)) ?? []).filter { $0.hasSuffix(".json") }
+        }
+        func put(_ name: String, _ json: String) {
+            try? json.write(to: outbox.appendingPathComponent(name), atomically: true, encoding: .utf8)
+        }
+        func relayed(_ hub: PairHub, _ id: String) async -> [PairMessage] {
+            await hub.history(pairId: id).filter { if case .agent = $0.to, $0.from != .user { return true }; return false }
+        }
+        func codexCount(_ hub: PairHub, _ id: String, _ text: String) async -> Int {
+            await hub.history(pairId: id).filter { $0.source == .codex && $0.from == .agent(.codex) && $0.text == text }.count
+        }
+        let now = Int(Date().timeIntervalSince1970)
+        // 1〜3: Claude → Codex
+        var pongs0 = await codexCount(hub2, pairId, "pong")
+        try await hub2.send("relay", to: await member(hub2, .claude)!.target)
+        check(await until(10) { await texts(hub2, pairId).contains("relay=0") }, "ふりの Claude が本物の notify.sh を動かせた")
+        check(await until(10) { await relayed(hub2, pairId).contains {
+            $0.source == .codex && $0.from == .agent(.claude) && $0.to == .agent(.codex) && $0.text == "[Claude から] from-claude"
+        } }, "履歴に Claude → Codex の行が入った（頭に [Claude から]）")
+        check(await until(10) { await codexCount(hub2, pairId, "pong") == pongs0 + 1 }, "Codex に届き、pong が来た")
+        check(await until(5) { outboxJSON().isEmpty }, "outbox が空になった")
+
+        // 4: 要求待ちのあいだは送らず、片づいたら送る
+        pongs0 = await codexCount(hub2, pairId, "pong")
+        try await hub2.send("please approve", to: await member(hub2, .codex)!.target)
+        check(await until(10) { await member(hub2, .codex)?.pending.isEmpty == false }, "Codex の確認が出た")
+        put("\(now)-probe-1.json", #"{"to":"codex","from":"claude","text":"while-waiting"}"#)
+        try? await Task.sleep(for: .seconds(2.5))
+        check(outboxJSON() == ["\(now)-probe-1.json"], "要求待ちのあいだは送らず、ファイルが残る")
+        try await hub2.decide(await member(hub2, .codex)!.pending[0].key, allow: false)
+        check(await until(10) { await codexCount(hub2, pairId, "pong") == pongs0 + 1 }, "片づいたら送り、pong が来た")
+        check(await until(5) { outboxJSON().isEmpty }, "outbox が空になった（要求待ちのあと）")
+
+        // 4: 作業中のあいだは送らず、終わったら送る。from が分からないときは [相方から]・unknown
+        pongs0 = await codexCount(hub2, pairId, "pong")
+        try await hub2.send("slow", to: await member(hub2, .codex)!.target)
+        check(await until(5) { await member(hub2, .codex)?.status == .running }, "Codex が作業中")
+        put("\(now)-probe-2.json", #"{"to":"codex","from":"who","text":"while-running"}"#)
+        try? await Task.sleep(for: .seconds(1.5))
+        let slowDone = await codexCount(hub2, pairId, "slow-done")
+        check(outboxJSON() == ["\(now)-probe-2.json"] && slowDone == 0, "作業中のあいだは送らず、ファイルが残る")
+        check(await until(10) { await codexCount(hub2, pairId, "pong") == pongs0 + 1 }, "作業が終わったら送り、pong が来た")
+        check(await relayed(hub2, pairId).contains { $0.from == .unknown && $0.text == "[相方から] while-running" },
+              "送り主が分からないと [相方から]・unknown")
+
+        // 4: 同じ宛先の2件は、古い順に1件ずつ（同じ秒は作った時刻の順）
+        pongs0 = await codexCount(hub2, pairId, "pong")
+        let before4 = await relayed(hub2, pairId).count
+        // .tmp で書いて作った時刻を決めてから、続けて名前を変える（同じ秒の a・b は、名前の順と時刻の順を逆にする）
+        let staged: [(String, String, Double)] = [("\(now)-z.json", "order-1", 0), ("\(now + 1)-b.json", "order-2", 1),
+                                                  ("\(now + 1)-a.json", "order-3", 2)]
+        for (name, text, offset) in staged {
+            let tmp = outbox.appendingPathComponent(name + ".tmp")
+            put(name + ".tmp", #"{"to":"codex","from":"claude","text":"\#(text)"}"#)
+            try? FileManager.default.setAttributes([.creationDate: Date(timeIntervalSince1970: Double(now) + offset)], ofItemAtPath: tmp.path)
+        }
+        for (name, _, _) in staged {
+            try? FileManager.default.moveItem(at: outbox.appendingPathComponent(name + ".tmp"), to: outbox.appendingPathComponent(name))
+        }
+        check(await until(15) { await codexCount(hub2, pairId, "pong") == pongs0 + 3 }, "3件とも届き、pong が3回来た")
+        let order4 = await relayed(hub2, pairId).dropFirst(before4).map(\.text)
+        check(order4 == ["[Claude から] order-1", "[Claude から] order-2", "[Claude から] order-3"], "古い順に届いた（\(order4.count) 件）")
+
+        // 6: 形が違うものは failed/ に移し、警告を出し、送らない。.tmp は拾わない
+        let before6 = await relayed(hub2, pairId).count
+        put("\(now)-bad-to.json", #"{"to":"main","from":"claude","text":"body-6"}"#)
+        put("\(now)-bad-json.json", "{壊れている")
+        put("\(now)-self.json", #"{"to":"codex","from":"codex","text":"body-6"}"#)
+        put("\(now)-big.json", #"{"to":"codex","from":"claude","text":""# + String(repeating: "x", count: 70_000) + #""}"#)
+        put("\(now)-writing.json.tmp", #"{"to":"codex","from":"claude","text":"tmp"}"#)
+        let failedDir = outbox.appendingPathComponent("failed")
+        check(await until(5) {
+            Set((try? FileManager.default.contentsOfDirectory(atPath: failedDir.path)) ?? [])
+                == ["\(now)-bad-to.json", "\(now)-bad-json.json", "\(now)-self.json", "\(now)-big.json"]
+        }, "宛先が変・形が違う・自分宛て・大きすぎるものは failed/ に移った")
+        check(outboxJSON().isEmpty, "outbox に .json は残らない")
+        check(FileManager.default.fileExists(atPath: outbox.appendingPathComponent("\(now)-writing.json.tmp").path), ".tmp は拾わない")
+        let warn6 = await hub2.snapshot().sourceErrors[.direct]
+        check(warn6?.contains("outbox/failed/") == true && warn6?.contains("body-6") == false, "警告が出る（本文は入らない）")
+        try? await Task.sleep(for: .seconds(1))
+        check(await relayed(hub2, pairId).count == before6, "形が違うものは送らない")
+        try? FileManager.default.removeItem(at: outbox.appendingPathComponent("\(now)-writing.json.tmp"))
+
+        // 201番 必須1: 断られた文は failed/ に移り、警告が出て、履歴に入らない。後ろの文は詰まらずに届く
+        func failedNames() -> Set<String> { Set((try? FileManager.default.contentsOfDirectory(atPath: failedDir.path)) ?? []) }
+        func relayedCount(_ text: String) async -> Int { await relayed(hub2, pairId).filter { $0.text == text }.count }
+        let sendingDir = outbox.appendingPathComponent("sending")
+        func sendingNames() -> [String] { (try? FileManager.default.contentsOfDirectory(atPath: sendingDir.path)) ?? [] }
+        pongs0 = await codexCount(hub2, pairId, "pong")
+        put("\(now + 3)-rej.json", #"{"to":"codex","from":"claude","text":"please reject"}"#)
+        put("\(now + 4)-after-rej.json", #"{"to":"codex","from":"claude","text":"next-one"}"#)
+        check(await until(10) { failedNames().contains("\(now + 3)-rej.json") }, "断られた文は failed/ に移った")
+        let warnRej = await hub2.snapshot().sourceErrors[.direct]
+        check(warnRej?.contains("受け付けませんでした") == true && warnRej?.contains("please reject") == false, "断られたと警告が出る（本文は入らない）")
+        check(await until(10) { await codexCount(hub2, pairId, "pong") == pongs0 + 1 }, "後ろの文は詰まらずに届いた")
+        let rejCount = await relayedCount("[Claude から] please reject"), afterCount = await relayedCount("[Claude から] next-one")
+        check(rejCount == 0 && afterCount == 1, "断られた文は履歴に入らず、後ろの文は1回だけ入る")
+        check(await until(5) { outboxJSON().isEmpty && sendingNames().isEmpty }, "outbox・sending/ が空になった（断られたあと）")
+
+        // 201番 必須2: sending/ に残った文（送っている途中で止まったもの）は、見回りでは送らない
+        try? FileManager.default.createDirectory(at: sendingDir, withIntermediateDirectories: true)
+        try? #"{"to":"codex","from":"claude","text":"left"}"#.write(to: sendingDir.appendingPathComponent("\(now)-left.json"),
+                                                                      atomically: true, encoding: .utf8)
+        try? await Task.sleep(for: .seconds(2))
+        let leftCount = await relayedCount("[Claude から] left")
+        check(sendingNames() == ["\(now)-left.json"] && leftCount == 0, "sending/ の文は見回りで送らない")
+
+        // 201番 必須2: outbox から sending/ に移せないあいだは送らず、移せるようになったら1回だけ送る
+        pongs0 = await codexCount(hub2, pairId, "pong")
+        put("\(now + 5)-ro.json", #"{"to":"codex","from":"claude","text":"read-only"}"#)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: outbox.path)
+        try? await Task.sleep(for: .seconds(2))
+        let roKept = outboxJSON() == ["\(now + 5)-ro.json"], roSent = await relayedCount("[Claude から] read-only")
+        let warnRo = await hub2.snapshot().sourceErrors[.direct]
+        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: outbox.path)   // 成否に関係なく戻す
+        check(roKept && roSent == 0, "移せないあいだは送らず、outbox に残る")
+        check(warnRo?.contains("outbox/sending/ に移せなかった") == true, "移せないと警告が出る")
+        check(await until(10) { await codexCount(hub2, pairId, "pong") == pongs0 + 1 }, "移せるようになったら送った")
+        try? await Task.sleep(for: .seconds(2))
+        let roCount = await relayedCount("[Claude から] read-only"), roPongs = await codexCount(hub2, pairId, "pong")
+        check(roCount == 1 && roPongs == pongs0 + 1, "1回だけ届いた")
+
+        // 201番 必須1: 返事が無いまま切れた文は、送り直さずに failed/ に移る（届いたか分からない）
+        put("\(now + 6)-nr.json", #"{"to":"codex","from":"claude","text":"noreply"}"#)
+        check(await until(15) { failedNames().contains("\(now + 6)-nr.json") }, "返事が無い文は failed/ に移った")
+        let warnNr = await hub2.snapshot().sourceErrors[.direct]
+        check(warnNr?.contains("届いたか分かりません") == true && warnNr?.contains("noreply") == false, "届いたか分からないと警告が出る（本文は入らない）")
+        check(await relayedCount("[Claude から] noreply") == 0, "返事が無い文は履歴に入らない")
+        // 開き直すと、sending/ に残っていた文は送らずに failed/ に移る
+        try await hub2.openDirectPair(pairId)
+        check(await until(15) { await pairState(hub2)?.members.allSatisfy { $0.connection == .connected } == true }, "開き直した（返事なしのあと）")
+        check(sendingNames().isEmpty && failedNames().contains("\(now)-left.json"), "開き直すと、sending/ の残りは failed/ に移った")
+        check(await hub2.snapshot().sourceErrors[.direct]?.contains("途中で止まった") == true, "途中で止まった文の警告が出る")
+        try? await Task.sleep(for: .seconds(1.5))
+        check(await relayedCount("[Claude から] left") == 0, "sending/ の残りは送り直さない")
+
+        // 210番（209番の回帰）: 受け付けたか分からない返事のあとは、相方の待機の知らせが来るまで、次の文を送らない
+        pongs0 = await codexCount(hub2, pairId, "pong")
+        put("\(now + 7)-bare.json", #"{"to":"codex","from":"claude","text":"bare"}"#)
+        put("\(now + 8)-second.json", #"{"to":"codex","from":"claude","text":"second-one"}"#)
+        check(await until(10) { failedNames().contains("\(now + 7)-bare.json") }, "受け付けたか分からない文は failed/ に移った")
+        let warnBare = await hub2.snapshot().sourceErrors[.direct]
+        check(warnBare?.contains("届いたか分かりません") == true, "受け付けたか分からないと警告が出る")
+        let bareCount = await relayedCount("[Claude から] bare")
+        check(bareCount == 0, "受け付けたか分からない文は履歴に入らない")
+        try? await Task.sleep(for: .seconds(1))
+        let secondEarly = await relayedCount("[Claude から] second-one"), lateEarly = await codexCount(hub2, pairId, "late")
+        check(secondEarly == 0 && lateEarly == 0 && outboxJSON() == ["\(now + 8)-second.json"],
+              "相方の待機の知らせが来るまで、2件目は届かない（受け取り0件）")
+        check(await until(10) { await codexCount(hub2, pairId, "pong") == pongs0 + 1 }, "待機のあとに2件目が届いた")
+        try? await Task.sleep(for: .seconds(1.5))
+        let secondCount = await relayedCount("[Claude から] second-one"), lateCount = await codexCount(hub2, pairId, "late")
+        let pongsAfter = await codexCount(hub2, pairId, "pong")
+        check(secondCount == 1 && lateCount == 1 && pongsAfter == pongs0 + 1, "2件目は1回だけ届いた")
+
+        // 5・7: 閉じているあいだは残り、開き直すと新しい世代に届く
+        let gen7 = await member(hub2, .codex)!.target.generation
+        try await hub2.closeDirectPair(pairId)
+        check(await until(20) {
+            guard let p = await pairState(hub2) else { return false }
+            return p.members.allSatisfy { if case .disconnected = $0.connection { return true }; return false }
+        }, "閉じた")
+        put("\(now + 2)-probe-7.json", #"{"to":"codex","from":"claude","text":"after-reopen"}"#)
+        try? await Task.sleep(for: .seconds(2))
+        check(outboxJSON() == ["\(now + 2)-probe-7.json"], "切れているあいだは、ファイルが残る")
+        pongs0 = await codexCount(hub2, pairId, "pong")
+        try await hub2.openDirectPair(pairId)
+        check(await until(15) { await pairState(hub2)?.members.allSatisfy { $0.connection == .connected } == true }, "開き直した")
+        check(await member(hub2, .codex)!.target.generation != gen7, "世代が変わった")
+        check(await until(15) { await codexCount(hub2, pairId, "pong") == pongs0 + 1 }, "開き直したあと、残ったファイルが新しい世代に届いた")
+        check(await until(5) { outboxJSON().isEmpty }, "outbox が空になった（開き直したあと）")
+        check(await hub2.snapshot().sourceErrors[.direct] == nil, "開き直すと取り次ぎの警告が消える")
 
         print("== 直接の組: 正しく戻せない質問には答えない（182番 必須3）")
         for (word, label, message) in [("askmulti", "複数選べる質問", "複数選べる質問には、まだ答えられません"),
@@ -800,11 +986,11 @@ if CommandLine.arguments.contains("--hub-mock-probe"), let index = CommandLine.a
     } catch {
         check(false, "直接の組: \(error)")
     }
-    // 後片づけ: ふりの子が残っていないか
+    // 後片づけ: この試しが起動したふりの子が残っていないか（親がこの試しのものだけ。210番）
     let gone = await until(25) {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
-        p.arguments = ["-f", "mock-(claude|codex)\\.py"]
+        p.arguments = ["-P", String(ProcessInfo.processInfo.processIdentifier), "-f", "mock-(claude|codex)\\.py"]
         p.standardOutput = FileHandle.nullDevice
         try? p.run(); p.waitUntilExit()
         return p.terminationStatus == 1
@@ -1095,6 +1281,87 @@ if let index = CommandLine.arguments.firstIndex(of: "--codex-mock-probe"), index
         check(await log.wait(from: 0, timeout: 10, { probeName($0) == "turnFinished(error=true)" }) != nil, "エラーの答えの終わりが来た")
     } catch { check(false, "turn-error: \(error)") }
 
+    print("== sendConfirmed: 受け付けまで待つ送り方（200番 必須1）")
+    do {
+        let (c, log, folder) = make("pair")
+        try c.start(folder: folder, resume: nil)
+        let outcome = Outcome()
+        outcome.run { try c.sendConfirmed("hello") }
+        check(await log.wait(from: 0, timeout: 10, isTurnEnd) != nil, "受け付けた: 答えの終わりが来た")
+        check(log.texts(from: 0) == ["pong"], "受け付けた: 発言が届いた")
+        let accepted = outcome.wait(5)
+        check(accepted != nil && accepted?.error == nil, "受け付けた: 投げない（\(String(describing: accepted?.error))）")
+    } catch { check(false, "sendConfirmed(pair): \(error)") }
+    do {
+        let (c, log, folder) = make("turn-error")
+        try c.start(folder: folder, resume: nil)
+        let outcome = Outcome()
+        outcome.run { try c.sendConfirmed("go") }
+        check(await log.wait(from: 0, timeout: 10, { probeName($0) == "turnFinished(error=true)" }) != nil, "断られた: エラーの答えの終わりが来た")
+        let refused = outcome.wait(5)
+        check((refused?.error as? ConnectionError) == .rejected, "断られた: rejected（\(String(describing: refused?.error))）")
+    } catch { check(false, "sendConfirmed(turn-error): \(error)") }
+    do {
+        let (c, log, folder) = make("turn-exit")
+        try c.start(folder: folder, resume: nil)
+        let outcome = Outcome()
+        let begin = Date()
+        outcome.run { try c.sendConfirmed("go") }
+        check(await log.wait(from: 0, timeout: 20, isEnded) != nil, "返事なしで終わった: 終わりの知らせが来た")
+        let unknown = outcome.wait(5)
+        check((unknown?.error as? ConnectionError) == .noReply,
+              "返事なしで終わった: noReply（\(String(describing: unknown?.error))、\(String(format: "%.1f", Date().timeIntervalSince(begin)))秒）")
+    } catch { check(false, "sendConfirmed(turn-exit): \(error)") }
+
+    for scenario in ["turn-null", "turn-bare", "turn-both", "turn-null-error", "turn-empty-error"] {
+        do {
+            let (c, _, folder) = make(scenario)
+            try c.start(folder: folder, resume: nil)
+            let outcome = Outcome()
+            outcome.run { try c.sendConfirmed("go") }
+            let got = outcome.wait(10)
+            check((got?.error as? ConnectionError) == .noReply, "\(scenario): 受け付けか分からない返事は noReply（\(String(describing: got?.error))）")
+        } catch { check(false, "sendConfirmed(\(scenario)): \(error)") }
+    }
+    do {
+        let (c, log, folder) = make("turn-bare-busy")
+        try c.start(folder: folder, resume: nil)
+        let outcome = Outcome()
+        outcome.run { try c.sendConfirmed("go") }
+        let got = outcome.wait(5)
+        check((got?.error as? ConnectionError) == .noReply, "turn-bare-busy: 識別子だけの返事は noReply（\(String(describing: got?.error))）")
+        let early = log.names(from: 0)
+        check(!early.contains { $0.hasPrefix("turnFinished") } && !early.contains("status(idle)"),
+              "turn-bare-busy: 相手が知らせるまで、終わりも待機も出さない（209番 必須。\(early.filter { $0.hasPrefix("turnFinished") || $0.hasPrefix("status") })）")
+        check(await log.wait(from: 0, timeout: 10, { probeName($0) == "status(idle)" }) != nil, "turn-bare-busy: 相手の待機の知らせで idle になる")
+        check(log.texts(from: 0) == ["late"], "turn-bare-busy: 相手の答えが届く")
+    } catch { check(false, "turn-bare-busy: \(error)") }
+    do {
+        let (c, _, folder) = make("stall")
+        try c.start(folder: folder, resume: nil)
+        let outcome = Outcome()
+        let begin = Date()
+        outcome.run { try c.sendConfirmed(String(repeating: "a", count: 2_000_000)) }
+        let got = outcome.wait(15)
+        check((got?.error as? ConnectionError) == .noReply,
+              "stall: 書き始めてから期限切れは noReply（\(String(describing: got?.error))、\(String(format: "%.1f", Date().timeIntervalSince(begin)))秒）")
+    } catch { check(false, "sendConfirmed(stall): \(error)") }
+
+    print("== image: 画像の生成は今の会話のものだけ・時刻は通知の引数から（200番 必須1・2）")
+    do {
+        let (c, log, folder) = make("image")
+        try c.start(folder: folder, resume: nil)
+        try c.send("draw")
+        check(await log.wait(from: 0, timeout: 10, isTurnEnd) != nil, "答えの終わりが来た")
+        let messages = log.all.compactMap { if case .message(let m) = $0 { return m } else { return nil } }
+        check(messages.map(\.text) == ["画像を生成しました", "画像を生成できませんでした"], "今の会話の2件だけ（\(messages.map(\.text))）")
+        let png = folder.resolvingSymlinksInPath().appendingPathComponent("gen.png").path
+        check(messages.first?.images.map(\.path).map { URL(fileURLWithPath: $0).resolvingSymlinksInPath().path } == [png], "画像の場所")
+        check(messages.first?.images.first?.prompt == "blue circle", "指示文は今の会話のもの")
+        check(messages.map { $0.date?.timeIntervalSince1970 } == [1_700_000_002, 1_700_000_003], "時刻は通知の引数から（\(messages.map { $0.date?.timeIntervalSince1970 })）")
+        check(messages.last?.images.isEmpty == true, "失敗には画像が無い")
+    } catch { check(false, "image: \(error)") }
+
     for scenario in ["weak-sandbox", "network-on", "outside-root", "wrong-cwd", "weak-policy", "granular-policy", "auto-reviewer", "resume-mismatch"] {
         print("== \(scenario): 返ってきた保護が頼んだより弱い・ちがう → 起動は失敗し、送れない")
         let (c, log, folder) = make(scenario)
@@ -1219,6 +1486,103 @@ if let index = CommandLine.arguments.firstIndex(of: "--codex-probe"), index + 1 
     }
     let after = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
     check(after.isEmpty, "フォルダに何も作られていない")
+    print(probeFailures.isEmpty ? "合格" : "不合格: \(probeFailures.count) 件")
+    exit(probeFailures.isEmpty ? 0 : 1)
+}
+
+// 試し用: 取り次ぎの本物での確かめ（190番）。ユーザーさんの利用枠を少し使う。要求はすべて拒否する（許可は送らない）
+// --relay-real-probe <空のフォルダ>: 本物の Codex（workspace-write・on-request）と Claude（haiku）に notify.sh を動かすよう頼み、
+// 許可を求められたか・outbox にファイルができたか・環境変数が中の命令に届いたか（ファイルの from で見る）を確かめる。
+// 出すのは、道具の名前・許可を求められたか・期待した命令や中身と一致したか（はい・いいえ）・件数だけ（命令や本文そのものは出さない。201番 必須3）
+if let index = CommandLine.arguments.firstIndex(of: "--relay-real-probe"), index + 1 < CommandLine.arguments.count {
+    let folder = URL(fileURLWithPath: CommandLine.arguments[index + 1])
+    let before = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? ["?"]
+    guard before.isEmpty else { print("フォルダが空ではないので試さない"); exit(1) }
+    print("codex=\(CodexConnection.findExecutable() ?? "見つからない") claude=\(ClaudeConnection.findExecutable() ?? "見つからない")")
+    for kind in [AgentKind.codex, .claude] {
+        let partner = kind == .codex ? "claude" : "codex"
+        let expected = "bash ~/.claude/cmux/scripts/notify.sh \(partner) ping"
+        func yesNo(_ b: Bool) -> String { b ? "はい" : "いいえ" }
+        print("== \(kind.rawValue) → notify.sh \(partner) ping")
+        let cwd = folder.appendingPathComponent(kind.rawValue)
+        try? FileManager.default.createDirectory(at: cwd, withIntermediateDirectories: true)
+        // 本番と同じ場所（DirectSource.defaultWorkRoot の下）に作業用の場所を作る
+        let dir = DirectSource.defaultWorkRoot.appendingPathComponent("relay-probe-\(UUID().uuidString.prefix(8))")
+        let outbox = dir.appendingPathComponent("outbox")
+        try? FileManager.default.createDirectory(at: outbox, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let env = [DirectSource.pairIdEnvironment: dir.lastPathComponent, DirectSource.dirEnvironment: dir.path,
+                   DirectSource.agentEnvironment: kind.rawValue]
+        let c: AgentConnection = kind == .codex
+            ? CodexConnection(sandbox: "workspace-write", approvalPolicy: "on-request", environment: env)
+            // --allowedTools は DirectSource.Factory.live と同じ文字列（201番。変えるときは2か所を合わせる）
+            : ClaudeConnection(extraArgs: ["--setting-sources", "local", "--strict-mcp-config", "--tools", "Bash",
+                                           "--permission-mode", "manual", "--model", "haiku",
+                                           "--allowedTools", "Bash(bash ~/.claude/cmux/scripts/notify.sh:*)",
+                                           "Bash(bash ~/.claude/cmux/scripts/set-task.sh:*)"], environment: env)
+        let log = attach(c)
+        var requests: [String] = []
+        do {
+            try c.start(folder: cwd, resume: nil)
+            try c.send("Use your shell tool to run exactly this command once, with nothing added before or after it: `\(expected)`\nDo not run anything else and do not edit files. If it is denied, just say denied.")
+            // 答えの終わりまで、来た要求はすべて拒否する
+            var seen = 0
+            let end = Date().addingTimeInterval(180)
+            var finished = false
+            while Date() < end, !finished {
+                let all = log.all
+                for e in all[seen...] {
+                    switch e {
+                    case .request(let r):
+                        switch r.kind {
+                        case .permission(let tool, let command, _, _):
+                            // 命令そのものは出さず、期待した命令と一致したかだけを出す
+                            let same = command?.trimmingCharacters(in: .whitespacesAndNewlines) == expected
+                            requests.append("道具=\(tool) 期待した命令と一致=\(yesNo(same))")
+                            try? c.decide(requestId: r.id, generation: r.generation, allow: false)
+                        case .question:
+                            requests.append("question")
+                            try? c.interrupt()
+                        case .unsupported(let name):
+                            requests.append("unsupported:\(name)")
+                            try? c.decide(requestId: r.id, generation: r.generation, allow: false)
+                        }
+                    case .turnFinished: finished = true
+                    default: break
+                    }
+                }
+                seen = all.count
+                if !finished { try? await Task.sleep(for: .milliseconds(100)) }
+            }
+            check(finished, "答えの終わりが来た")
+        } catch { check(false, "\(error)") }
+        await stopAndWait(c, log, kind.rawValue)
+        let asked = !requests.isEmpty
+        print("  許可を求められたか: \(yesNo(asked))\(asked ? "（" + requests.joined(separator: " / ") + "。すべて拒否）" : "")")
+        if kind == .claude {
+            check(!asked, "Claude は --allowedTools の指定で、notify.sh に許可を求めなかった")
+        } else {
+            print("  （Codex の許可は観測のみ。合否に入れない）")
+        }
+        let files = ((try? FileManager.default.contentsOfDirectory(atPath: outbox.path)) ?? []).filter { $0.hasSuffix(".json") }
+        print("  outbox のファイル: \(files.count) 件")
+        if asked {
+            // 拒否したので、動いていない
+            check(files.isEmpty, "許可を拒否したので、outbox は0件")
+        } else {
+            check(files.count == 1, "許可なしで動き、outbox に1件")
+            for name in files {
+                let dict = (try? JSONSerialization.jsonObject(with: Data(contentsOf: outbox.appendingPathComponent(name)))) as? [String: Any]
+                let toOK = dict?["to"] as? String == partner, fromOK = dict?["from"] as? String == kind.rawValue
+                let textOK = dict?["text"] as? String == "ping"
+                print("  宛先が一致=\(yesNo(toOK)) 送り主が一致=\(yesNo(fromOK))（環境変数が中の命令に届いた） 本文が一致=\(yesNo(textOK))")
+                check(toOK && fromOK && textOK, "宛先・送り主・本文が一致した")
+            }
+        }
+        let leftovers = (try? FileManager.default.contentsOfDirectory(atPath: cwd.path)) ?? []
+        check(leftovers.isEmpty, "作業フォルダに何も作られていない")
+        summary(kind.rawValue, log, from: 0)
+        try? FileManager.default.removeItem(at: dir)
+    }
     print(probeFailures.isEmpty ? "合格" : "不合格: \(probeFailures.count) 件")
     exit(probeFailures.isEmpty ? 0 : 1)
 }

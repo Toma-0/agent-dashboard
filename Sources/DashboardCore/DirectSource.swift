@@ -5,7 +5,7 @@ import Foundation
 /// - つなぎ直すと世代が変わり、前の TargetKey・RequestKey は staleTarget・staleRequest
 /// - 会話の ID が分かったら PairStore に保存し、openPair で再開する
 /// - 履歴は、このアプリが開いている間に送ったもの・届いた発言だけ（再開前の会話は出ない。178番 D）
-/// - 相方への取り次ぎは、まだ作らない（やり方が決まっていない。178番 D）
+/// - 相方への取り次ぎ（190番）: 子が notify.sh で outbox/ に置いた文を見回りで拾い、相方が空いていれば送る
 public actor DirectSource: ManagedPairSource {
     /// つなぎを作る（試しでは、ふりに差し替える）。渡す値は子に渡す環境変数（AGENT_DASHBOARD_PAIR_ID）
     public struct Factory: Sendable {
@@ -15,12 +15,17 @@ public actor DirectSource: ManagedPairSource {
         /// 本物の Claude・Codex。開発用に、アプリを起動するときの環境変数 AGENT_DASHBOARD_MOCK_CLAUDE・AGENT_DASHBOARD_MOCK_CODEX に
         /// scripts/mock-*.py の場所があれば、ふりに差し替える（利用枠を使わずに画面を試すため。保存した設定からは読まない）。
         /// ふりの Codex は、組のフォルダ名で場面を選ぶ（名前が pair のフォルダを使う）
+        /// 本物の Claude にだけ、notify.sh・set-task.sh を許可なしで動かせる指定を足す（201番。くろが本物で確かめた形。
+        /// dashboard-dump の --relay-real-probe にも同じ文字列がある。変えるときは2か所を合わせる）
         public static var live: Factory {
             let env = ProcessInfo.processInfo.environment
             let mockClaude = env["AGENT_DASHBOARD_MOCK_CLAUDE"].flatMap { $0.isEmpty ? nil : $0 }
             let mockCodex = env["AGENT_DASHBOARD_MOCK_CODEX"].flatMap { $0.isEmpty ? nil : $0 }
             return Factory(
-                claude: { ClaudeConnection(executable: mockClaude, extraArgs: mockClaude == nil ? [] : ["--scenario", "pair"],
+                claude: { ClaudeConnection(executable: mockClaude,
+                                           extraArgs: mockClaude == nil ? ["--allowedTools", "Bash(bash ~/.claude/cmux/scripts/notify.sh:*)",
+                                                                           "Bash(bash ~/.claude/cmux/scripts/set-task.sh:*)"]
+                                                                        : ["--scenario", "pair"],
                                            environment: $0) },
                 codex: { CodexConnection(executable: mockCodex, environment: $0) })
         }
@@ -50,6 +55,10 @@ public actor DirectSource: ManagedPairSource {
         var stored: StoredPair
         var members: [AgentKind: Member] = [.claude: Member(), .codex: Member()]
         var messages: [PairMessage] = []
+        /// 閉じている（開くまで・閉じたあと）。取り次ぎの見回りをしない
+        var closed = true
+        /// 取り次げない文を failed/ に移した、などの警告（本文は入れない）。開き直すと消える
+        var relayWarning: String?
     }
 
     public nonisolated let origin = PairOrigin.direct
@@ -73,6 +82,14 @@ public actor DirectSource: ManagedPairSource {
     private var loadError: String?
     /// 会話の ID などを保存できなかった
     private var saveWarning: String?
+    /// failed/ に移せなかった文（毎回警告し直さないため。アプリを閉じるまで覚える）
+    private var relayIgnored: Set<String> = []
+    /// 送っている途中の文（outbox/sending/ の中の場所）。開き直したときの片づけで動かさないため
+    private var relayInFlight: Set<String> = []
+    /// 取り次ぎの見回りの間隔
+    static let relayInterval: Duration = .milliseconds(700)
+    /// 取り次ぐ文の大きさの上限
+    static let relayMaxBytes = 64 * 1024
 
     public init(store: PairStore = PairStore(), factory: Factory = .live, workRoot: URL = DirectSource.defaultWorkRoot) {
         self.store = store
@@ -85,6 +102,14 @@ public actor DirectSource: ManagedPairSource {
             }
         } catch {
             loadError = "保存した組の一覧（direct-pairs.json）を読めませんでした。ファイルはそのままにして、保存を止めています"
+        }
+        // 取り次ぎの見回り。強い参照は見回り1回のあいだだけ持つ（DirectSource が消えたら止まる）
+        Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: DirectSource.relayInterval)
+                guard let source = self else { return }
+                await source.relaySweep()
+            }
         }
     }
 
@@ -154,7 +179,9 @@ public actor DirectSource: ManagedPairSource {
         return dir
     }
 
-    public func warning() async -> String? { loadError ?? saveWarning }
+    public func warning() async -> String? {
+        loadError ?? saveWarning ?? order.lazy.compactMap { self.pairs[$0]?.relayWarning }.first
+    }
 
     public func history(pairId: String) async -> [PairMessage] {
         guard let id = Self.rawId(pairId) else { return [] }
@@ -189,6 +216,9 @@ public actor DirectSource: ManagedPairSource {
         let folder = URL(fileURLWithPath: runtime.stored.folder)
         // 作業用の場所は、今のつなぎを止める前に用意する。作れなければ起動しない（189番 必須3）
         let dir = try prepareWorkDir(id)
+        pairs[id]?.closed = false
+        pairs[id]?.relayWarning = nil
+        relayRecoverSending(id)
         for kind in [AgentKind.claude, .codex] {
             runtime.members[kind]?.connection?.stop()
             let environment = [Self.pairIdEnvironment: "direct-" + id, Self.dirEnvironment: dir.path,
@@ -224,6 +254,7 @@ public actor DirectSource: ManagedPairSource {
     /// つなぎを止める。一覧と保存は残す
     public func closePair(_ pairId: String) async throws {
         guard let id = Self.rawId(pairId), pairs[id] != nil else { throw PairHubError.notFound }
+        pairs[id]?.closed = true
         for kind in [AgentKind.claude, .codex] {
             pairs[id]?.members[kind]?.connection?.stop()
         }
@@ -255,7 +286,16 @@ public actor DirectSource: ManagedPairSource {
         guard attachments.isEmpty, replyTo == nil else { throw PairHubError.notSupported }
         let (id, connection) = try current(target)
         let date = Date()
-        try await Self.run { try connection.send(text) }
+        // 送る前に手元で running にする（running の知らせが届くまでのあいだに、取り次ぎが割り込まないように）
+        let before = markRunning(id: id, kind: target.agent, generation: target.generation)
+        do { try await Task.detached(priority: .userInitiated) { try connection.send(text) }.value } catch {
+            // 書き始めたあとの失敗（writeUnconfirmed）は届いたかもしれないので、running のままにする（取り次ぎが割り込まないように。
+            // 状態は子からの知らせで直る）。ほかの失敗は届いていないので元に戻す（201番 追記1）
+            if (error as? ConnectionError) != .writeUnconfirmed {
+                restoreStatus(id: id, kind: target.agent, generation: target.generation, to: before)
+            }
+            throw (error as? ConnectionError).map(Self.hubError) ?? error
+        }
         // 送れてから履歴に入れる（182番 任意2）
         pairs[id]?.messages.append(PairMessage(source: target.agent, from: .user, to: .agent(target.agent), text: text, date: date))
     }
@@ -298,6 +338,182 @@ public actor DirectSource: ManagedPairSource {
         try await Self.run { try connection.interrupt() }
     }
 
+    // MARK: - 取り次ぎ（190番）
+
+    /// outbox/ の1件。text は送る本文（記録・エラーの文に入れない）
+    struct RelayItem {
+        let url: URL
+        let to: AgentKind
+        let from: AgentKind?
+        let text: String
+    }
+
+    /// 見回り1回。開いている組ごとに、宛先ごとに古い1件だけを、相方が空いていれば送る
+    func relaySweep() async {
+        for id in order {
+            guard let runtime = pairs[id], !runtime.closed else { continue }
+            var sent: Set<AgentKind> = []
+            for item in relayScan(id) where !sent.contains(item.to) {
+                // 1回の見回りで、1つの宛先には1つだけ（送れなくても、後ろの文は追い越さない）
+                sent.insert(item.to)
+                await relayDeliver(id: id, item: item)
+            }
+        }
+    }
+
+    /// outbox/ を古い順に読む。形が違うものは failed/ に移して警告する（何度も試さない）
+    func relayScan(_ id: String) -> [RelayItem] {
+        // 作業用の場所が無いとき（外した・消された・ID の形が違う）は黙って飛ばす
+        guard let outbox = (try? workDir(id))?.appendingPathComponent("outbox") else { return [] }
+        let keys: [URLResourceKey] = [.isRegularFileKey, .fileSizeKey, .creationDateKey, .contentModificationDateKey]
+        guard let urls = try? FileManager.default.contentsOfDirectory(at: outbox, includingPropertiesForKeys: keys) else { return [] }
+        var found: [(item: RelayItem, second: Int, date: Date)] = []
+        for url in urls where url.pathExtension == "json" && !relayIgnored.contains(url.path) {
+            let values = try? url.resourceValues(forKeys: Set(keys))
+            guard values?.isRegularFile == true else { relayReject(id, url, "普通のファイルではない"); continue }
+            guard let size = values?.fileSize, size <= Self.relayMaxBytes else { relayReject(id, url, "大きすぎる"); continue }
+            guard let data = try? Data(contentsOf: url),
+                  let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+                relayReject(id, url, "JSON の形が違う"); continue
+            }
+            guard let toName = dict["to"] as? String, let to = AgentKind(rawValue: toName), to == .claude || to == .codex else {
+                relayReject(id, url, "宛先が claude・codex でない"); continue
+            }
+            guard let text = dict["text"] as? String, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                relayReject(id, url, "本文が無い"); continue
+            }
+            // 送り主が空・不明のときは nil（「[相方から]」を付けて送る）
+            let from = (dict["from"] as? String).flatMap(AgentKind.init(rawValue:)).flatMap { $0 == .claude || $0 == .codex ? $0 : nil }
+            // 自分宛ては、書き間違いの見込みが高く、届けると同じ人の中で回り続けるおそれがあるので送らない
+            guard from != to else { relayReject(id, url, "宛先が送り主と同じ"); continue }
+            let second = Int(url.lastPathComponent.prefix { $0.isNumber }) ?? Int.max
+            let date = values?.creationDate ?? values?.contentModificationDate ?? .distantFuture
+            found.append((RelayItem(url: url, to: to, from: from, text: text), second, date))
+        }
+        return found.sorted {
+            ($0.second, $0.date, $0.item.url.lastPathComponent) < ($1.second, $1.date, $1.item.url.lastPathComponent)
+        }.map(\.item)
+    }
+
+    /// outbox/ の中の場所（failed・sending）を用意して返す。作れなくても場所は返す（移すときに失敗する）
+    private func relaySubdir(_ id: String, _ name: String) -> URL? {
+        guard let dir = (try? workDir(id))?.appendingPathComponent("outbox/" + name) else { return nil }
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        return dir
+    }
+
+    /// failed/ に移す。移せたら true
+    private func relayMoveToFailed(_ id: String, _ url: URL) -> Bool {
+        guard let failed = relaySubdir(id, "failed") else { return false }
+        return (try? FileManager.default.moveItem(at: url, to: failed.appendingPathComponent(url.lastPathComponent))) != nil
+    }
+
+    /// 開いたとき（アプリを起動して開いたときも）、sending/ に残っている文を片づける。
+    /// 届いたか分からないので送り直さず、failed/ に移して警告する（201番 必須2）。送っている途中のものは動かさない
+    private func relayRecoverSending(_ id: String) {
+        guard let sending = (try? workDir(id))?.appendingPathComponent("outbox/sending"),
+              let urls = try? FileManager.default.contentsOfDirectory(at: sending, includingPropertiesForKeys: nil) else { return }
+        let pairName = pairs[id]?.stored.name ?? ""
+        for url in urls.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) where !relayInFlight.contains(url.path) {
+            let name = url.lastPathComponent
+            pairs[id]?.relayWarning = relayMoveToFailed(id, url)
+                ? "組「\(pairName)」: 送っている途中で止まった文（\(name)。届いたか分かりません）を、送り直さずに outbox/failed/ に移しました"
+                : "組「\(pairName)」: 送っている途中で止まった文（\(name)。届いたか分かりません）を outbox/failed/ に移せませんでした。送り直さずに outbox/sending/ に残しています"
+        }
+    }
+
+    /// 形が違う文を failed/ に移し、警告する。移せなければ、アプリを閉じるまで見ない
+    private func relayReject(_ id: String, _ url: URL, _ reason: String) {
+        let name = url.lastPathComponent
+        let pairName = pairs[id]?.stored.name ?? ""
+        if relayMoveToFailed(id, url) {
+            pairs[id]?.relayWarning = "組「\(pairName)」: 取り次げない文（\(name)・\(reason)）を outbox/failed/ に移しました"
+        } else {
+            relayIgnored.insert(url.path)
+            pairs[id]?.relayWarning = "組「\(pairName)」: 取り次げない文（\(name)・\(reason)）を outbox/failed/ に移せませんでした。送らずに残しています"
+        }
+    }
+
+    /// 相方が空いていれば送る。空いていなければ、ファイルを残して待つ（201番）
+    /// - 順番は「outbox/sending/ に移す → 送って受け付けを待つ → 片づける」。移せたものだけ送る。sending/ は見回りで拾わないので、
+    ///   片づけに失敗しても、同じ文をもう一度送ることはない
+    /// - 受け付けた: sending/ から消し、履歴に入れる
+    /// - 書けなかった（writeFailed・notRunning。届いていない）: outbox/ に戻し、次の見回りで試す
+    /// - 断られた（rejected）・返事が無い（noReply。届いたか分からない）・ほかの失敗: 送り直さずに failed/ に移し、警告する
+    private func relayDeliver(id: String, item: RelayItem) async {
+        guard let member = pairs[id]?.members[item.to], let connection = member.connection, member.state == .connected,
+              member.status != .running, member.status != .waiting, member.pending.isEmpty else { return }
+        let generation = member.generation
+        let name = item.url.lastPathComponent
+        let pairName = pairs[id]?.stored.name ?? ""
+        // 空きを確かめてから送るまで、await を挟まない（空いていない相方の文を sending/ に溜めないため）
+        guard let sendingDir = relaySubdir(id, "sending") else { return }
+        let sending = sendingDir.appendingPathComponent(name)
+        do { try FileManager.default.moveItem(at: item.url, to: sending) } catch {
+            // 移せなければ送らない。outbox に残し、次の見回りでまた試す
+            pairs[id]?.relayWarning = "組「\(pairName)」: 取り次ぐ文（\(name)）を outbox/sending/ に移せなかったので、送らずに outbox に残しています"
+            return
+        }
+        relayInFlight.insert(sending.path)
+        defer { relayInFlight.remove(sending.path) }
+        let label: String
+        switch item.from {
+        case .claude?: label = "[Claude から]"
+        case .codex?: label = "[Codex から]"
+        default: label = "[相方から]"
+        }
+        let text = label + " " + item.text
+        let date = Date()
+        // 送る前に手元で running にする（送っているあいだに idle の知らせが来ても、そちらが後に入る）
+        let before = markRunning(id: id, kind: item.to, generation: generation)
+        // 受け付けを待つ（Codex は最長 30 秒）。actor の外で待つ。エラーの文に本文は入れない
+        let error = await Self.runConfirmed({ try connection.sendConfirmed(text) })
+        // 送っているあいだに組を外したときは、何もしない（消した作業用の場所を作り直さないため）
+        guard pairs[id] != nil else { return }
+        if let error {
+            switch error {
+            case .writeFailed, .notRunning:
+                // 届いていないので、手元の running を元に戻す
+                restoreStatus(id: id, kind: item.to, generation: generation, to: before)
+                // 届いていない。outbox に戻して、次の見回りで試す。戻せなければ sending/ に残る（開いたときに failed/ へ）
+                if (try? FileManager.default.moveItem(at: sending, to: item.url)) == nil {
+                    pairs[id]?.relayWarning = "組「\(pairName)」: 送れなかった文（\(name)）を outbox に戻せませんでした。outbox/sending/ に残しています"
+                }
+            case .rejected:
+                restoreStatus(id: id, kind: item.to, generation: generation, to: before)
+                let moved = relayMoveToFailed(id, sending)
+                pairs[id]?.relayWarning = "組「\(pairName)」: 取り次ぐ文（\(name)）を相手が受け付けませんでした。送り直さずに "
+                    + (moved ? "outbox/failed/ に移しました" : "outbox/sending/ に残しています")
+            default:
+                // 届いたかもしれないので、running のままにする（作業中かもしれない相方に送らないため。状態は子からの知らせで直る）
+                let moved = relayMoveToFailed(id, sending)
+                pairs[id]?.relayWarning = "組「\(pairName)」: 取り次ぐ文（\(name)）に受け付けの返事がありませんでした（届いたか分かりません）。送り直さずに "
+                    + (moved ? "outbox/failed/ に移しました" : "outbox/sending/ に残しています")
+            }
+            return
+        }
+        if (try? FileManager.default.removeItem(at: sending)) == nil {
+            pairs[id]?.relayWarning = "組「\(pairName)」: 送った文（\(name)）を outbox/sending/ から消せませんでした（もう一度は送りません）"
+        }
+        // 送っているあいだに開き直した・外したときは、状態と履歴を書かない
+        guard pairs[id]?.members[item.to]?.generation == generation else { return }
+        pairs[id]?.messages.append(PairMessage(source: item.to, from: item.from.map { .agent($0) } ?? .unknown,
+                                               to: .agent(item.to), text: text, date: date))
+    }
+
+    /// 手元で running にする。前の状態を返す
+    private func markRunning(id: String, kind: AgentKind, generation: Int) -> AgentStatus? {
+        guard let member = pairs[id]?.members[kind], member.generation == generation else { return nil }
+        pairs[id]?.members[kind]?.status = .running
+        return member.status
+    }
+
+    /// 送れなかったとき、手元で running にしたのを戻す（同じ世代で、まだ running のときだけ）
+    private func restoreStatus(id: String, kind: AgentKind, generation: Int, to status: AgentStatus?) {
+        guard let status, let member = pairs[id]?.members[kind], member.generation == generation, member.status == .running else { return }
+        pairs[id]?.members[kind]?.status = status
+    }
+
     // MARK: - 中
 
     static func rawId(_ pairId: String) -> String? {
@@ -317,13 +533,25 @@ public actor DirectSource: ManagedPairSource {
     /// つなぎの呼び出しは書き込みを待つので、画面の外の処理で行い、失敗を入口の言葉に直す
     private static func run(_ body: @escaping @Sendable () throws -> Void) async throws {
         do { try await Task.detached(priority: .userInitiated, operation: body).value } catch let error as ConnectionError {
-            switch error {
-            case .staleRequest: throw PairHubError.staleRequest
-            case .wrongAnswerKind: throw PairHubError.invalidAnswer
-            case .notRunning: throw PairHubError.staleTarget
-            default: throw PairHubError.failed(error.description)
-            }
+            throw hubError(error)
         }
+    }
+
+    /// つなぎの失敗を入口の言葉に直す
+    private static func hubError(_ error: ConnectionError) -> PairHubError {
+        switch error {
+        case .staleRequest: return .staleRequest
+        case .wrongAnswerKind: return .invalidAnswer
+        case .notRunning: return .staleTarget
+        default: return .failed(error.description)
+        }
+    }
+
+    /// 取り次ぎ用: 画面の外の処理で呼び、失敗を ConnectionError のまま返す（成功は nil）。ConnectionError でない失敗は noReply とみなす（送り直さない側）
+    private static func runConfirmed(_ body: @escaping @Sendable () throws -> Void) async -> ConnectionError? {
+        do { try await Task.detached(priority: .userInitiated, operation: body).value; return nil }
+        catch let error as ConnectionError { return error }
+        catch { return .noReply }
     }
 
     private func storedList() -> [StoredPair] {
