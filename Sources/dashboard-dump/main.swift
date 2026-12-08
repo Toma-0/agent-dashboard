@@ -210,11 +210,11 @@ if let index = CommandLine.arguments.firstIndex(of: "--claude-mock-probe"), inde
         }
     }
     func runningCount(_ log: ProbeLog) -> Int { log.names(from: 0).filter { $0 == "status(running)" }.count }
-    /// その場面の子プロセスが残っていないか（pgrep）
+    /// その場面の子プロセスが残っていないか（pgrep）。親がこの試しの子だけを見る（同時に流れているほかの試しを拾わないため。211番と同じ）
     func childGone(_ scenario: String) -> Bool {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
-        p.arguments = ["-f", "mock-claude.py.*--scenario \(scenario)$"]
+        p.arguments = ["-P", String(ProcessInfo.processInfo.processIdentifier), "-f", "mock-claude.py.*--scenario \(scenario)$"]
         p.standardOutput = FileHandle.nullDevice
         try? p.run(); p.waitUntilExit()
         return p.terminationStatus == 1
@@ -291,6 +291,8 @@ if let index = CommandLine.arguments.firstIndex(of: "--claude-mock-probe"), inde
         try c.start(folder: folder, resume: nil)
         // 相手は SIGTERM を無視する設定をしてから init を出す。init が届いたら準備ができている
         check(await log.wait(from: 0, timeout: 15) { if case .started = $0 { return true }; return false } != nil, "相手の準備ができた")
+        // 数え方（親がこの試しの子だけ）で、動いている子が見えること（見えないと「終わった」が素通りになる）
+        check(!childGone("ignore-term"), "動いている子は、この試しの子として見える")
         let begin = Date()
         c.stop()
         check(await log.wait(from: 0, timeout: 25, isEnded) != nil, "終わりの知らせが来た（\(String(format: "%.1f", Date().timeIntervalSince(begin)))秒）")
