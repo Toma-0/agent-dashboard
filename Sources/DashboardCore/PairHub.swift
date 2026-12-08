@@ -127,6 +127,8 @@ public struct MemberState: Equatable, Sendable {
     public let fiveHour: Double?
     public let sevenDay: Double?
     public let task: String?
+    /// 作業の進み具合（済んだ数/全体）。AI が書いていなければ nil
+    public let progress: TaskProgress?
     /// 古い順。画面は先頭を1つずつ出す
     public let pending: [PendingRequest]
     /// cmux だけ。端末の末尾・sections など、今の表示を続けるため

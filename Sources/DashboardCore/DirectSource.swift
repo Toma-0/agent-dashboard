@@ -12,8 +12,18 @@ public actor DirectSource: ManagedPairSource {
         public var claude: @Sendable (_ environment: [String: String]) -> AgentConnection
         public var codex: @Sendable (_ environment: [String: String]) -> AgentConnection
 
-        public static let live = Factory(claude: { ClaudeConnection(environment: $0) },
-                                         codex: { CodexConnection(environment: $0) })
+        /// 本物の Claude・Codex。開発用に、アプリを起動するときの環境変数 AGENT_DASHBOARD_MOCK_CLAUDE・AGENT_DASHBOARD_MOCK_CODEX に
+        /// scripts/mock-*.py の場所があれば、ふりに差し替える（利用枠を使わずに画面を試すため。保存した設定からは読まない）。
+        /// ふりの Codex は、組のフォルダ名で場面を選ぶ（名前が pair のフォルダを使う）
+        public static var live: Factory {
+            let env = ProcessInfo.processInfo.environment
+            let mockClaude = env["AGENT_DASHBOARD_MOCK_CLAUDE"].flatMap { $0.isEmpty ? nil : $0 }
+            let mockCodex = env["AGENT_DASHBOARD_MOCK_CODEX"].flatMap { $0.isEmpty ? nil : $0 }
+            return Factory(
+                claude: { ClaudeConnection(executable: mockClaude, extraArgs: mockClaude == nil ? [] : ["--scenario", "pair"],
+                                           environment: $0) },
+                codex: { CodexConnection(executable: mockCodex, environment: $0) })
+        }
 
         public init(claude: @escaping @Sendable ([String: String]) -> AgentConnection,
                     codex: @escaping @Sendable ([String: String]) -> AgentConnection) {
@@ -43,10 +53,19 @@ public actor DirectSource: ManagedPairSource {
     }
 
     public nonisolated let origin = PairOrigin.direct
-    /// 子に渡す、組の ID の環境変数の名前。作業内容の一言は ~/.claude/cmux/task/direct-<UUID>.json から読む
+    /// 子に渡す環境変数
+    /// - AGENT_DASHBOARD_PAIR_ID: direct-<UUID>
+    /// - AGENT_DASHBOARD_DIR: 組の作業用の場所（<workRoot>/direct-<UUID>）。set-task.sh は task.json に、notify.sh は outbox/ に書く
+    /// - AGENT_DASHBOARD_AGENT: claude か codex（notify.sh の送り主）
+    /// 場所は一時フォルダの中にする（Codex の workspaceWrite の隔離でも書けるように。~/.claude は書けない）
     public static let pairIdEnvironment = "AGENT_DASHBOARD_PAIR_ID"
+    public static let dirEnvironment = "AGENT_DASHBOARD_DIR"
+    public static let agentEnvironment = "AGENT_DASHBOARD_AGENT"
+    public static var defaultWorkRoot: URL {
+        FileManager.default.temporaryDirectory.appendingPathComponent("agent-dashboard")
+    }
     private let store: PairStore
-    private let taskDir: URL
+    private let workRoot: URL
     private let factory: Factory
     private var pairs: [String: Runtime] = [:]
     private var order: [String] = []
@@ -55,10 +74,10 @@ public actor DirectSource: ManagedPairSource {
     /// 会話の ID などを保存できなかった
     private var saveWarning: String?
 
-    public init(store: PairStore = PairStore(), factory: Factory = .live, taskDir: URL = Collector.taskDir) {
+    public init(store: PairStore = PairStore(), factory: Factory = .live, workRoot: URL = DirectSource.defaultWorkRoot) {
         self.store = store
         self.factory = factory
-        self.taskDir = taskDir
+        self.workRoot = workRoot
         do {
             for stored in try store.load() {
                 pairs[stored.id] = Runtime(stored: stored)
@@ -77,13 +96,15 @@ public actor DirectSource: ManagedPairSource {
 
     private func state(_ id: String, _ runtime: Runtime) -> PairState {
         let pairId = PairOrigin.direct.prefix + id
-        let tasks = readTasks(id)
+        let taskDict = (try? workDir(id)).flatMap { Collector.readJSON($0.appendingPathComponent("task.json")) }
+        let tasks = TaskProgress.tasks(taskDict)
         let members = [AgentKind.claude, .codex].map { kind -> MemberState in
             let m = runtime.members[kind] ?? Member()
             let target = TargetKey(pairId: pairId, agent: kind, generation: m.generation, conversation: m.conversation, pane: nil)
             let pending = m.pending.map { Self.pending($0, target: target, date: m.pendingDates[$0.id]) }
             return MemberState(target: target, status: m.status, connection: m.state, contextPercent: m.contextPercent,
-                               fiveHour: m.fiveHour, sevenDay: m.sevenDay, task: tasks[kind.rawValue], pending: pending, cmuxAgent: nil)
+                               fiveHour: m.fiveHour, sevenDay: m.sevenDay, task: tasks[kind.rawValue], progress: TaskProgress.read(taskDict, kind: kind), pending: pending,
+                               cmuxAgent: nil)
         }
         return PairState(id: pairId, name: runtime.stored.name, origin: .direct, folder: runtime.stored.folder,
                          members: members, capabilities: .manage, watchedBy: nil)
@@ -106,12 +127,31 @@ public actor DirectSource: ManagedPairSource {
         return PendingRequest(key: RequestKey(target: target, requestId: request.id), kind: kind, date: date, cmuxOrigin: nil)
     }
 
-    /// 作業内容の一言（set-task.sh と同じ形の JSON。{"claude": ..., "codex": ...}）。無ければ空
-    private func readTasks(_ id: String) -> [String: String] {
-        let url = taskDir.appendingPathComponent("direct-\(id).json")
-        guard let data = try? Data(contentsOf: url),
-              let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return [:] }
-        return dict.compactMapValues { $0 as? String }
+    /// 組の作業用の場所。ID が UUID の形で、場所が作業用の親の直下にあるときだけ返す（189番 必須2）
+    func workDir(_ id: String) throws -> URL {
+        guard PairStore.isValidId(id) else { throw PairHubError.failed("組の ID が正しくありません") }
+        let dir = workRoot.appendingPathComponent("direct-" + id)
+        guard dir.deletingLastPathComponent().standardizedFileURL.path == workRoot.standardizedFileURL.path else {
+            throw PairHubError.failed("組の ID が正しくありません")
+        }
+        return dir
+    }
+
+    /// 作業用の場所（outbox/ つき、0700）を用意する。作れない・フォルダでないときは投げる
+    private func prepareWorkDir(_ id: String) throws -> URL {
+        let dir = try workDir(id)
+        let outbox = dir.appendingPathComponent("outbox")
+        var isDir: ObjCBool = false
+        do {
+            try FileManager.default.createDirectory(at: outbox, withIntermediateDirectories: true,
+                                                    attributes: [.posixPermissions: 0o700])
+        } catch {
+            throw PairHubError.failed("作業用の場所を作れませんでした")
+        }
+        guard FileManager.default.fileExists(atPath: outbox.path, isDirectory: &isDir), isDir.boolValue else {
+            throw PairHubError.failed("作業用の場所を作れませんでした")
+        }
+        return dir
     }
 
     public func warning() async -> String? { loadError ?? saveWarning }
@@ -130,8 +170,13 @@ public actor DirectSource: ManagedPairSource {
         }
         let id = UUID().uuidString
         let stored = StoredPair(id: id, name: name, folder: folder.path)
+        // 作業用の場所を用意できてから登録する（194番 必須1。失敗しても組を残さない）
+        let dir = try prepareWorkDir(id)
         // 保存できてから一覧に入れる（182番 必須1）
-        try persist(storedList() + [stored])
+        do { try persist(storedList() + [stored]) } catch {
+            try? FileManager.default.removeItem(at: dir)
+            throw error
+        }
         pairs[id] = Runtime(stored: stored)
         order.append(id)
         try await openPair(PairOrigin.direct.prefix + id)
@@ -142,9 +187,12 @@ public actor DirectSource: ManagedPairSource {
     public func openPair(_ pairId: String) async throws {
         guard let id = Self.rawId(pairId), let runtime = pairs[id] else { throw PairHubError.notFound }
         let folder = URL(fileURLWithPath: runtime.stored.folder)
+        // 作業用の場所は、今のつなぎを止める前に用意する。作れなければ起動しない（189番 必須3）
+        let dir = try prepareWorkDir(id)
         for kind in [AgentKind.claude, .codex] {
             runtime.members[kind]?.connection?.stop()
-            let environment = [Self.pairIdEnvironment: "direct-" + id]
+            let environment = [Self.pairIdEnvironment: "direct-" + id, Self.dirEnvironment: dir.path,
+                               Self.agentEnvironment: kind.rawValue]
             let connection = kind == .claude ? factory.claude(environment) : factory.codex(environment)
             var member = Member()
             member.connection = connection
@@ -188,6 +236,7 @@ public actor DirectSource: ManagedPairSource {
         try await closePair(pairId)
         pairs[id] = nil
         order.removeAll { $0 == id }
+        if let dir = try? workDir(id) { try? FileManager.default.removeItem(at: dir) }
     }
 
     public func renamePair(_ pairId: String, name: String) async throws {

@@ -53,12 +53,38 @@ public struct Agent: Identifiable, Equatable, Sendable {
     public var watchedBy: String?
     /// やっている作業の一言（AI が書いたもの）。無いときは nil
     public var task: String?
+    /// 作業の進み具合（AI が set-task.sh で書いたもの）。無いときは nil
+    public var taskProgress: TaskProgress?
     /// 会話の記録のファイル。History.read に渡す。特定できないときは nil
     public var historyPath: String?
     /// 画面の末尾を、チャット・状態・入力・その他に分けたもの（ScreenSections.parse）
     public var sections: ScreenSections = .empty
     /// cmux のペインの UUID（notify.sh の記録の送り主・宛先と照らし合わせる）。取れないときは nil
     public var surfaceId: String? = nil
+}
+
+/// 作業の進み具合（済んだ数/全体）。set-task.sh が "<kind>_done"・"<kind>_total" に数で書く
+public struct TaskProgress: Equatable, Sendable {
+    public let done: Int
+    public let total: Int
+
+    /// 0 ≤ done ≤ total かつ total > 0 のときだけ作る
+    public init?(done: Int, total: Int) {
+        guard total > 0, done >= 0, done <= total else { return nil }
+        self.done = done
+        self.total = total
+    }
+
+    /// 作業の一言のファイル（{"claude": ..., "claude_done": 3, "claude_total": 7, ...}）から読む
+    public static func read(_ dict: [String: Any]?, kind: AgentKind) -> TaskProgress? {
+        guard let done = dict?["\(kind.rawValue)_done"] as? Int, let total = dict?["\(kind.rawValue)_total"] as? Int else { return nil }
+        return TaskProgress(done: done, total: total)
+    }
+
+    /// 作業の一言だけを取り出す（空は除く）
+    public static func tasks(_ dict: [String: Any]?) -> [String: String] {
+        (dict ?? [:]).compactMapValues { ($0 as? String).flatMap { $0.isEmpty ? nil : $0 } }
+    }
 }
 
 public enum Collector {
@@ -100,7 +126,8 @@ public enum Collector {
                 let wsTitle = ws["title"] as? String ?? ""
                 let wsId = ws["id"] as? String
                 if let onlyWorkspace, (wsId ?? wsRef) != onlyWorkspace { continue }
-                let tasks = readTasks(workspaceId: wsId)
+                let taskDict = readTaskDict(workspaceId: wsId)
+                let tasks = TaskProgress.tasks(taskDict)
                 for pane in ws["panes"] as? [[String: Any]] ?? [] {
                     guard let paneRef = pane["ref"] as? String else { continue }
                     for surface in pane["surfaces"] as? [[String: Any]] ?? [] {
@@ -131,6 +158,7 @@ public enum Collector {
                             agent.historyPath = usage.historyPath
                             agent.monitors = countMonitors(tail)
                             agent.task = tasks["claude"]
+                            agent.taskProgress = TaskProgress.read(taskDict, kind: .claude)
                         case .codex:
                             if codexLimits == nil { codexLimits = codexAccountLimits() }
                             let path = codexRollout(tty: tty)
@@ -139,6 +167,7 @@ public enum Collector {
                             agent.sevenDay = codexLimits?["seven_day"]
                             agent.historyPath = path
                             agent.task = tasks["codex"]
+                            agent.taskProgress = TaskProgress.read(taskDict, kind: .codex)
                         }
                         agents.append(agent)
                     }
@@ -253,9 +282,9 @@ public enum Collector {
         return (number(dict["ctx"]), number(dict["five_hour"]), number(dict["seven_day"]), path)
     }
 
-    static func readTasks(workspaceId: String?) -> [String: String] {
-        guard let workspaceId, let dict = readJSON(taskDir.appendingPathComponent("\(workspaceId).json")) else { return [:] }
-        return dict.compactMapValues { ($0 as? String).flatMap { $0.isEmpty ? nil : $0 } }
+    static func readTaskDict(workspaceId: String?) -> [String: Any]? {
+        guard let workspaceId else { return nil }
+        return readJSON(taskDir.appendingPathComponent("\(workspaceId).json"))
     }
 
     // MARK: - Codex の記録

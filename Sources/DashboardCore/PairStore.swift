@@ -26,12 +26,21 @@ public final class PairStore: @unchecked Sendable {
         self.url = url
     }
 
-    /// 無いときは空。あるのに読めない・形が違うときは投げる（ファイルには触らない。182番 必須1）
+    /// 組の ID の形（UUID().uuidString と同じ、大文字の UUID）か。作業用の場所の名前にも使うので、ほかの形は受けない（189番 必須2）
+    public static func isValidId(_ id: String) -> Bool {
+        UUID(uuidString: id)?.uuidString == id
+    }
+
+    struct InvalidId: Error {}
+
+    /// 無いときは空。あるのに読めない・形が違う・ID が UUID の形でないときは投げる（ファイルには触らない。182番 必須1・189番 必須2）
     public func load() throws -> [StoredPair] {
         try lock.withLock {
             guard FileManager.default.fileExists(atPath: url.path) else { return [] }
             let data = try Data(contentsOf: url)
-            return try JSONDecoder().decode([StoredPair].self, from: data)
+            let pairs = try JSONDecoder().decode([StoredPair].self, from: data)
+            guard pairs.allSatisfy({ Self.isValidId($0.id) }) else { throw InvalidId() }
+            return pairs
         }
     }
 

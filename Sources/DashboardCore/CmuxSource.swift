@@ -74,7 +74,7 @@ public final class CmuxSource: TerminalPairSource, @unchecked Sendable {
             }
             return MemberState(target: target, status: agent.status, connection: .connected,
                                contextPercent: agent.ctx, fiveHour: agent.fiveHour, sevenDay: agent.sevenDay,
-                               task: agent.task, pending: pending, cmuxAgent: agent)
+                               task: agent.task, progress: agent.taskProgress, pending: pending, cmuxAgent: agent)
         }
         return PairState(id: pairId, name: pair.name, origin: .cmux, folder: nil, members: members,
                          capabilities: .terminal, watchedBy: pair.watchedBy)

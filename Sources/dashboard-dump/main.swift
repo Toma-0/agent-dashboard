@@ -588,13 +588,23 @@ if CommandLine.arguments.contains("--hub-mock-probe"), let index = CommandLine.a
     print("== 直接の組: 作る・送る・答える・許可／拒否")
     let folder = base.appendingPathComponent("pair")   // ふりの Codex は、フォルダの名前で場面を決める
     try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    /// 今動いているふりの子の PID（並びをそろえた文字列）
+    func mockChildren() -> String {
+        let p = Process()
+        let out = Pipe()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
+        p.arguments = ["-f", "mock-(claude|codex)\\.py"]
+        p.standardOutput = out
+        try? p.run(); p.waitUntilExit()
+        let text = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        return text.split(separator: "\n").sorted().joined(separator: ",")
+    }
     let storeURL = base.appendingPathComponent("store/direct-pairs.json")
     let factory = DirectSource.Factory(
         claude: { ClaudeConnection(executable: mockClaude, extraArgs: ["--scenario", "pair"], environment: $0) },
         codex: { CodexConnection(executable: mockCodex, environment: $0) })
-    let taskDir = base.appendingPathComponent("task")
-    try? FileManager.default.createDirectory(at: taskDir, withIntermediateDirectories: true)
-    let direct = DirectSource(store: PairStore(url: storeURL), factory: factory, taskDir: taskDir)
+    let workRoot = base.appendingPathComponent("work")
+    let direct = DirectSource(store: PairStore(url: storeURL), factory: factory, workRoot: workRoot)
     fake.setFail(true)   // cmux 側が失敗しても、直接の組は読めて操作できる
     let hub2 = PairHub(sources: [CmuxSource(operations: fake.ops), direct])
     func pairState(_ hub: PairHub) async -> PairState? { await hub.snapshot().pairs.first { $0.origin == .direct } }
@@ -647,12 +657,17 @@ if CommandLine.arguments.contains("--hub-mock-probe"), let index = CommandLine.a
         check(renamed == "新しい名前" && ((try? PairStore(url: storeURL).load()) ?? []).first?.name == "新しい名前", "名前が変わり、保存された")
         await expectHub("空の名前", .failed("名前が空です")) { try await hub2.renameDirectPair(pairId, name: "  ") }
         let uuid = String(pairId.dropFirst("direct:".count))
-        try? #"{"claude": "調べもの", "codex": "確かめ"}"#.write(to: taskDir.appendingPathComponent("direct-\(uuid).json"), atomically: true, encoding: .utf8)
-        let tc = await member(hub2, .claude)?.task, tx = await member(hub2, .codex)?.task
-        check(tc == "調べもの" && tx == "確かめ", "作業内容の一言が出る")
+        let pairDir = workRoot.appendingPathComponent("direct-" + uuid)
         let c2 = await member(hub2, .claude)!.target
         try await hub2.send("env", to: c2)
-        check(await until(10) { await texts(hub2, pairId).contains("env=direct-" + uuid) }, "子に組の ID（AGENT_DASHBOARD_PAIR_ID）が渡った")
+        let envLine = "env=direct-\(uuid)|\(pairDir.path)|claude|cmux="
+        check(await until(10) { await texts(hub2, pairId).contains(envLine) },
+              "子に組の ID・作業用の場所・自分の名前が渡り、CMUX_WORKSPACE_ID は渡らない")
+        try await hub2.send("settask", to: c2)
+        check(await until(10) { await texts(hub2, pairId).contains("settask=0") }, "子が本物の set-task.sh を動かせた")
+        let tc = await member(hub2, .claude)?.task, pc = await member(hub2, .claude)?.progress
+        check(tc == "調べもの" && pc == TaskProgress(done: 3, total: 7), "作業内容の一言と進み具合（3/7）が出る")
+        check(await member(hub2, .codex)?.progress == nil, "書いていない人の進み具合は nil")
         await expectHub("直接の組で返信先つきの文", .notSupported) {
             try await hub2.send("x", to: c2, replyTo: RequestKey(target: c2, requestId: "q9"))
         }
@@ -696,7 +711,7 @@ if CommandLine.arguments.contains("--hub-mock-probe"), let index = CommandLine.a
         }, "閉じると2人とも切れた（\(await pairState(hub2)?.members.map { "\($0.target.agent.rawValue)=\($0.connection)" } ?? [])）")
         let saved = ((try? PairStore(url: storeURL).load()) ?? [])
         check(saved.count == 1 && saved[0].codexThread == "T1" && saved[0].claudeSession == "mock-session", "会話の ID が保存された")
-        let direct2 = DirectSource(store: PairStore(url: storeURL), factory: factory)
+        let direct2 = DirectSource(store: PairStore(url: storeURL), factory: factory, workRoot: workRoot)
         let hub3 = PairHub(sources: [direct2])
         check(await pairState(hub3)?.members.allSatisfy { $0.connection == .disconnected("開いていません") } == true, "読み直した組は、開くまで切れている")
         try await hub3.openDirectPair(pairId)
@@ -707,13 +722,46 @@ if CommandLine.arguments.contains("--hub-mock-probe"), let index = CommandLine.a
         try await hub3.removeDirectPair(pairId)
         check(await pairState(hub3) == nil && ((try? PairStore(url: storeURL).load()) ?? []).isEmpty, "外すと一覧と保存から消える")
         check(FileManager.default.fileExists(atPath: folder.path), "フォルダは消さない")
+        check(!FileManager.default.fileExists(atPath: workRoot.appendingPathComponent("direct-" + String(pairId.dropFirst("direct:".count))).path),
+              "組の作業用の場所は消す")
+
+        print("== 直接の組: ID の形と作業用の場所（189番 必須2・3）")
+        // UUID の形でない ID の保存: 読めないとして扱い、ファイルにもフォルダにも触らない
+        let evilURL = base.appendingPathComponent("evil/direct-pairs.json")
+        let sentinel = workRoot.appendingPathComponent("sentinel")
+        try? FileManager.default.createDirectory(at: sentinel, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: evilURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let evilJSON = #"[{"id": "../sentinel", "name": "x", "folder": "/tmp"}]"#
+        try? evilJSON.write(to: evilURL, atomically: true, encoding: .utf8)
+        let hub6 = PairHub(sources: [DirectSource(store: PairStore(url: evilURL), factory: factory, workRoot: workRoot)])
+        let snap6 = await hub6.snapshot()
+        check(snap6.pairs.isEmpty && snap6.sourceErrors[.direct]?.contains("読めませんでした") == true, "UUID の形でない ID は読まずに知らせる")
+        await expectHub("形の違う ID の組を外す", .notFound) { try await hub6.removeDirectPair("direct:../sentinel") }
+        check(FileManager.default.fileExists(atPath: sentinel.path)
+              && (try? String(contentsOf: evilURL, encoding: .utf8)) == evilJSON, "ほかのフォルダも保存ファイルも消さない")
+        // 作業用の親が普通のファイル: 起動しない・知らせる
+        let fileRoot = base.appendingPathComponent("not-a-dir")
+        try? "x".write(to: fileRoot, atomically: true, encoding: .utf8)
+        let store7 = base.appendingPathComponent("s7/direct-pairs.json")
+        let hub7 = PairHub(sources: [DirectSource(store: PairStore(url: store7), factory: factory, workRoot: fileRoot)])
+        let childrenBefore = mockChildren()
+        for attempt in 1...2 {
+            await expectHub("作業用の場所を作れない（\(attempt) 回目）", .failed("作業用の場所を作れませんでした")) {
+                _ = try await hub7.createDirectPair(name: "x", folder: folder)
+            }
+        }
+        try? await Task.sleep(for: .milliseconds(500))
+        check(mockChildren() == childrenBefore, "子を起動していない")
+        let snap7 = await hub7.snapshot()
+        check(snap7.pairs.isEmpty && ((try? PairStore(url: store7).load()) ?? []).isEmpty,
+              "2回失敗しても、一覧にも保存にも組は残らない（194番 必須1）")
 
         print("== 直接の組: 保存の読み書きに失敗したとき（182番 必須1）")
         // 壊れた保存ファイル: 上書きしない・知らせる・作らない
         let brokenURL = base.appendingPathComponent("broken/direct-pairs.json")
         try? FileManager.default.createDirectory(at: brokenURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         try? "{壊れている".write(to: brokenURL, atomically: true, encoding: .utf8)
-        let hub4 = PairHub(sources: [DirectSource(store: PairStore(url: brokenURL), factory: factory, taskDir: taskDir)])
+        let hub4 = PairHub(sources: [DirectSource(store: PairStore(url: brokenURL), factory: factory, workRoot: workRoot)])
         let snap4 = await hub4.snapshot()
         check(snap4.pairs.isEmpty && snap4.sourceErrors[.direct]?.contains("読めませんでした") == true, "読めないことを知らせる")
         await expectHub("壊れた保存のまま作る", .failed("保存した組の一覧（direct-pairs.json）を読めませんでした。ファイルはそのままにして、保存を止めています")) {
@@ -724,7 +772,7 @@ if CommandLine.arguments.contains("--hub-mock-probe"), let index = CommandLine.a
         // 書けない場所: 作るのも、名前の変更・外すのも失敗にして、一覧は変えない
         let lockedDir = base.appendingPathComponent("locked")
         let lockedURL = lockedDir.appendingPathComponent("direct-pairs.json")
-        let direct5 = DirectSource(store: PairStore(url: lockedURL), factory: factory, taskDir: taskDir)
+        let direct5 = DirectSource(store: PairStore(url: lockedURL), factory: factory, workRoot: workRoot)
         let hub5 = PairHub(sources: [direct5])
         let pair5 = try await hub5.createDirectPair(name: "前の名前", folder: folder)
         try? FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: lockedDir.path)
