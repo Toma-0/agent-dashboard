@@ -127,4 +127,49 @@ public enum Actions {
         _ = try Cmux.run(["select-workspace", "--workspace", agent.workspaceRef])
         _ = try Cmux.run(["focus-pane", "--pane", agent.paneRef, "--workspace", agent.workspaceRef])
     }
+
+    /// ワークスペースを、中のペイン（Claude・Codex など）ごと閉じる。動いているプロセスも終わる。元に戻せないので、画面で確認してから呼ぶこと。
+    /// workspaceId: ワークスペースの UUID（Pair.id・Agent.workspaceId と同じ値）。ref や番号は、閉じたあとに
+    /// 別のワークスペースに振り直されるかが未確認なので受け付けない。
+    /// 閉じたあと tree から消えたことを確かめる。1回目で消えないことがあった（古い版 actions.py:111）ので、残っていればもう1回だけ閉じる。
+    /// 失敗は CmuxError（決まった文だけ）。消えたことを確かめられないときは workspaceStillOpen。時間がかかるので、画面の外の処理から呼ぶこと。
+    public static func closeWorkspace(_ workspaceId: String) throws {
+        guard UUID(uuidString: workspaceId) != nil else { throw CmuxError.workspaceStillOpen(workspaceId) }
+        for attempt in 0..<2 {
+            // --force: 中でプロセス（Claude・Codex など）が動いていると、cmux は confirmation_required で断る（257番で確かめた）。
+            // 確認は画面の確認の窓で済ませているので、ここでは cmux 側の確認を省く
+            do {
+                _ = try Cmux.run(["close-workspace", "--force", "--workspace", workspaceId])
+            } catch {
+                // 2回目は、1回目が遅れて効いて、もう無いために失敗することがある。そのときは閉じたものとする
+                if attempt > 0, (try? workspaceExists(workspaceId)) == false { return }
+                throw error
+            }
+            for _ in 0..<10 {
+                if try !workspaceExists(workspaceId) { return }
+                Thread.sleep(forTimeInterval: 0.2)
+            }
+        }
+        throw CmuxError.workspaceStillOpen(workspaceId)
+    }
+
+    /// tree にその UUID のワークスペースがあるか。読めないとき・形が欠けているとき（窓に workspaces が無い、
+    /// ワークスペースに id が無い）は、閉じたことにしない（258番 Codex 指摘2）
+    static func workspaceExists(_ workspaceId: String) throws -> Bool {
+        let text: String
+        do { text = try Cmux.run(["tree", "--all", "--json", "--id-format", "both"]) } catch {
+            throw CmuxError.workspaceStillOpen(workspaceId)
+        }
+        guard let tree = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any],
+              let windows = tree["windows"] as? [[String: Any]] else { throw CmuxError.workspaceStillOpen(workspaceId) }
+        var ids: [String] = []
+        for window in windows {
+            guard let workspaces = window["workspaces"] as? [[String: Any]] else { throw CmuxError.workspaceStillOpen(workspaceId) }
+            for workspace in workspaces {
+                guard let id = workspace["id"] as? String, !id.isEmpty else { throw CmuxError.workspaceStillOpen(workspaceId) }
+                ids.append(id)
+            }
+        }
+        return ids.contains { $0.caseInsensitiveCompare(workspaceId) == .orderedSame }
+    }
 }

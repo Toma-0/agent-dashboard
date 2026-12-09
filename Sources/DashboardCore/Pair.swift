@@ -376,17 +376,82 @@ public enum PairActions {
         return (["質問への答え"] + lines).joined(separator: "\n")
     }
 
+    /// 返信先の質問を読む回数と、その間（質問が一瞬見えなくなることがあるため。257番）
+    static let requestReads = 3
+    static let requestReadPause: TimeInterval = 0.5
+    /// 選択肢の画面の ID が合わないときに、そのペインだけ読み直す行数。
+    /// 窓の質問は画面の見本の行数（12以上）で読まれ、確認の画面が長いと、見出しが入るか切れるかで ID が変わる（257番）。
+    /// 見出しは選択肢の40行上まで探す（ScreenSections.parseCodex）ので、それが入る広さにする
+    static let wideReadLines = 48
+
     static func resolve(pairId: String, kind: AgentKind, requestId: String?) throws -> (Agent, InputRequest?) {
-        guard let pair = Pairs.group(try Collector.collect(onlyWorkspace: pairId)).first(where: { $0.id == pairId }) else {
-            throw Failure.pairNotFound
+        try resolve(pairId: pairId, kind: kind, requestId: requestId,
+                    collect: { try Collector.collect(onlyWorkspace: pairId) },
+                    readScreen: { Collector.readScreen(surfaceRef: $0, lines: $1) },
+                    pause: { Thread.sleep(forTimeInterval: requestReadPause) })
+    }
+
+    /// 集め直し・画面の読み・待ちを差し替えられる形（試しで本物の cmux を使わないため）。
+    /// 返信先の質問が見えないときだけ、間をあけて読み直す。どの回でも同じ ID が見えなければ断る。
+    /// 別の ID の質問が見えたら、読み直さずにすぐ断る（別の質問に答えないため）。
+    static func resolve(pairId: String, kind: AgentKind, requestId: String?,
+                        collect: () throws -> [Agent], readScreen: (String, Int) -> [String]?,
+                        pause: () -> Void) throws -> (Agent, InputRequest?) {
+        var pinned: Agent?
+        for attempt in 0..<requestReads {
+            if attempt > 0 { pause() }
+            guard let pair = Pairs.group(try collect()).first(where: { $0.id == pairId }) else {
+                throw Failure.pairNotFound
+            }
+            if pair.isAmbiguous(kind) { throw Failure.agentAmbiguous }
+            guard let agent = pair.agent(kind) else { throw Failure.agentNotFound }
+            // 読み直しのあいだは、1回目に見つけた端末に固める。別の端末に入れ替わっていたら答えない（258番 Codex 指摘1）
+            if let pinned, !sameTerminal(pinned, agent) { throw Failure.agentNotFound }
+            pinned = pinned ?? agent
+            guard let requestId else { return (agent, nil) }
+            let request = waitingRequest(pairId: pair.id, agent: agent)
+            // 消えたあと（2回目から）に見えた選択肢の画面は、12行の読みだけでは通さず、広い読みで同じ ID のときだけ通す。
+            // 12行の読みは長い画面で見出しが切れ、選択肢だけの ID になって、別のコマンドの確認と見分けられないため（258番 Codex 指摘）
+            if let request, request.id == requestId, attempt == 0 || !agent.sections.isDialog { return (agent, request) }
+            if agent.sections.isDialog {
+                // 選択肢の画面: 12行の読みは長い画面で見出しが切れて ID が変わるので、別の質問かどうかは広い読みで決める。
+                // 広く読めない・質問が見えないときは、見えないものとして読み直す
+                guard let raw = readScreen(agent.surfaceRef, wideReadLines),
+                      let wide = waitingRequest(pairId: pair.id, agent: widened(agent, raw: raw)) else { continue }
+                // 消えたあとは、選択肢だけの ID（見出しが広い読みでも入らない長い画面）は裏付けにならないので通さない（258番 Codex 再確認）
+                if wide.id == requestId, attempt == 0 || !optionsOnly(wide) { return (agent, wide) }
+                throw Failure.requestNoLongerPending
+            }
+            if request != nil { throw Failure.requestNoLongerPending }
         }
-        if pair.isAmbiguous(kind) { throw Failure.agentAmbiguous }
-        guard let agent = pair.agent(kind) else { throw Failure.agentNotFound }
-        guard let requestId else { return (agent, nil) }
-        guard let request = Pairs.request(pairId: pair.id, agent: agent), agent.status == .waiting,
-              request.id == requestId else {
-            throw Failure.requestNoLongerPending
-        }
-        return (agent, request)
+        throw Failure.requestNoLongerPending
+    }
+
+    /// 画面の確認の質問で、質問の文が空白だけ（選択肢だけから ID が作られた）か
+    static func optionsOnly(_ request: InputRequest) -> Bool {
+        request.origin == .screenDialog
+            && request.questions.allSatisfy { $0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    }
+
+    /// 同じ端末か（surfaceRef・pane・tty・端末の UUID がすべて同じ）
+    static func sameTerminal(_ a: Agent, _ b: Agent) -> Bool {
+        a.surfaceRef == b.surfaceRef && a.paneRef == b.paneRef && a.tty == b.tty && a.surfaceId == b.surfaceId
+    }
+
+    static func waitingRequest(pairId: String, agent: Agent) -> InputRequest? {
+        agent.status == .waiting ? Pairs.request(pairId: pairId, agent: agent) : nil
+    }
+
+    /// 広く読んだ画面で作り直した、比べるためだけの写し（送り先には使わない）
+    static func widened(_ agent: Agent, raw: [String]) -> Agent {
+        let tail = Collector.tailLinesOf(raw, lines: wideReadLines)
+        let (status, reason) = Collector.detectStatus(tail)
+        var wide = Agent(kind: agent.kind, status: status, waitingReason: reason, workspaceRef: agent.workspaceRef,
+                         workspaceTitle: agent.workspaceTitle, workspaceId: agent.workspaceId, paneRef: agent.paneRef,
+                         surfaceRef: agent.surfaceRef, surfaceTitle: agent.surfaceTitle, tty: agent.tty, screenTail: tail)
+        wide.sections = ScreenSections.parse(kind: agent.kind, rawLines: raw)
+        wide.surfaceId = agent.surfaceId
+        wide.historyPath = agent.historyPath
+        return wide
     }
 }
