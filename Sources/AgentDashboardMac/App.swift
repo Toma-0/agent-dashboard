@@ -93,6 +93,8 @@ struct DashboardView: View {
     @State private var openDirectQuestion: RequestKey?
     @State private var dismissedDirectQuestions: Set<RequestKey> = []
     private var activeDirectQuestion: PendingRequest? { direct.pending.first { $0.key == openDirectQuestion } }
+    @State private var rejectedQuestions: Set<QuestionKey> = []
+    @State private var expiredQuestion: InputRequest?
     @State private var openQuestion: QuestionKey?
     @State private var dismissedQuestions: Set<QuestionKey> = []
     @State private var answerFocus = 0
@@ -123,7 +125,7 @@ struct DashboardView: View {
     private var pending: [InputRequest] {
         requests.filter { $0.pairId == pairID && (pair?.hasRepeatedKind != true || $0.agent == model.target?.kind) }
     }
-    private var activeQuestion: InputRequest? { requests.first { QuestionKey($0) == openQuestion } }
+    private var activeQuestion: InputRequest? { expiredQuestion ?? requests.first { QuestionKey($0) == openQuestion } }
     @State private var successGlow = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -226,6 +228,13 @@ struct DashboardView: View {
             if let openDirectQuestion, !keys.contains(openDirectQuestion) { self.openDirectQuestion = nil }
             showNextQuestion()
         }
+        .onChange(of: model.rejectedReply) { _, reply in
+            guard let reply else { return }
+            let key = QuestionKey(reply)
+            if key == openQuestion { expiredQuestion = reply }
+            rejectedQuestions.insert(key)
+            requests.removeAll { QuestionKey($0) == key }
+        }
         .onChange(of: model.collectionError) { _, _ in collectionErrorHidden = false }
         .background(DraftCloseGuard(hasDraft: hasDraft))
         .sheet(item: $directSheet) { sheet in
@@ -262,22 +271,24 @@ struct DashboardView: View {
         }
         .task {
             while !Task.isCancelled {
-                let waiting = pairs.filter { $0.members.contains { $0.status == .waiting } }
+                let snapshot = model.agents
+                let waiting = Pairs.group(snapshot).filter { $0.members.contains { $0.status == .waiting } }
                 let found = await Task.detached(priority: .utility) { waiting.flatMap { pair in
                     Pairs.requests(for: pair).filter { !pair.isAmbiguous($0.agent) }
                 } }.value
                 guard !Task.isCancelled else { return }
-                if model.collectionError == nil {
+                if model.collectionError == nil && model.agents == snapshot {
                     let live = Set(found.map(QuestionKey.init))
                     let previous = activeQuestion
-                    requests = found
-                    if let previous, !live.contains(QuestionKey(previous)),
-                       (answerComposing || model.sending), pairs.contains(where: { $0.id == previous.pairId }) {
-                        requests.append(previous)
-                    } else if let openQuestion, !live.contains(openQuestion) {
-                        recordReview[openQuestion] = nil
-                        self.openQuestion = nil
+                    rejectedQuestions.formIntersection(live)
+                    requests = found.filter { !rejectedQuestions.contains(QuestionKey($0)) }
+                    if let previous, !pairs.contains(where: { $0.id == previous.pairId }) {
+                        recordReview[QuestionKey(previous)] = nil
+                        expiredQuestion = nil
+                        openQuestion = nil
                         answerComposing = false
+                    } else if let previous, !live.contains(QuestionKey(previous)) {
+                        expiredQuestion = previous
                     }
                     dismissedQuestions.formIntersection(live)
                 }
@@ -720,6 +731,7 @@ struct DashboardView: View {
 
     private func dismissQuestion(_ request: InputRequest) {
         guard openQuestion == QuestionKey(request) else { return }
+        expiredQuestion = nil
         dismissedQuestions.insert(QuestionKey(request))
         recordReview[QuestionKey(request)] = nil
         openQuestion = nil
@@ -763,7 +775,20 @@ struct DashboardView: View {
 
     private func questionWindow(_ reply: InputRequest, pair: Pair) -> some View {
         questionFrame(pair.name, kind: reply.agent) {
-            if reply.origin == .claudeRecord {
+            if expiredQuestion != nil && !answerComposing {
+                Text("この質問には、もう回答できません。端末側で回答されたか、質問の内容が変わりました。")
+                    .foregroundStyle(DashboardTheme.warning)
+                let draft = drafts[pair.id]?[reply.id] ?? ""
+                let saved = reply.questions.enumerated().flatMap { index, question in
+                    recordDrafts[QuestionKey(reply)]?[index]?.answers(for: question) ?? []
+                }
+                let text = ([draft] + saved).filter { !$0.isEmpty }.joined(separator: "\n")
+                if !text.isEmpty {
+                    Text("書きかけの回答").font(.caption)
+                    ScrollView { Text(verbatim: text).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }
+                        .frame(maxHeight: 130)
+                }
+            } else if reply.origin == .claudeRecord {
                 recordReplyContents(reply, pair: pair)
             } else {
                 replyContents(reply, pair: pair)
@@ -776,7 +801,7 @@ struct DashboardView: View {
             ConfirmationKeys(confirm: nil, cancel: {
                 guard !model.sending, !answerComposing else { return }
                 let key = QuestionKey(reply)
-                if recordReview[key] != nil { recordReview[key] = nil }
+                if expiredQuestion == nil && recordReview[key] != nil { recordReview[key] = nil }
                 else { dismissQuestion(reply) }
             }, canCancel: { !answerComposing })
         }
@@ -943,7 +968,7 @@ struct DashboardView: View {
     }
 
     private func sendTextReply(_ binding: Binding<String>, reply: InputRequest, pair: Pair) {
-        guard !answerComposing else { return }
+        guard expiredQuestion == nil, !answerComposing else { return }
         let text = binding.wrappedValue
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         Task {

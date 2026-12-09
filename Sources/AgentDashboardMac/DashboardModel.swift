@@ -167,6 +167,7 @@ final class DashboardModel: ObservableObject {
     @Published private(set) var sendFailed = false
     @Published private(set) var sentLetters = 0
     @Published var confirmation: SendRequest?
+    @Published private(set) var rejectedReply: InputRequest?
     @Published private(set) var question: PaneQuestion?
     private var dismissedQuestions: Set<PaneQuestion.Identity> = []
     @Published private(set) var sendingKeys = false
@@ -342,6 +343,7 @@ final class DashboardModel: ObservableObject {
     func sendPairReply(_ reply: InputRequest, pair: Pair, text: String? = nil, choice: Int? = nil) async -> Bool {
         guard !sending, !sendingKeys, !composing, confirmation == nil, collectionError == nil,
               reply.pairId == pair.id, pair.agent(reply.agent) != nil else { return false }
+        rejectedReply = nil
         if let choice, let current = pairChoice(reply, pair: pair) {
             let before = sentLetters
             await answerQuestion(current, choice: choice, pairReply: reply)
@@ -360,6 +362,7 @@ final class DashboardModel: ObservableObject {
             sendFeedback = "回答を送りました"
             return true
         } catch {
+            rejectStaleReply(reply, error: error)
             showSendFailure(error)
             return false
         }
@@ -377,6 +380,7 @@ final class DashboardModel: ObservableObject {
                   !values.isEmpty && (question.multiSelect || values.count == 1)
                       && values.allSatisfy { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
               }) else { return false }
+        rejectedReply = nil
         sending = true
         clearFeedback()
         defer { sending = false }
@@ -388,6 +392,7 @@ final class DashboardModel: ObservableObject {
             sendFeedback = "回答を送りました"
             return true
         } catch {
+            rejectStaleReply(reply, error: error)
             showSendFailure(error)
             return false
         }
@@ -472,10 +477,21 @@ final class DashboardModel: ObservableObject {
             sendFeedback = "回答を送りました"
             refreshPreview(request)
         } catch SendCheckError.changedQuestion {
+            rejectedReply = pairReply
             sendFailed = true
             sendFeedback = "質問または選択位置が変わったため、送信を止めました。"
         } catch {
+            if let pairReply { rejectStaleReply(pairReply, error: error) }
             showSendFailure(error)
+        }
+    }
+
+    private func rejectStaleReply(_ reply: InputRequest, error: Error) {
+        switch error {
+        case PairActions.Failure.requestNoLongerPending, PairActions.Failure.pairNotFound,
+             PairActions.Failure.agentNotFound, SendCheckError.missingDestination:
+            rejectedReply = reply
+        default: break
         }
     }
 
