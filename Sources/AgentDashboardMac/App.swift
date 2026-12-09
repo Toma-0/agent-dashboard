@@ -46,6 +46,7 @@ struct DashboardView: View {
     @State private var focusRequest = 0
     @State private var pairID: String?
     @State private var threads: [PairMessage] = []
+    @State private var paneThreads: [String: [PairMessage]] = [:]
     @State private var requests: [InputRequest] = []
     @State private var loadedPairID: String?
     @State private var drafts: [String: [String: String]] = [:]
@@ -73,7 +74,9 @@ struct DashboardView: View {
 
     private var pairs: [Pair] { Pairs.group(model.agents) }
     private var pair: Pair? { pairs.first { $0.id == pairID } }
-    private var pending: [InputRequest] { requests.filter { $0.pairId == pairID } }
+    private var pending: [InputRequest] {
+        requests.filter { $0.pairId == pairID && (pair?.hasRepeatedKind != true || $0.agent == model.target?.kind) }
+    }
     private var activeQuestion: InputRequest? { requests.first { QuestionKey($0) == openQuestion } }
     @State private var successGlow = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -94,7 +97,7 @@ struct DashboardView: View {
                     }
                     if !model.composing && !pending.isEmpty {
                         pendingQuestions(pair)
-                    } else if !model.composing && loadedPairID == pair.id && pair.members.contains(where: { $0.status == .waiting }) {
+                    } else if !model.composing && loadedPairID == pair.id && waitingWithoutQuestion(in: pair) {
                         Text("表示できる質問がありません。元のペインで確認してください。")
                             .foregroundStyle(DashboardTheme.muted)
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -170,9 +173,17 @@ struct DashboardView: View {
         .task(id: pairID) {
             guard let id = pairID else { return }
             while !Task.isCancelled, let snapshot = pairs.first(where: { $0.id == id }) {
-                let result = await Task.detached(priority: .utility) { Pairs.messages(for: snapshot) }.value
+                let (combined, perPane) = await Task.detached(priority: .utility) { () -> ([PairMessage], [String: [PairMessage]]) in
+                    guard snapshot.hasRepeatedKind else { return (Pairs.messages(for: snapshot), [:]) }
+                    var messages: [String: [PairMessage]] = [:]
+                    for pane in snapshot.members {
+                        if let single = Pairs.group([pane]).first { messages[pane.id] = Pairs.messages(for: single) }
+                    }
+                    return ([], messages)
+                }.value
                 guard !Task.isCancelled, pairID == id else { return }
-                threads = result
+                threads = combined
+                paneThreads = perPane
                 loadedPairID = id
                 try? await Task.sleep(for: .seconds(2))
             }
@@ -180,7 +191,9 @@ struct DashboardView: View {
         .task {
             while !Task.isCancelled {
                 let waiting = pairs.filter { $0.members.contains { $0.status == .waiting } }
-                let found = await Task.detached(priority: .utility) { waiting.flatMap(Pairs.requests(for:)) }.value
+                let found = await Task.detached(priority: .utility) { waiting.flatMap { pair in
+                    Pairs.requests(for: pair).filter { !pair.isAmbiguous($0.agent) }
+                } }.value
                 guard !Task.isCancelled else { return }
                 if model.collectionError == nil {
                     let live = Set(found.map(QuestionKey.init))
@@ -254,7 +267,7 @@ struct DashboardView: View {
         guard next?.id != pairID else { return }
         if let pairID { drafts[pairID, default: [:]]["regular"] = model.draft }
         pairID = next?.id
-        model.selection = next.flatMap { $0.agent(.claude) ?? $0.agent(.codex) }?.id
+        model.selection = next.flatMap { $0.hasRepeatedKind ? nil : ($0.agent(.claude) ?? $0.agent(.codex)) }?.id
         model.draft = next.flatMap { drafts[$0.id]?.removeValue(forKey: "regular") } ?? ""
         model.clearFeedback()
     }
@@ -507,35 +520,52 @@ struct DashboardView: View {
                 Button("画面の末尾") { showingScreen = true }
                     .buttonStyle(DashboardButtonStyle(primary: false))
             }
-            HStack(alignment: .top, spacing: 10) {
-                ForEach([AgentKind.claude, .codex], id: \.self) { kind in
-                    let panes = pair.members.filter { $0.kind == kind }
-                    let agent = pair.agent(kind)
-                    PairMemberCard(kind: kind, status: agent?.status,
-                                   selected: agent != nil && agent?.id == model.selection,
-                                   selectable: agent != nil && !model.sending && !model.composing && !model.sendingKeys,
-                                   context: agent?.ctx, fiveHour: agent?.fiveHour, sevenDay: agent?.sevenDay,
-                                   progress: agent?.taskProgress) {
-                        model.selection = agent?.id
-                        focusComposer()
-                    } history: {
-                        if !panes.isEmpty { MemberHistoryButton(kind: kind, panes: panes, path: agent?.historyPath) }
-                    } activity: {
-                        if let task = agent?.task { Text(task).font(.callout) }
-                        if agent == nil {
-                            Text(panes.isEmpty ? "端末なし" : "同じ種類の端末が複数あります")
-                                .foregroundStyle(DashboardTheme.muted)
+            if pair.hasRepeatedKind {
+                GeometryReader { geometry in
+                    let width = max(260, (geometry.size.width - 10 * CGFloat(pair.members.count - 1)) / CGFloat(pair.members.count))
+                    ScrollView(.horizontal) {
+                        HStack(alignment: .top, spacing: 10) {
+                            ForEach(pair.members) { pane in
+                                VStack(spacing: 7) {
+                                    paneCard(pane.kind, pane: pane, name: paneLabel(pane))
+                                    conversationColumn(pane.kind, messages: loadedPairID == pair.id ? paneThreads[pane.id] ?? [] : [],
+                                                       emptyText: "表示できる会話はありません", openImage: nil)
+                                }
+                                .frame(width: width, height: geometry.size.height)
+                            }
                         }
                     }
                 }
-            }
-            if loadedPairID == pair.id {
-                conversationColumns(messages: threads, emptyText: "表示できる会話はありません")
-                    .id(pair.id)
             } else {
-                ProgressView("会話を読み込み中…")
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                HStack(alignment: .top, spacing: 10) {
+                    ForEach([AgentKind.claude, .codex], id: \.self) { kind in
+                        paneCard(kind, pane: pair.agent(kind), name: nil)
+                    }
+                }
+                if loadedPairID == pair.id {
+                    conversationColumns(messages: threads, emptyText: "表示できる会話はありません")
+                        .id(pair.id)
+                } else {
+                    ProgressView("会話を読み込み中…")
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
             }
+        }
+    }
+
+    private func paneCard(_ kind: AgentKind, pane: Agent?, name: String?) -> some View {
+        PairMemberCard(kind: kind, name: name, status: pane?.status,
+                       selected: pane != nil && pane?.id == model.selection,
+                       selectable: pane != nil && !model.sending && !model.composing && !model.sendingKeys,
+                       context: pane?.ctx, fiveHour: pane?.fiveHour, sevenDay: pane?.sevenDay,
+                       progress: pane?.taskProgress) {
+            model.selection = pane?.id
+            focusComposer()
+        } history: {
+            if let pane { MemberHistoryButton(kind: kind, path: pane.historyPath) }
+        } activity: {
+            if let task = pane?.task { Text(task).font(.callout) }
+            if pane == nil { Text("端末なし").foregroundStyle(DashboardTheme.muted) }
         }
     }
 
@@ -555,11 +585,18 @@ struct DashboardView: View {
             WorkspacePreview(title: pair?.name, agents: pair?.members ?? [], selection: model.selection,
                              preview: model.preview(for:)) { id in
                 guard !model.sending, !model.composing, let pair,
-                      let agent = pair.members.first(where: { $0.id == id }),
-                      pair.agent(agent.kind)?.id == id else { return }
+                      !model.sendingKeys, pair.members.contains(where: { $0.id == id }) else { return }
                 model.selection = id
             } updateLineCount: { model.requestedTailLines = $0 }
         }
+    }
+
+    private func waitingWithoutQuestion(in pair: Pair) -> Bool {
+        if pair.hasRepeatedKind {
+            guard let pane = model.target, !pair.isAmbiguous(pane.kind) else { return false }
+            return pane.status == .waiting
+        }
+        return pair.members.contains { $0.status == .waiting }
     }
 
     private func showNextQuestion() {
@@ -820,7 +857,7 @@ struct DashboardView: View {
         let directPair = direct.selectedPair
         let isDirect = directPair != nil
         let member = direct.member(direct.selectedAgent)
-        let target = model.target.flatMap { pair?.agent($0.kind)?.id == $0.id ? $0 : nil }
+        let target = model.target.flatMap { pane in pair?.members.contains(where: { $0.id == pane.id }) == true ? pane : nil }
         let draft = isDirect ? $direct.draft : $model.draft
         let composing = isDirect ? $direct.composing : $model.composing
         let empty = draft.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -844,7 +881,8 @@ struct DashboardView: View {
             HStack(spacing: 7) {
                 if let name = directPair?.name ?? target.map(workspaceName),
                    let kind = isDirect ? member?.target.agent : target?.kind {
-                    Label("\(name) / \(kindName(kind))", systemImage: "paperplane")
+                    let pane = pair?.hasRepeatedKind == true ? target.map { " / " + paneLabel($0) } ?? "" : ""
+                    Label("\(name) / \(kindName(kind))\(pane)", systemImage: "paperplane")
                         .font(.subheadline.weight(.semibold)).foregroundStyle(accent).lineLimit(1)
                 } else {
                     Text("送信先を選んでください").foregroundStyle(.secondary)
@@ -923,7 +961,7 @@ struct DashboardView: View {
             caution = key == .escape ? "実行中の作業が中断される場合があります。" : nil
         }
         let agent = request.agent
-        let destination = "\(workspaceName(agent)) / \(kindName(agent.kind)) / \(agent.surfaceTitle.isEmpty ? agent.surfaceRef : agent.surfaceTitle)"
+        let destination = "\(workspaceName(agent)) / \(kindName(agent.kind)) / \(paneLabel(agent))"
         return confirmationPanel(title: title, destination: destination, text: text, caution: caution,
                                  force: request.force, cancel: { model.confirmation = nil }) {
             Task { await model.confirm(request) }
@@ -1209,4 +1247,13 @@ struct UsageMeter: View {
         .accessibilityLabel(label)
         .accessibilityValue(percent.map { $0.formatted(.percent.scale(1)) } ?? "不明")
     }
+}
+
+private extension Pair {
+    var hasRepeatedKind: Bool { isAmbiguous(.claude) || isAmbiguous(.codex) }
+}
+
+func paneLabel(_ agent: Agent) -> String {
+    agent.surfaceTitle.isEmpty || agent.surfaceTitle == agent.surfaceRef
+        ? agent.surfaceRef : "\(agent.surfaceTitle) · \(agent.surfaceRef)"
 }

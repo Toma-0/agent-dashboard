@@ -54,6 +54,7 @@ struct SendRequest: Identifiable, Sendable {
 
     func matches(_ candidate: Agent) -> Bool {
         candidate.surfaceRef == agent.surfaceRef
+            && candidate.surfaceId == agent.surfaceId
             && candidate.workspaceRef == agent.workspaceRef
             && candidate.workspaceId == agent.workspaceId
             && candidate.paneRef == agent.paneRef

@@ -45,7 +45,8 @@ struct WorkspacePreview: View {
                     ScrollView(.horizontal) {
                         HStack(spacing: spacing) {
                             ForEach(agents) { agent in
-                                PanePreview(agent: agent, selected: agent.id == selection, refreshedSections: preview(agent)) { select(agent.id) }
+                                PanePreview(agent: agent, showPaneID: agents.filter { $0.kind == agent.kind }.count > 1,
+                                            selected: agent.id == selection, refreshedSections: preview(agent)) { select(agent.id) }
                                     .id(PaneIdentity(agent))
                                     .frame(width: width, height: geometry.size.height)
                             }
@@ -79,6 +80,7 @@ private struct PaneIdentity: Hashable {
 
 private struct PanePreview: View {
     let agent: Agent
+    let showPaneID: Bool
     let selected: Bool
     let refreshedSections: ScreenSections?
     let select: () -> Void
@@ -125,6 +127,7 @@ private struct PanePreview: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("\(kindName(agent.kind)) / \(titleDetail) の画面を選ぶ")
                 .accessibilityValue(frameState.label)
                 .help(titleDetail)
                 if agent.kind != .watcher {
@@ -297,7 +300,7 @@ private struct PanePreview: View {
     }
 
     private var titleDetail: String {
-        let name = agent.surfaceTitle.isEmpty ? agent.surfaceRef : agent.surfaceTitle
+        let name = showPaneID ? paneLabel(agent) : (agent.surfaceTitle.isEmpty ? agent.surfaceRef : agent.surfaceTitle)
         let notes = watchNotes(agent)
         return notes.isEmpty ? name : "\(notes) / \(name)"
     }

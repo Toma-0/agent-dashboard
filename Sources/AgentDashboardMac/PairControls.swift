@@ -136,6 +136,7 @@ struct TaskProgressRing: View {
 /// 選択と管理操作は親に渡し、履歴は押した人の分だけを開く。
 struct PairMemberCard<History: View, Activity: View>: View {
     let kind: AgentKind
+    var name: String? = nil
     let status: AgentStatus?
     let selected: Bool
     let selectable: Bool
@@ -153,14 +154,17 @@ struct PairMemberCard<History: View, Activity: View>: View {
                 Button(action: select) {
                     HStack {
                         if let status { PaneCat(kind: kind, status: status) }
-                        Text(kindName(kind)).font(.headline)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(kindName(kind)).font(.headline)
+                            if let name { Text(name).font(.caption).lineLimit(1).truncationMode(.middle).help(name) }
+                        }
                         if let status { AgentStatusLabel(kind: kind, state: status) }
                         if selected { Image(systemName: "checkmark.circle.fill") }
                         Spacer()
                     }.contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("\(kindName(kind)) を宛先に選ぶ")
+                .accessibilityLabel("\(kindName(kind))\(name.map { " / " + $0 } ?? "") を宛先に選ぶ")
                 .accessibilityAddTraits(selected ? .isSelected : [])
                 .disabled(!selectable)
                 history()
