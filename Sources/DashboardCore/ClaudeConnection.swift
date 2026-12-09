@@ -119,12 +119,19 @@ public final class ClaudeConnection: AgentConnection, @unchecked Sendable {
         try proc.write(["type": "user", "message": ["role": "user", "content": content], "parent_tool_use_id": NSNull()])
     }
 
-    public func answer(requestId: String, generation: Int, answers: [String: String]) throws {
+    public func answer(requestId: String, generation: Int, answers: [String: [String]]) throws {
         let entry = try reserve(requestId: requestId, generation: generation, allow: true) {
-            if case .question = $0 { return true } else { return false }
+            // 1つだけ選ぶ質問の答えは1つ
+            guard case .question(let questions) = $0 else { return false }
+            return questions.allSatisfy { q in q.multiSelect || answers[q.text].map { $0.count == 1 } ?? true }
         }
+        // 複数選べる質問は選んだ名前の配列、ほかは名前1つで渡す
+        var multiSelect: Set<String> = []
+        if case .question(let questions) = entry.kind { multiSelect = Set(questions.filter(\.multiSelect).map(\.text)) }
         var updated = entry.input
-        updated["answers"] = answers
+        updated["answers"] = Dictionary(uniqueKeysWithValues: answers.map { text, values -> (String, Any) in
+            (text, multiSelect.contains(text) ? values : values[0])
+        })
         try respond(requestId: requestId, ["behavior": "allow", "updatedInput": updated])
     }
 

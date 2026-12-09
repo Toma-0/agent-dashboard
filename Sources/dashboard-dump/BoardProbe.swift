@@ -229,8 +229,8 @@ func boardMockProbe(mockClaude: String, mockCodex: String) async {
         let bad = ["\(now + 5)-6.json", "\(now + 6)-7.json", "\(now + 7)-8.json", "\(now + 8)-9.json", "\(now + 9)-10.json"]
         check(await until(5) { Set(names("failed")).isSuperset(of: bad) && names(nil).isEmpty },
               "役の名前でない・知らない頼み・JSON でない・題が空・番号が数でないものは board/failed/ に移す")
-        let delivered = await toCodex().count
-        check(delivered == 2, "Codex に届いた作業表の文は2つだけ（\(delivered)）")
+        let deliveredCount = await toCodex().count
+        check(deliveredCount == 2, "Codex に届いた作業表の文は2つだけ（\(deliveredCount)）")
         check(items().count == 1, "形の違う頼みでは表を変えない")
 
         // 閉じているあいだは片づけない

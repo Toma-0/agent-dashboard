@@ -16,8 +16,8 @@ public protocol AgentConnection: AnyObject {
     /// 書き始めてから確かめられなかった・返事が無いまま切れた・期限切れ・受け付けか分からない返事 → noReply
     /// （届いたか分からない。同じ文を自動で送り直さない）
     func sendConfirmed(_ text: String) throws
-    /// 選択肢の質問に答える。answers は「質問の文 → 答え」
-    func answer(requestId: String, generation: Int, answers: [String: String]) throws
+    /// 選択肢の質問に答える。answers は「質問の文 → 答え」（複数選べる質問は複数）
+    func answer(requestId: String, generation: Int, answers: [String: [String]]) throws
     /// 「実行してよいか」に答える
     func decide(requestId: String, generation: Int, allow: Bool) throws
     func interrupt() throws

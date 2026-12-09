@@ -478,20 +478,17 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         guard case .question(let questions) = request.kind else { throw PairHubError.invalidAnswer }
         // 番号 → 質問の文に戻す。正しく戻せない形は答えない（182番 必須3）
         // - 同じ文の質問が2つあると、文を鍵にした答えが上書きされる
-        // - 複数選べる質問は、Claude への渡し方をまだ確かめていない
         guard Set(questions.map(\.text)).count == questions.count else {
             throw PairHubError.failed("同じ文の質問が2つあるので、ここからは答えられません")
         }
-        guard !questions.contains(where: \.multiSelect) else {
-            throw PairHubError.failed("複数選べる質問には、まだ答えられません")
-        }
         guard Set(answers.keys) == Set(questions.indices.map(String.init)) else { throw PairHubError.invalidAnswer }
-        var byText: [String: String] = [:]
+        var byText: [String: [String]] = [:]
         for (index, q) in questions.enumerated() {
             let chosen = answers[String(index)] ?? []
-            // 出した選択肢のどれか1つだけ
-            guard chosen.count == 1, q.options.contains(chosen[0]) else { throw PairHubError.invalidAnswer }
-            byText[q.text] = chosen[0]
+            // 出した選択肢のどれか1つだけ。複数選べる質問は、出した選択肢から1つ以上（同じものを2回選ばない）
+            guard q.multiSelect ? (!chosen.isEmpty && Set(chosen).count == chosen.count) : chosen.count == 1,
+                  chosen.allSatisfy(q.options.contains) else { throw PairHubError.invalidAnswer }
+            byText[q.text] = chosen
         }
         let generation = key.target.generation, requestId = key.requestId
         try await Self.run { try connection.answer(requestId: requestId, generation: generation, answers: byText) }

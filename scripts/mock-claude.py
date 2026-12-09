@@ -77,11 +77,17 @@ if sc == "pair":
                 {"type": "tool_use", "id": "t2", "name": "Read", "input": {"file_path": "/tmp/x.txt"}},
                 {"type": "tool_use", "id": "t3", "name": "AskUserQuestion", "input": {"questions": []}}]}})
             result()
-        elif "askmulti" in m["message"]["content"] or "askdup" in m["message"]["content"]:
+        elif "askmulti" in m["message"]["content"]:
+            # 複数選べる質問: 届いた答え（選んだ名前の配列）をそのまま発言にする
             n += 1
-            multi = "askmulti" in m["message"]["content"]
-            qs = [{"question": "好きな色は？", "header": "色", "multiSelect": multi, "options": [{"label": "青"}, {"label": "水色"}]}]
-            if not multi: qs = qs * 2
+            request(f"q{n}", "AskUserQuestion", {"questions": [{"question": "好きな色は？", "header": "色", "multiSelect": True,
+                                                              "options": [{"label": "青"}, {"label": "水色"}]}]})
+            r = readline()
+            ans = (r or {}).get("response", {}).get("response", {}).get("updatedInput", {}).get("answers")
+            emit(text("answer=" + json.dumps(ans, ensure_ascii=False))); result()
+        elif "askdup" in m["message"]["content"]:
+            n += 1
+            qs = [{"question": "好きな色は？", "header": "色", "multiSelect": False, "options": [{"label": "青"}, {"label": "水色"}]}] * 2
             # 答えを待たない（アプリが断ることだけを試す。開き直すと消える）
             request(f"q{n}", "AskUserQuestion", {"questions": qs})
         elif "ask" in m["message"]["content"]:

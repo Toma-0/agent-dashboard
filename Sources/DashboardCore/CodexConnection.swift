@@ -218,17 +218,17 @@ public final class CodexConnection: AgentConnection, @unchecked Sendable {
     }
 
     /// 選択肢の質問に答える。answers は「質問の文 → 選んだ選択肢」。全問に、その質問の選択肢から1つずつ答える（175番 必須5）
-    public func answer(requestId: String, generation: Int, answers: [String: String]) throws {
+    public func answer(requestId: String, generation: Int, answers: [String: [String]]) throws {
         let entry = try reserve(requestId: requestId, generation: generation, allow: true, matches: {
             if case .question = $0 { return true } else { return false }
         }, check: { entry in
             guard Set(answers.keys) == Set(entry.questions.map(\.text)) else { throw ConnectionError.wrongAnswerKind }
             for q in entry.questions {
-                guard let a = answers[q.text], q.options.contains(a) else { throw ConnectionError.wrongAnswerKind }
+                guard let a = answers[q.text], a.count == 1, q.options.contains(a[0]) else { throw ConnectionError.wrongAnswerKind }
             }
         })
         var byId: [String: Any] = [:]
-        for q in entry.questions { byId[q.id] = ["answers": [answers[q.text]!]] }
+        for q in entry.questions { byId[q.id] = ["answers": answers[q.text]!] }
         try respond(requestId: requestId, rawId: entry.rawId, ["result": ["answers": byId]])
     }
 

@@ -512,7 +512,7 @@ if let index = CommandLine.arguments.firstIndex(of: "--claude-probe"), index + 1
         if case .request(let r)? = await log1.wait(from: mark, timeout: 120, isRequest), case .question(let qs) = r.kind {
             check(qs.count == 1 && qs[0].options.contains("青"), "1問・「青」がある（options=\(qs.map { $0.options.count })）")
             try c1.answer(requestId: r.id, generation: r.generation,
-                          answers: Dictionary(qs.map { ($0.text, "青") }, uniquingKeysWith: { a, _ in a }))
+                          answers: Dictionary(qs.map { ($0.text, ["青"]) }, uniquingKeysWith: { a, _ in a }))
         } else { check(false, "質問が届かなかった") }
         check(await log1.wait(from: mark, timeout: 120, isTurnEnd) != nil, "答えの終わりが来た")
         check(log1.texts(from: mark).joined().contains("青"), "答えに「青」が入っている")
@@ -1208,14 +1208,26 @@ if CommandLine.arguments.contains("--hub-mock-probe"), let index = CommandLine.a
         check(await until(5) { outboxJSON().isEmpty }, "outbox が空になった（開き直したあと）")
         check(await hub2.snapshot().sourceErrors[.direct] == nil, "開き直すと取り次ぎの警告が消える")
 
+        print("== 直接の組: 複数選べる質問に、選んだ名前の配列で答える")
+        let mt = await member(hub2, .claude)!.target
+        try await hub2.send("askmulti", to: mt)
+        check(await until(10) { await member(hub2, .claude)?.pending.isEmpty == false }, "複数選べる質問が出た")
+        if let mq = await member(hub2, .claude)?.pending.last {
+            await expectHub("同じ選択肢を2回", .invalidAnswer) { try await hub2.answer(mq.key, answers: ["0": ["青", "青"]]) }
+            await expectHub("選択肢にない答えが混ざる", .invalidAnswer) { try await hub2.answer(mq.key, answers: ["0": ["青", "赤"]]) }
+            await expectHub("何も選ばない", .invalidAnswer) { try await hub2.answer(mq.key, answers: ["0": []]) }
+            try await hub2.answer(mq.key, answers: ["0": ["青", "水色"]])
+            check(await until(10) { await texts(hub2, pairId).contains(#"answer={"好きな色は？": ["青", "水色"]}"#) }, "Claude に選んだ2つが配列で届いた")
+            check(await member(hub2, .claude)?.pending.isEmpty == true, "複数選べる質問は片づいた")
+        }
+
         print("== 直接の組: 正しく戻せない質問には答えない（182番 必須3）")
-        for (word, label, message) in [("askmulti", "複数選べる質問", "複数選べる質問には、まだ答えられません"),
-                                       ("askdup", "同じ文の質問が2つ", "同じ文の質問が2つあるので、ここからは答えられません")] {
+        for (word, label, message) in [("askdup", "同じ文の質問が2つ", "同じ文の質問が2つあるので、ここからは答えられません")] {
             let ct = await member(hub2, .claude)!.target
             try await hub2.send(word, to: ct)
             check(await until(10) { await member(hub2, .claude)?.pending.isEmpty == false }, "\(label)が出た")
             if let mq = await member(hub2, .claude)?.pending.last {
-                let ans: [String: [String]] = word == "askdup" ? ["0": ["青"], "1": ["青"]] : ["0": ["青"]]
+                let ans: [String: [String]] = ["0": ["青"], "1": ["青"]]
                 await expectHub(label, .failed(message)) { try await hub2.answer(mq.key, answers: ans) }
             }
             try await hub2.openDirectPair(pairId)   // 答えない質問を片づける（開き直すと消える）
@@ -1618,12 +1630,12 @@ if let index = CommandLine.arguments.firstIndex(of: "--codex-mock-probe"), index
         if let r = await request(log), case .question(let qs) = r.kind {
             check(qs.count == 2 && qs[0].options == ["青", "水色"] && qs[1].options == ["大", "小"], "2問・選択肢2つずつ")
             let before = runningCount(log)
-            expectThrow("知らない質問の文", .wrongAnswerKind) { try c.answer(requestId: r.id, generation: r.generation, answers: [qs[0].text: "青", qs[1].text: "大", "ちがう文": "青"]) }
-            expectThrow("1問だけ", .wrongAnswerKind) { try c.answer(requestId: r.id, generation: r.generation, answers: [qs[0].text: "青"]) }
+            expectThrow("知らない質問の文", .wrongAnswerKind) { try c.answer(requestId: r.id, generation: r.generation, answers: [qs[0].text: ["青"], qs[1].text: ["大"], "ちがう文": ["青"]]) }
+            expectThrow("1問だけ", .wrongAnswerKind) { try c.answer(requestId: r.id, generation: r.generation, answers: [qs[0].text: ["青"]]) }
             expectThrow("空", .wrongAnswerKind) { try c.answer(requestId: r.id, generation: r.generation, answers: [:]) }
-            expectThrow("選択肢にない", .wrongAnswerKind) { try c.answer(requestId: r.id, generation: r.generation, answers: [qs[0].text: "赤", qs[1].text: "大"]) }
+            expectThrow("選択肢にない", .wrongAnswerKind) { try c.answer(requestId: r.id, generation: r.generation, answers: [qs[0].text: ["赤"], qs[1].text: ["大"]]) }
             check(runningCount(log) == before, "断った答えでは状態を running にしない")
-            try c.answer(requestId: r.id, generation: r.generation, answers: [qs[0].text: "青", qs[1].text: "大"])
+            try c.answer(requestId: r.id, generation: r.generation, answers: [qs[0].text: ["青"], qs[1].text: ["大"]])
             _ = await log.wait(from: 0, timeout: 10, isTurnEnd)
             check(log.texts(from: 0) == [#"got={"answers": {"q1": {"answers": ["青"]}, "q2": {"answers": ["大"]}}}"#], "断ったあとに選び直せて、質問の ID で1回だけ届いた（\(log.texts(from: 0))）")
         } else { check(false, "質問が届かなかった") }
@@ -2028,7 +2040,7 @@ if let index = CommandLine.arguments.firstIndex(of: "--codex-probe"), index + 1 
             check(qs.contains { $0.options.contains("青") }, "「青」の選択肢がある（questions=\(qs.count) options=\(qs.map { $0.options.count })）")
             // 質問ごとに、その質問の選択肢から選ぶ（「青」があれば青、なければ最初のもの）
             try c1.answer(requestId: r.id, generation: r.generation,
-                          answers: Dictionary(qs.map { q in (q.text, q.options.contains("青") ? "青" : q.options[0]) }, uniquingKeysWith: { a, _ in a }))
+                          answers: Dictionary(qs.map { q in (q.text, [q.options.contains("青") ? "青" : q.options[0]]) }, uniquingKeysWith: { a, _ in a }))
         } else { check(false, "質問が届かなかった") }
         check(await log1.wait(from: mark, timeout: 120, isTurnEnd) != nil, "答えの終わりが来た")
         check(log1.texts(from: mark).joined().contains("青"), "答えに「青」が入っている")
