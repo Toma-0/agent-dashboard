@@ -17,6 +17,7 @@ public actor DirectSource: ManagedPairSource {
         /// ふりの Codex は、組のフォルダ名で場面を選ぶ（名前が pair のフォルダを使う）
         /// 本物の Claude にだけ、notify.sh・set-task.sh を許可なしで動かせる指定を足す（201番。くろが本物で確かめた形。
         /// dashboard-dump の --relay-real-probe にも同じ文字列がある。変えるときは2か所を合わせる）
+        /// 台本を家の絶対パスで書いた形は ~/ の指定では通らず、許可を求められた（288番、本物で確かめた）ので、その形も足す
         /// 2人には起動時に、相方への送り方（partnerInstructions）を渡す。Claude は --append-system-prompt、Codex は developerInstructions
         public static var live: Factory {
             let env = ProcessInfo.processInfo.environment
@@ -26,6 +27,8 @@ public actor DirectSource: ManagedPairSource {
                 claude: { ClaudeConnection(executable: mockClaude,
                                            extraArgs: mockClaude == nil ? ["--allowedTools", "Bash(bash ~/.claude/cmux/scripts/notify.sh:*)",
                                                                            "Bash(bash ~/.claude/cmux/scripts/set-task.sh:*)",
+                                                                           "Bash(bash \(NSHomeDirectory())/.claude/cmux/scripts/notify.sh:*)",
+                                                                           "Bash(bash \(NSHomeDirectory())/.claude/cmux/scripts/set-task.sh:*)",
                                                                            "--append-system-prompt", DirectSource.partnerInstructions(for: .claude)]
                                                                         : ["--scenario", "pair"],
                                            environment: $0) },
@@ -87,6 +90,7 @@ public actor DirectSource: ManagedPairSource {
         - 相方に送ったあと、返事を同じ番の中で待ち続けない（sleep で待つなど）。自分の番を終えれば、相方の返事は新しい入力として届く。
         - やっている作業の一言: `bash ~/.claude/cmux/scripts/set-task.sh \(kind.rawValue) "<一言>" [済んだ数/全体]`
         - この2つの台本は、ほかの命令（`; echo` や `&&` など）をつなげずに、単独で実行する。つなげると許可を求める画面が出る。終了コードは道具の結果で分かる。
+        - notify.sh・set-task.sh は隔離のままで動く。上の権限（require_escalated など、隔離の外で動かす求め）は求めない。
         - 「[状況]」で始まる文は、アプリからのお知らせ（例: 相方が待機中になった）。返事も notify.sh も要らない。必要なら作業の進め方に生かす。
         """
     }

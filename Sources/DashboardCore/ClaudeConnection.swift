@@ -260,10 +260,14 @@ public final class ClaudeConnection: AgentConnection, @unchecked Sendable {
             }
             allowable = false
         } else {
-            let command = input["command"] as? String
+            // Read は読む場所（file_path）を、画面に出る command に入れる（288番。場所が見えないまま許可を押せないように）
+            let command = input[tool == "Read" ? "file_path" : "command"] as? String
             kind = .permission(tool: tool, command: command, cwd: nil, detail: input["description"] as? String)
-            // 試して確かめた形（Bash で、中身が命令と説明だけ）だけ許可できる。ほかは拒否だけ
-            allowable = tool == "Bash" && command != nil && Set(input.keys).isSubset(of: Self.allowableBashKeys)
+            // 試して確かめた形だけ許可できる。ほかは拒否だけ
+            // - Bash で、中身が命令と説明だけ
+            // - Read で、中身が読む場所だけ（288番。offset・limit などが付いたものは拒否だけ）
+            allowable = command != nil && (tool == "Bash" && Set(input.keys).isSubset(of: Self.allowableBashKeys)
+                                           || tool == "Read" && Set(input.keys) == ["file_path"])
         }
         pending[id] = Pending(kind: kind, input: input, allowable: allowable)
         continuation.yield(.request(ConnectionRequest(id: id, generation: generation, kind: kind, allowable: allowable)))

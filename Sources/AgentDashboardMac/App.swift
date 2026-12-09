@@ -7,6 +7,42 @@ private let accent = DashboardTheme.blue
 struct AgentDashboardMacApp: App {
     @NSApplicationDelegateAdaptor(DashboardQuitDelegate.self) private var quitDelegate
 
+    private static let instance: SingleInstance = {
+        do {
+            switch try SingleInstance.acquire() {
+            case .acquired(let instance):
+                return instance
+            case .heldByOther(let pid):
+                if let pid, pid > 0, let owner = NSRunningApplication(processIdentifier: pid),
+                   owner.executableURL?.lastPathComponent == Bundle.main.executableURL?.lastPathComponent {
+                    NSApplication.shared.yieldActivation(to: owner)
+                    owner.unhide()
+                    owner.activate(options: [.activateAllWindows])
+                    if let url = owner.bundleURL, url.pathExtension == "app" {
+                        let configuration = NSWorkspace.OpenConfiguration()
+                        configuration.createsNewApplicationInstance = false
+                        configuration.activates = true
+                        NSWorkspace.shared.openApplication(at: url, configuration: configuration) { _, _ in
+                            exit(EXIT_SUCCESS)
+                        }
+                        RunLoop.main.run(until: Date().addingTimeInterval(2))
+                    }
+                }
+                exit(EXIT_SUCCESS)
+            }
+        } catch {
+            let alert = NSAlert()
+            alert.messageText = "Agent Dashboard を起動できませんでした"
+            alert.informativeText = "使用権を取得できませんでした。\n\(error)"
+            alert.runModal()
+            exit(EXIT_FAILURE)
+        }
+    }()
+
+    init() {
+        _ = Self.instance
+    }
+
     var body: some Scene {
         Window("Agent Dashboard", id: "dashboard") {
             DashboardView()

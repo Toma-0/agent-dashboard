@@ -1952,7 +1952,9 @@ if let index = CommandLine.arguments.firstIndex(of: "--relay-real-probe"), index
             : ClaudeConnection(extraArgs: ["--setting-sources", "local", "--strict-mcp-config", "--tools", "Bash",
                                            "--permission-mode", "manual", "--model", "haiku",
                                            "--allowedTools", "Bash(bash ~/.claude/cmux/scripts/notify.sh:*)",
-                                           "Bash(bash ~/.claude/cmux/scripts/set-task.sh:*)"], environment: env)
+                                           "Bash(bash ~/.claude/cmux/scripts/set-task.sh:*)",
+                                           "Bash(bash \(NSHomeDirectory())/.claude/cmux/scripts/notify.sh:*)",
+                                           "Bash(bash \(NSHomeDirectory())/.claude/cmux/scripts/set-task.sh:*)"], environment: env)
         let log = attach(c)
         var requests: [String] = []
         do {
@@ -2037,7 +2039,9 @@ if let index = CommandLine.arguments.firstIndex(of: "--image-real-probe") {
         claude: { ClaudeConnection(extraArgs: ["--setting-sources", "local", "--strict-mcp-config", "--tools", "Bash",
                                                "--permission-mode", "manual", "--model", "haiku",
                                                "--allowedTools", "Bash(bash ~/.claude/cmux/scripts/notify.sh:*)",
-                                               "Bash(bash ~/.claude/cmux/scripts/set-task.sh:*)"], environment: $0) },
+                                               "Bash(bash ~/.claude/cmux/scripts/set-task.sh:*)",
+                                               "Bash(bash \(NSHomeDirectory())/.claude/cmux/scripts/notify.sh:*)",
+                                               "Bash(bash \(NSHomeDirectory())/.claude/cmux/scripts/set-task.sh:*)"], environment: $0) },
         codex: { CodexConnection(environment: $0) })
     let hub = PairHub(sources: [DirectSource(store: PairStore(url: storeDir.appendingPathComponent("direct-pairs.json")), factory: factory)])
     func pair(_ id: String) async -> PairState? { await hub.snapshot().pairs.first { $0.id == id } }
