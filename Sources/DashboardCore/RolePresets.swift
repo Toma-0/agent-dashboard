@@ -6,7 +6,7 @@ public struct RoleDefinition: Codable, Equatable, Sendable {
     public let id: String
     /// 画面に出す名前
     public let name: String
-    /// AI に渡す、この役がすること
+    /// AI に渡す、この役がすること・守る決まり（足した型では、役のフォルダの AGENTS.md の中身）
     public let duty: String
     /// この役を担える種類（claude・codex）。無ければどちらでも
     public let kinds: [String]?
@@ -39,31 +39,38 @@ public struct RolePreset: Codable, Equatable, Sendable {
     }
 }
 
-/// 役の型の一覧。アプリに入っている型に、使う人が設定ファイル（role-presets.json）で足した型を加える。
-/// 設定ファイルは ~/Library/Application Support/AgentDashboard/role-presets.json（direct-pairs.json と同じ場所）に置く。アプリは書かない
+/// 役の型の一覧。アプリに入っている型に、使う人が型のフォルダで足した型を加える。
+/// 型のフォルダは ~/Library/Application Support/AgentDashboard/presets/<型の名前>/（direct-pairs.json と同じ場所の下）に置く。アプリは書かない
+///
+///     presets/<型の名前>/
+///       preset.json              {"name": "表示名", "roles": [{"id": "役の名前", "name": "表示名", "kinds": ["codex"]}]}（kinds は無くてよい）
+///       roles/<役の名前>/AGENTS.md  この役がすること・守る決まり
 public enum RolePresets {
     /// 1つのワークスペースの人数の上限
     public static let maxMembers = 5
+    /// AGENTS.md の大きさの上限（起動時の決まりに入れるので、大きすぎるものは受けない）
+    public static let maxAgentsBytes = 32 * 1024
 
-    public static var defaultURL: URL {
+    public static var defaultFolder: URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("AgentDashboard/role-presets.json")
+            .appendingPathComponent("AgentDashboard/presets")
     }
 
     /// 読めなかった・受けなかった理由（画面に出す決まった文。ファイルの中身は含めない）
     public enum Problem: Equatable, Sendable, CustomStringConvertible {
-        /// ファイルはあるのに読めない・JSON の形が違う
-        case unreadableFile
-        /// 何番目（1から）の型が、形の決まりに合わない
-        case invalidPreset(index: Int)
-        /// 何番目（1から）の型の名前が、前の型（アプリに入っている型も含む）と同じ
-        case duplicatePreset(index: Int)
+        /// presets はあるのに、フォルダとして読めない
+        case unreadableFolder
+        /// 型のフォルダが形の決まりに合わない。フォルダの名前が名前の形のときだけ folder に入れる
+        case invalidPreset(folder: String?)
+        /// 型のフォルダの名前が、アプリに入っている型と同じ
+        case duplicatePreset(folder: String)
 
         public var description: String {
             switch self {
-            case .unreadableFile: return "役の型のファイルを読めません"
-            case .invalidPreset(let index): return "役の型のファイルの \(index) 番目の型は、形が合わないので使いません"
-            case .duplicatePreset(let index): return "役の型のファイルの \(index) 番目の型は、名前が前の型と同じなので使いません"
+            case .unreadableFolder: return "役の型のフォルダを読めません"
+            case .invalidPreset(let folder?): return "役の型「\(folder)」は、形が合わないので使いません"
+            case .invalidPreset(nil): return "名前の形が違う役の型のフォルダがあるので、使いません"
+            case .duplicatePreset(let folder): return "役の型「\(folder)」は、名前がアプリに入っている型と同じなので使いません"
             }
         }
     }
@@ -94,30 +101,47 @@ public enum RolePresets {
         ]),
     ]
 
-    /// アプリに入っている型と、設定ファイルの型。ファイルが無ければ、アプリに入っている型だけ（problems は空）。
-    /// 形が合わない型・名前が重なる型は飛ばして、problems に入れる。ファイルには触らない
-    public static func load(url: URL = RolePresets.defaultURL) -> (presets: [RolePreset], problems: [Problem]) {
-        guard FileManager.default.fileExists(atPath: url.path) else { return (builtIn, []) }
-        // 型は1つずつ読む（欄が足りない・形が違う型があっても、ほかの型は使えるように）
-        guard let data = try? Data(contentsOf: url), let added = try? JSONDecoder().decode([Entry].self, from: data) else {
-            return (builtIn, [.unreadableFile])
+    /// アプリに入っている型と、型のフォルダの型（フォルダの名前の順）。presets が無ければ、アプリに入っている型だけ（problems は空）。
+    /// 形が合わない型・名前が重なる型は飛ばして、problems に入れる。ファイルには触らない。. で始まるもの（.DS_Store など）は見ない
+    public static func load(folder: URL = RolePresets.defaultFolder) -> (presets: [RolePreset], problems: [Problem]) {
+        var isFolder: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: folder.path, isDirectory: &isFolder) else { return (builtIn, []) }
+        guard isFolder.boolValue, let names = try? FileManager.default.contentsOfDirectory(atPath: folder.path) else {
+            return (builtIn, [.unreadableFolder])
         }
         var presets = builtIn
         var problems: [Problem] = []
-        for (offset, entry) in added.enumerated() {
-            guard let preset = entry.preset else {
-                problems.append(.invalidPreset(index: offset + 1))
+        for name in names.filter({ !$0.hasPrefix(".") }).sorted() {
+            guard isValidName(name) else {
+                problems.append(.invalidPreset(folder: nil))
                 continue
             }
-            if !isValid(preset) {
-                problems.append(.invalidPreset(index: offset + 1))
-            } else if presets.contains(where: { $0.id == preset.id }) {
-                problems.append(.duplicatePreset(index: offset + 1))
+            guard let preset = read(id: name, at: folder.appendingPathComponent(name)), isValid(preset) else {
+                problems.append(.invalidPreset(folder: name))
+                continue
+            }
+            if presets.contains(where: { $0.id == preset.id }) {
+                problems.append(.duplicatePreset(folder: name))
             } else {
                 presets.append(preset)
             }
         }
         return (presets, problems)
+    }
+
+    /// 型のフォルダを1つ読む。preset.json が読めない・役の名前の形が違う・AGENTS.md が読めない（無い・大きすぎる・UTF-8 でない）ときは nil
+    static func read(id: String, at folder: URL) -> RolePreset? {
+        guard let data = try? Data(contentsOf: folder.appendingPathComponent("preset.json")),
+              let file = try? JSONDecoder().decode(PresetFile.self, from: data) else { return nil }
+        var roles: [RoleDefinition] = []
+        for role in file.roles {
+            // 役の名前はフォルダの名前に使うので、形を確かめてから場所を作る（../ などで外を読まないように）
+            guard isValidName(role.id) else { return nil }
+            let agents = folder.appendingPathComponent("roles").appendingPathComponent(role.id).appendingPathComponent("AGENTS.md")
+            guard let text = readText(agents) else { return nil }
+            roles.append(RoleDefinition(id: role.id, name: role.name, duty: text, kinds: role.kinds))
+        }
+        return RolePreset(id: id, name: file.name, roles: roles)
     }
 
     /// 名前が英小文字で始まり、英小文字・数字・ハイフンだけで 32 文字まで
@@ -137,13 +161,20 @@ public enum RolePresets {
         }
     }
 
-    /// ファイルの1つの型。読めなければ preset は nil
-    private struct Entry: Decodable {
-        let preset: RolePreset?
-
-        init(from decoder: Decoder) throws {
-            preset = try? RolePreset(from: decoder)
+    /// preset.json の形
+    private struct PresetFile: Decodable {
+        struct Role: Decodable {
+            let id: String
+            let name: String
+            let kinds: [String]?
         }
+        let name: String
+        let roles: [Role]
+    }
+
+    private static func readText(_ url: URL) -> String? {
+        guard let data = try? Data(contentsOf: url), data.count <= maxAgentsBytes else { return nil }
+        return String(data: data, encoding: .utf8)
     }
 
     private static func isBlank(_ text: String) -> Bool {

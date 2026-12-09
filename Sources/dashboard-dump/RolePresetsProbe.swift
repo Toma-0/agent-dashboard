@@ -3,12 +3,18 @@ import DashboardCore
 
 // 試し用: 役の型（RolePresets）の読み取りの試し。Claude・Codex・GitHub は使わない（利用枠を使わない）。
 // --role-presets-probe
-// 設定ファイルは一時フォルダに作る（ユーザーさんの role-presets.json には触らない）。合否の表示と終わりは main.swift で行う
+// 型のフォルダは一時フォルダに作る（ユーザーさんの presets には触らない）。合否の表示と終わりは main.swift で行う
 func rolePresetsProbe() {
     let base = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("role-presets-\(UUID().uuidString.prefix(8))")
     try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: base) }
-    let url = base.appendingPathComponent("role-presets.json")
+    let folder = base.appendingPathComponent("presets")
+
+    func write(_ path: String, _ text: String) {
+        let url = folder.appendingPathComponent(path)
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? Data(text.utf8).write(to: url)
+    }
 
     print("== アプリに入っている型")
     let builtIn = RolePresets.builtIn
@@ -24,62 +30,67 @@ func rolePresetsProbe() {
     check(writer?.allows(.codex) == true && writer?.allows(.claude) == true && writer?.allows(.watcher) == false,
           "種類の指定が無い役は Claude・Codex のどちらでも担える（watcher は担えない）")
 
-    print("== ファイルが無いとき")
-    let none = RolePresets.load(url: url)
+    print("== presets が無いとき")
+    let none = RolePresets.load(folder: folder)
     check(none.presets == builtIn && none.problems.isEmpty, "アプリに入っている型だけで、知らせは無い")
 
-    print("== 読めないファイル")
-    try? Data("{ 壊れた".utf8).write(to: url)
-    let broken = RolePresets.load(url: url)
-    check(broken.presets == builtIn && broken.problems == [.unreadableFile], "アプリに入っている型だけで、読めないと知らせる")
-    check((try? Data(contentsOf: url)) == Data("{ 壊れた".utf8), "読めないファイルには触らない")
+    print("== presets がフォルダでないとき")
+    try? Data("x".utf8).write(to: folder)
+    let notFolder = RolePresets.load(folder: folder)
+    check(notFolder.presets == builtIn && notFolder.problems == [.unreadableFolder], "アプリに入っている型だけで、読めないと知らせる")
+    check((try? Data(contentsOf: folder)) == Data("x".utf8), "読めないものには触らない")
+    try? FileManager.default.removeItem(at: folder)
 
     print("== 足した型")
-    let json = """
-    [
-      {"id": "trpg", "name": "TRPG 制作", "roles": [
-        {"id": "gm", "name": "GM", "duty": "進行を決める。"},
-        {"id": "artist", "name": "絵", "duty": "絵を作る。", "kinds": ["codex"]}
-      ]},
-      {"id": "Bad Name", "name": "名前の形が違う", "roles": [{"id": "a", "name": "A", "duty": "x"}]},
-      {"id": "development", "name": "アプリの型と同じ名前", "roles": [{"id": "a", "name": "A", "duty": "x"}]},
-      {"id": "no-roles", "name": "役が無い", "roles": []},
-      {"id": "same-role", "name": "役の名前が重なる", "roles": [{"id": "a", "name": "A", "duty": "x"}, {"id": "a", "name": "B", "duty": "y"}]},
-      {"id": "blank-duty", "name": "説明が空", "roles": [{"id": "a", "name": "A", "duty": "  "}]},
-      {"id": "bad-kind", "name": "種類が違う", "roles": [{"id": "a", "name": "A", "duty": "x", "kinds": ["watcher"]}]},
-      {"id": "empty-kind", "name": "種類が空", "roles": [{"id": "a", "name": "A", "duty": "x", "kinds": []}]},
-      {"id": "trpg", "name": "前に足した型と同じ名前", "roles": [{"id": "a", "name": "A", "duty": "x"}]},
-      {"id": "no-duty", "name": "説明の欄が無い", "roles": [{"id": "a", "name": "A"}]},
-      {"id": "wrong-type", "name": "役の形が違う", "roles": "a"},
-      "型でない",
-      {"id": "after-broken", "name": "読めない型のあと", "roles": [{"id": "a", "name": "A", "duty": "x"}]}
-    ]
-    """
-    try? Data(json.utf8).write(to: url)
-    let loaded = RolePresets.load(url: url)
-    check(loaded.presets.map(\.id) == ["development", "murder-mystery", "trpg", "after-broken"],
-          "合う型だけを、アプリの型のあとに足す。読めない型があっても、ほかの型は使う（\(loaded.presets.map(\.id))）")
-    let trpg = loaded.presets.first { $0.id == "trpg" }
-    check(trpg?.roles.map(\.id) == ["gm", "artist"], "足した型の役は書いた順")
+    // 合う型（フォルダの名前の順に並ぶよう、名前を zz・aa で始める）
+    write("zz-trpg/preset.json", #"{"name": "TRPG 制作", "roles": [{"id": "gm", "name": "GM"}, {"id": "artist", "name": "絵", "kinds": ["codex"]}]}"#)
+    write("zz-trpg/roles/gm/AGENTS.md", "# GM\n進行を決める。\n")
+    write("zz-trpg/roles/artist/AGENTS.md", "絵を作る。")
+    write("aa-solo/preset.json", #"{"name": "一人", "roles": [{"id": "dev", "name": "実装"}]}"#)
+    write("aa-solo/roles/dev/AGENTS.md", "作る。")
+    // 合わない型
+    write("Bad Name/preset.json", #"{"name": "名前の形が違う", "roles": [{"id": "a", "name": "A"}]}"#)
+    write("Bad Name/roles/a/AGENTS.md", "x")
+    write("development/preset.json", #"{"name": "アプリの型と同じ名前", "roles": [{"id": "a", "name": "A"}]}"#)
+    write("development/roles/a/AGENTS.md", "x")
+    write("no-json/roles/a/AGENTS.md", "x")
+    write("broken-json/preset.json", "{ 壊れた")
+    write("no-agents/preset.json", #"{"name": "AGENTS.md が無い", "roles": [{"id": "a", "name": "A"}]}"#)
+    write("blank-agents/preset.json", #"{"name": "AGENTS.md が空", "roles": [{"id": "a", "name": "A"}]}"#)
+    write("blank-agents/roles/a/AGENTS.md", " \n")
+    write("big-agents/preset.json", #"{"name": "AGENTS.md が大きすぎる", "roles": [{"id": "a", "name": "A"}]}"#)
+    write("big-agents/roles/a/AGENTS.md", String(repeating: "a", count: RolePresets.maxAgentsBytes + 1))
+    write("escape/preset.json", #"{"name": "役の名前で外を指す", "roles": [{"id": "../../zz-trpg/roles/gm", "name": "A"}]}"#)
+    write("no-roles/preset.json", #"{"name": "役が無い", "roles": []}"#)
+    write("same-role/preset.json", #"{"name": "役の名前が重なる", "roles": [{"id": "a", "name": "A"}, {"id": "a", "name": "B"}]}"#)
+    write("same-role/roles/a/AGENTS.md", "x")
+    write("bad-kind/preset.json", #"{"name": "種類が違う", "roles": [{"id": "a", "name": "A", "kinds": ["watcher"]}]}"#)
+    write("bad-kind/roles/a/AGENTS.md", "x")
+    write(".DS_Store", "x")
+
+    let loaded = RolePresets.load(folder: folder)
+    check(loaded.presets.map(\.id) == ["development", "murder-mystery", "aa-solo", "zz-trpg"],
+          "合う型だけを、アプリの型のあとにフォルダの名前の順で足す（\(loaded.presets.map(\.id))）")
+    let trpg = loaded.presets.first { $0.id == "zz-trpg" }
+    check(trpg?.name == "TRPG 制作" && trpg?.roles.map(\.id) == ["gm", "artist"], "足した型の表示名と役は preset.json の順")
+    check(trpg?.roles.first?.duty == "# GM\n進行を決める。\n", "役の説明は AGENTS.md の中身そのまま")
     check(trpg?.roles.last?.allows(.claude) == false, "足した型の種類の指定も効く")
     check(loaded.presets.first?.name == "開発", "アプリの型と同じ名前の型では、アプリの型を置き換えない")
-    let expected: [RolePresets.Problem] = [.invalidPreset(index: 2), .duplicatePreset(index: 3), .invalidPreset(index: 4),
-                                            .invalidPreset(index: 5), .invalidPreset(index: 6), .invalidPreset(index: 7),
-                                            .invalidPreset(index: 8), .duplicatePreset(index: 9), .invalidPreset(index: 10),
-                                            .invalidPreset(index: 11), .invalidPreset(index: 12)]
-    check(loaded.problems == expected, "合わない型・読めない型・重なる型を、番号つきで知らせる（\(loaded.problems.count) 件）")
-
-    print("== 配列でないファイル")
-    try? Data(#"{"id": "trpg"}"#.utf8).write(to: url)
-    let notArray = RolePresets.load(url: url)
-    check(notArray.presets == builtIn && notArray.problems == [.unreadableFile], "型の並びでないファイルは、読めないと知らせる")
-    check(loaded.problems.allSatisfy { !$0.description.contains("Bad Name") }, "知らせの文にファイルの中身を含めない")
+    let expected: [RolePresets.Problem] = [.invalidPreset(folder: nil), .invalidPreset(folder: "bad-kind"), .invalidPreset(folder: "big-agents"),
+                                            .invalidPreset(folder: "blank-agents"), .invalidPreset(folder: "broken-json"),
+                                            .duplicatePreset(folder: "development"), .invalidPreset(folder: "escape"),
+                                            .invalidPreset(folder: "no-agents"), .invalidPreset(folder: "no-json"),
+                                            .invalidPreset(folder: "no-roles"), .invalidPreset(folder: "same-role")]
+    check(loaded.problems == expected, "合わない型・重なる型を、フォルダの名前の順に知らせる（\(loaded.problems.count) 件）")
+    check(loaded.problems.allSatisfy { !$0.description.contains("Bad Name") && !$0.description.contains("../") },
+          "名前の形が違うフォルダの名前・ファイルの中身は、知らせの文に入れない")
 
     print("== 名前の形")
     check(RolePresets.isValidName("a") && RolePresets.isValidName("murder-mystery") && RolePresets.isValidName("dev2"), "英小文字で始まる英小文字・数字・ハイフンは受ける")
     check(!RolePresets.isValidName("") && !RolePresets.isValidName("2dev") && !RolePresets.isValidName("-a")
           && !RolePresets.isValidName("Dev") && !RolePresets.isValidName("a b") && !RolePresets.isValidName("a;b")
-          && !RolePresets.isValidName("ｐｊｍ"), "空・数字やハイフンで始まる・大文字・空白・記号・全角は断る")
+          && !RolePresets.isValidName("..") && !RolePresets.isValidName("a/b") && !RolePresets.isValidName("ｐｊｍ"),
+          "空・数字やハイフンで始まる・大文字・空白・記号・.. ・/・全角は断る")
     check(RolePresets.isValidName(String(repeating: "a", count: 32)) && !RolePresets.isValidName(String(repeating: "a", count: 33)),
           "32 文字までは受け、33 文字は断る")
 }
