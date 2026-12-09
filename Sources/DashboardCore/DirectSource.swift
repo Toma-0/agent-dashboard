@@ -15,6 +15,8 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         public var pingOnOpen = false
         /// pong を待つ長さ
         public var pingTimeout: Duration = .seconds(180)
+        /// 使っていない組を自動で閉じるまでの長さ（子のメモリを空けるため）。nil なら閉じない
+        public var idleClose: Duration? = .seconds(30 * 60)
 
         /// 本物の Claude・Codex。開発用に、アプリを起動するときの環境変数 AGENT_DASHBOARD_MOCK_CLAUDE・AGENT_DASHBOARD_MOCK_CODEX に
         /// scripts/mock-*.py の場所があれば、ふりに差し替える（利用枠を使わずに画面を試すため。保存した設定からは読まない）。
@@ -45,7 +47,8 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
                 codex: { childEnv in
                     CodexConnection(executable: mockCodex,
                                     developerInstructions: DirectSource.partnerInstructions(environment: childEnv, kind: .codex),
-                                    environment: childEnv)
+                                    environment: childEnv,
+                                    extraArgs: mockCodex == nil ? DirectSource.liveCodexArgs : [])
                 })
             // ふりは ping・pong の頼みを知らないので、本物のときだけ
             factory.pingOnOpen = mockClaude == nil && mockCodex == nil
@@ -93,6 +96,9 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         var pingRequested = false
         /// 待っている pong の印。nil は待っていない
         var pingToken: String?
+        /// 最後に「使っている」と見えた時（開いた・送った・子から知らせが届いた・見回りで作業中・答え待ち・起動中・確かめ中と見えた）。
+        /// 使っていない組を閉じる見回りで使う
+        var lastBusy = ContinuousClock.now
 
         init(stored: StoredPair) {
             self.stored = stored
@@ -175,6 +181,14 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         "[状況] 相方の \(name) が待機中になりました（作業を終えて空いています）。返事は要りません。"
     }
 
+    /// 本物の Codex に足す指定。子のメモリを空けるため、組の作業に使わない部品を起動させない（設定ファイルは変えない）
+    /// - `mcp_servers.node_repl.enabled=false`: 設定の MCP サーバー node_repl（ChatGPT のアプリが入れるもの）を起動しない
+    /// - `--disable plugins`: プラグインを全部切る（computer-history の SkyComputerUseClient と、unified-computer-use の
+    ///   `node_repl --require-browser-access` が起動しなくなる。ほかのプラグインのスキル・道具も使えなくなる）
+    /// どちらも Codex CLI 0.174.0 で、thread/start のあとに子が起動しないことを確かめた（2026-12-09）。
+    /// プラグインを1つずつ切る指定（`plugins."<名前>".enabled=false`）と `--disable computer_use`・`--disable browser_use` は効かなかった
+    public static let liveCodexArgs = ["-c", "mcp_servers.node_repl.enabled=false", "--disable", "plugins"]
+
     public static let pairIdEnvironment = "AGENT_DASHBOARD_PAIR_ID"
     public static let dirEnvironment = "AGENT_DASHBOARD_DIR"
     public static let agentEnvironment = "AGENT_DASHBOARD_AGENT"
@@ -225,6 +239,7 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
                 guard let source = self else { return }
                 await source.relaySweep()
                 await source.boardSweep()
+                await source.idleSweep()
             }
         }
     }
@@ -353,6 +368,7 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         // 作業用の場所は、今のつなぎを止める前に用意する。作れなければ起動しない（189番 必須3）
         let dir = try prepareWorkDir(id)
         pairs[id]?.closed = false
+        pairs[id]?.lastBusy = .now
         pairs[id]?.relayWarning = nil
         // 開くたびに1回だけ。前の開きの待ちは捨てる（#16）
         pairs[id]?.pingRequested = factory.pingOnOpen
@@ -408,11 +424,43 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
     /// つなぎを止める。一覧と保存は残す
     public func closePair(_ pairId: String) async throws {
         guard let id = Self.rawId(pairId), pairs[id] != nil else { throw PairHubError.notFound }
+        stopPair(id)
+    }
+
+    private func stopPair(_ id: String) {
         pairs[id]?.closed = true
         pairs[id]?.pingRequested = false
         pairs[id]?.pingToken = nil
         for role in MemberRole.allCases {
             pairs[id]?.members[role]?.connection?.stop()
+        }
+    }
+
+    /// 見回り1回。開いている組で、2人とも作業中でも答え待ちでもなく、起動中でも取り次ぎ中・つながりの確かめ中でもない時間が
+    /// idleClose を超えたら閉じる（子のメモリを空けるため）。閉じたことは2人の画面の末尾に出す。続けるときは開き直す（会話は再開される）。
+    /// 見て閉じるまで await を挟まない（あいだに送られた文を、閉じたつなぎに残さないため）
+    func idleSweep() {
+        guard let limit = factory.idleClose else { return }
+        let now = ContinuousClock.now
+        for id in order {
+            guard let runtime = pairs[id], !runtime.closed else { continue }
+            let dir = (try? workDir(id))?.path
+            let busy = runtime.pingRequested || runtime.pingToken != nil
+                || (dir.map { prefix in relayInFlight.contains { $0.hasPrefix(prefix + "/") } } ?? false)
+                || runtime.members.values.contains { member in
+                    member.state == .connecting || member.status == .running || member.status == .waiting || !member.pending.isEmpty
+                }
+            if busy {
+                pairs[id]?.lastBusy = now
+                continue
+            }
+            guard now - runtime.lastBusy >= limit else { continue }
+            let minutes = Int(limit.components.seconds / 60)
+            let line = "使っていない時間が\(minutes > 0 ? "\(minutes) 分" : "\(limit.components.seconds) 秒")続いたので、メモリを空けるために止めました。続けるときは「つなぎ直す」を押してください"
+            for role in MemberRole.allCases where runtime.members[role]?.connection != nil {
+                addScreen(id, role, mark: "⏸", line)
+            }
+            stopPair(id)
         }
     }
 
@@ -1018,6 +1066,7 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
     private func markRunning(id: String, role: MemberRole, generation: Int) -> AgentStatus? {
         guard let member = pairs[id]?.members[role], member.generation == generation else { return nil }
         pairs[id]?.members[role]?.status = .running
+        pairs[id]?.lastBusy = .now
         return member.status
     }
 
@@ -1211,6 +1260,8 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         guard var member = pairs[id]?.members[role], member.generation == generation else { return }
         let kind = member.kind
         var becameIdle = false
+        // 子から何か届いたら、使っている印にする（見回りのあいだに始まって終わった番でも、すぐ閉じないように）
+        if case .ended = event {} else { pairs[id]?.lastBusy = .now }
         switch event {
         case .started(let sessionId, let version, _):
             member.conversation = sessionId

@@ -979,6 +979,45 @@ if CommandLine.arguments.contains("--hub-mock-probe"), let index = CommandLine.a
             check(!plain.contains { $0.contains("つながりの確かめ") }, "pingOnOpen が切ってあれば送らない")
         } catch { check(false, "ping・pong: \(error)") }
 
+        print("== 直接の組: 使っていない組を閉じる（メモリを空ける）")
+        do {
+            var idleFactory = factory
+            idleFactory.idleClose = .seconds(3)
+            let hubI = PairHub(sources: [DirectSource(store: PairStore(url: base.appendingPathComponent("store-idle/direct-pairs.json")),
+                                                      factory: idleFactory, workRoot: base.appendingPathComponent("work-idle"))])
+            func idleLines(_ kind: AgentKind) async -> Int {
+                guard let t = await member(hubI, kind)?.target, let lines = try? await hubI.readScreen(t, lines: 400) else { return -1 }
+                return lines.filter { $0.hasPrefix("⏸ 使っていない時間が3 秒続いたので") }.count
+            }
+            func allConnected() async -> Bool { await pairState(hubI)?.members.allSatisfy { $0.connection == .connected } == true }
+            func noneConnected() async -> Bool {
+                await pairState(hubI)?.members.allSatisfy { if case .disconnected = $0.connection { return true } else { return false } } == true
+            }
+            let iid = try await hubI.createDirectPair(name: "idle", folder: folder)
+            check(await until(15) { await allConnected() }, "2人ともつながった")
+            // 答え待ちのあいだは、長さを過ぎても閉じない
+            try await hubI.send("please ask", to: await member(hubI, .claude)!.target)
+            check(await until(10) { await member(hubI, .claude)?.pending.isEmpty == false }, "Claude の質問が出た")
+            try? await Task.sleep(for: .seconds(6))
+            check(await allConnected(), "答え待ちのあいだは閉じない")
+            let ic0 = await idleLines(.claude), ix0 = await idleLines(.codex)
+            check(ic0 == 0 && ix0 == 0, "閉じた行はまだ出ていない（Claude \(ic0)・Codex \(ix0)）")
+            let iq = await member(hubI, .claude)!.pending[0]
+            try await hubI.answer(iq.key, answers: ["0": ["青"]])
+            check(await until(10) { await member(hubI, .claude)?.pending.isEmpty == true }, "質問は片づいた")
+            // 使っていない時間が長さを超えたら、2人とも止める
+            check(await until(20) { await noneConnected() }, "使っていない時間が続くと、2人とも止まる")
+            let ic = await idleLines(.claude), ix = await idleLines(.codex)
+            check(ic == 1 && ix == 1, "2人の画面に、閉じた行が1行ずつ出る（Claude \(ic)・Codex \(ix)）")
+            try? await Task.sleep(for: .seconds(5))
+            let ic2 = await idleLines(.claude)
+            check(ic2 == 1, "閉じたあとは、もう一度は出さない（\(ic2)）")
+            // 開き直せば、また使える（会話は再開する）
+            try await hubI.openDirectPair(iid)
+            check(await until(15) { await allConnected() }, "開き直すと、2人ともまたつながる")
+            try? await hubI.closeDirectPair(iid)
+        } catch { check(false, "使っていない組を閉じる: \(error)") }
+
         print("== 直接の組: 名前の変更・作業内容・組の ID")
         try await hub2.renameDirectPair(pairId, name: "新しい名前")
         let renamed = await pairState(hub2)?.name

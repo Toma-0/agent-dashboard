@@ -290,5 +290,7 @@ final class LineProcess: @unchecked Sendable {
             onLine?(Data(line))
             if finished { return }
         }
+        // 読み終えたら、ためておいた場所を手放す（大きな行を読んだあとも、その大きさのまま持ち続けないため）
+        if buffer.isEmpty { buffer = Data() }
     }
 }

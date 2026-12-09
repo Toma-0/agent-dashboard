@@ -57,6 +57,7 @@ public final class CodexConnection: AgentConnection, @unchecked Sendable {
     private let model: String?
     private let developerInstructions: String?
     private let environment: [String: String]
+    private let extraArgs: [String]
     private let proc = LineProcess(label: "CodexConnection")
 
     // ここから下は proc.queue の列の中でだけ触る
@@ -77,10 +78,13 @@ public final class CodexConnection: AgentConnection, @unchecked Sendable {
 
     /// sandbox: "read-only" / "workspace-write"。approvalPolicy: "untrusted" / "on-request" / "never"（160番）
     /// developerInstructions: 会話を始める・続きから開くときに渡す指示文（直接の組の相方への送り方など）
+    /// extraArgs: `app-server --listen stdio://` のあとに足す指定（設定の上書き・機能の切り替えなど）
     public init(executable: String? = nil, sandbox: String = "workspace-write", approvalPolicy: String = "on-request",
-                model: String? = nil, developerInstructions: String? = nil, environment: [String: String] = [:]) {
+                model: String? = nil, developerInstructions: String? = nil, environment: [String: String] = [:],
+                extraArgs: [String] = []) {
         self.executable = executable ?? Self.findExecutable()
         self.environment = environment
+        self.extraArgs = extraArgs
         self.sandbox = sandbox
         self.approvalPolicy = approvalPolicy
         self.model = model
@@ -101,7 +105,7 @@ public final class CodexConnection: AgentConnection, @unchecked Sendable {
             proc.finishWithoutProcess("見つからない")
             throw ConnectionError.notFound
         }
-        do { try proc.start(executable: executable, arguments: ["app-server", "--listen", "stdio://"], folder: folder,
+        do { try proc.start(executable: executable, arguments: ["app-server", "--listen", "stdio://"] + extraArgs, folder: folder,
                             environment: environment) } catch {
             proc.finishWithoutProcess("起動できなかった")
             throw error

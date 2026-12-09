@@ -6,6 +6,7 @@ Claude Code と Codex を2人1組で動かし、様子を一覧で見て、送�
 
 - **cmux の組**: cmux のワークスペースに Claude と Codex がいるとき、その画面を読み、cmux 経由で送る（今までの使い方）
 - **直接の組**: アプリが Claude（`claude -p --input-format stream-json …`）と Codex（`codex app-server --listen stdio://`）を子として動かす。cmux が無くても使える
+  - 本物の Codex には `-c mcp_servers.node_repl.enabled=false --disable plugins` を足す（子のメモリを空けるため。設定の MCP サーバー node_repl とプラグインを起動しない。プラグインのスキル・道具は使えない。`DirectSource.liveCodexArgs`）
 
 ## 別の Mac に入れる手順
 
@@ -61,6 +62,12 @@ ditto -c -k --keepParent "Agent Dashboard.app" AgentDashboard.zip   # 送ると�
   - 組を開いたとき（アプリを起動して開いたときも）に `sending/` に残っている文は、届いたか分からないので、送り直さずに `outbox/failed/` に移す
 - 2人には起動時に、相方への送り方の決まり（`DirectSource.partnerInstructions`。cmux の組と同じ台本。宛先は役の名前 `a`・`b` で、同じ種類の2人でも分けられる。`notify.sh`・`set-task.sh` は種類の名前 `claude`・`codex` も受け付ける）を渡す。Claude は `--append-system-prompt`、Codex は `developerInstructions`
 - 本物の Claude には `--allowedTools "Bash(bash ~/.claude/cmux/scripts/notify.sh:*)" "Bash(bash ~/.claude/cmux/scripts/set-task.sh:*)"` を渡し、この2つを許可なしで動かせるようにしている（`DirectSource.Factory.live`。`--relay-real-probe` にも同じ指定がある）
+
+## 使っていない直接の組を止める
+
+- 開いている直接の組で、2人とも「作業中でも入力待ちでもない・答え待ちの要求が無い・起動中でない」（取り次ぎの途中・つながりの確かめの途中も除く）時間が 30 分続くと、アプリが2人の子を止める（子のメモリを空けるため。`DirectSource.Factory.idleClose`）
+- 止めたときは、2人の画面の末尾に `⏸ 使っていない時間が30 分続いたので…` の1行を出す。状態は「切断」になり、「つなぎ直す」で開き直すと、保存した会話の ID で続きから再開する
+- 止めているあいだは、閉じた組と同じく `outbox/` と作業表の見回りをしない（残ったファイルは開き直したときに送る）
 
 ## 試し（開発用）
 
