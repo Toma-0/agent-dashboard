@@ -13,6 +13,8 @@ public final class ClaudeConnection: AgentConnection, @unchecked Sendable {
     ]
     /// 許可してよい Bash の要求の、届いた中身の項目（試して確かめた形。すべて画面に出せる）
     static let allowableBashKeys: Set<String> = ["command", "description"]
+    /// 許可してよい Skill の要求の、届いた中身の項目（#72。すべて画面に出せる）
+    static let allowableSkillKeys: Set<String> = ["skill", "args"]
 
     /// 本物の claude の場所。cmux の中継は除く
     public static func findExecutable() -> String? {
@@ -280,6 +282,14 @@ public final class ClaudeConnection: AgentConnection, @unchecked Sendable {
                 kind = .unsupported("AskUserQuestion")
             }
             allowable = false
+        } else if tool == "Skill" {
+            // Skill は使う技能の名前（skill）を画面に出る command に、引数（args）を一言に入れる（#72。名前が見えないまま許可を押せないように）
+            // 許可できるのは、中身が skill（空でない文字）と args（文字。無くてもよい）だけのとき。ほかは拒否だけ
+            let skill = input["skill"] as? String
+            kind = .permission(tool: tool, command: skill, cwd: nil, detail: input["args"] as? String)
+            allowable = Set(input.keys).isSubset(of: Self.allowableSkillKeys)
+                && input["skill"].map { FileValue.path.matches($0) } ?? false
+                && input["args"].map { $0 is String } ?? true
         } else {
             // Read・Write・Edit は対象の場所（file_path）を、画面に出る command に入れる（288番・#45。場所が見えないまま許可を押せないように）
             let fileTool = Self.fileToolKeys[tool]

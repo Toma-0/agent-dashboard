@@ -229,7 +229,7 @@ if let index = CommandLine.arguments.firstIndex(of: "--claude-mock-probe"), inde
         await stopAndWait(c, log, "permission-extra")
     } catch { check(false, "permission-extra: \(error)") }
 
-    print("== permission-file: Read・Write・Edit は決まった項目だけなら許可でき、画面に場所と一言を出す（#45）")
+    print("== permission-file: Read・Write・Edit・Skill は決まった項目だけなら許可でき、画面に場所と一言を出す（#45・#72）")
     do {
         let (c, log) = make("permission-file")
         try c.start(folder: folder, resume: nil)
@@ -297,6 +297,14 @@ if let index = CommandLine.arguments.firstIndex(of: "--claude-mock-probe"), inde
                       command: "/tmp/b.txt", detail: "0 文字を書きます（同じ名前のファイルがあれば上書きします）")
         try await ask("Edit 空白を含む文", "Edit", ["file_path": "/tmp/b.txt", "old_string": "a  b", "new_string": "c d ", "replace_all": false],
                       allowable: true, command: "/tmp/b.txt", detail: "4 文字を 4 文字に置き換えます")
+        // #72: Skill は技能の名前と引数だけなら許可でき、画面に名前と引数を出す
+        try await ask("Skill 名前だけ", "Skill", ["skill": "pdf"], allowable: true, command: "pdf", detail: nil)
+        try await ask("Skill 引数つき", "Skill", ["skill": "pdf", "args": "a.pdf を読む"], allowable: true,
+                      command: "pdf", detail: "a.pdf を読む")
+        try await ask("Skill 知らない項目", "Skill", ["skill": "pdf", "mode": "x"], allowable: false, command: "pdf", detail: nil)
+        try await ask("Skill 名前なし", "Skill", ["args": "x"], allowable: false, command: nil, detail: "x")
+        try await ask("Skill 名前が空白だけ", "Skill", ["skill": " "], allowable: false, command: " ", detail: nil)
+        try await ask("Skill 引数が文字でない", "Skill", ["skill": "pdf", "args": 3], allowable: false, command: "pdf", detail: nil)
         try await ask("ほかの道具", "NotebookEdit", ["notebook_path": "/tmp/n.ipynb", "new_source": "x"], allowable: false,
                       command: nil, detail: nil)
         await stopAndWait(c, log, "permission-file")
