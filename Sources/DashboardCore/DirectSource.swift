@@ -11,6 +11,10 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
     public struct Factory: Sendable {
         public var claude: @Sendable (_ environment: [String: String]) -> AgentConnection
         public var codex: @Sendable (_ environment: [String: String]) -> AgentConnection
+        /// 開いたとき（作ったとき・開き直したとき）に、2人に ping・pong を送り合ってもらう（#16）。本物だけで入れる
+        public var pingOnOpen = false
+        /// pong を待つ長さ
+        public var pingTimeout: Duration = .seconds(180)
 
         /// 本物の Claude・Codex。開発用に、アプリを起動するときの環境変数 AGENT_DASHBOARD_MOCK_CLAUDE・AGENT_DASHBOARD_MOCK_CODEX に
         /// scripts/mock-*.py の場所があれば、ふりに差し替える（利用枠を使わずに画面を試すため。保存した設定からは読まない）。
@@ -23,7 +27,7 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
             let env = ProcessInfo.processInfo.environment
             let mockClaude = env["AGENT_DASHBOARD_MOCK_CLAUDE"].flatMap { $0.isEmpty ? nil : $0 }
             let mockCodex = env["AGENT_DASHBOARD_MOCK_CODEX"].flatMap { $0.isEmpty ? nil : $0 }
-            return Factory(
+            var factory = Factory(
                 claude: { ClaudeConnection(executable: mockClaude,
                                            extraArgs: mockClaude == nil ? ["--allowedTools", "Bash(bash ~/.claude/cmux/scripts/notify.sh:*)",
                                                                            "Bash(bash ~/.claude/cmux/scripts/set-task.sh:*)",
@@ -34,6 +38,9 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
                                            environment: $0) },
                 codex: { CodexConnection(executable: mockCodex, developerInstructions: DirectSource.partnerInstructions(for: .codex),
                                          environment: $0) })
+            // ふりは ping・pong の頼みを知らないので、本物のときだけ
+            factory.pingOnOpen = mockClaude == nil && mockCodex == nil
+            return factory
         }
 
         public init(claude: @escaping @Sendable ([String: String]) -> AgentConnection,
@@ -70,6 +77,10 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         var closed = true
         /// 取り次げない文を failed/ に移した、などの警告（本文は入れない）。開き直すと消える
         var relayWarning: String?
+        /// 開いたあと、2人がつながったら ping・pong を始める（#16）
+        var pingRequested = false
+        /// 待っている pong の印。nil は待っていない
+        var pingToken: String?
     }
 
     /// 画面の1行。entry は足したときのまとまりの番号（送れなかった文の行を、あとから消すため。302番 必須3）
@@ -265,6 +276,9 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         let dir = try prepareWorkDir(id)
         pairs[id]?.closed = false
         pairs[id]?.relayWarning = nil
+        // 開くたびに1回だけ。前の開きの待ちは捨てる（#16）
+        pairs[id]?.pingRequested = factory.pingOnOpen
+        pairs[id]?.pingToken = nil
         relayRecoverSending(id)
         for kind in [AgentKind.claude, .codex] {
             let previous = runtime.members[kind]?.connection
@@ -311,6 +325,8 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
     public func closePair(_ pairId: String) async throws {
         guard let id = Self.rawId(pairId), pairs[id] != nil else { throw PairHubError.notFound }
         pairs[id]?.closed = true
+        pairs[id]?.pingRequested = false
+        pairs[id]?.pingToken = nil
         for kind in [AgentKind.claude, .codex] {
             pairs[id]?.members[kind]?.connection?.stop()
         }
@@ -421,7 +437,11 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         for id in order {
             guard let runtime = pairs[id], !runtime.closed else { continue }
             var sent: Set<AgentKind> = []
-            for item in relayScan(id) where !sent.contains(item.to) {
+            for item in relayScan(id) {
+                // 待っている pong は相方に届けず、アプリが受け取る（番を増やさない・送り合いが止まらなくならないように。#16）。
+                // 宛先ごとの1件の決まりより先に見る（Claude 宛ての普通の伝言が待っていても、pong の受け取りが止まらないように。#49 の P2）
+                if consumePong(id: id, item: item) { continue }
+                guard !sent.contains(item.to) else { continue }
                 // 1回の見回りで、1つの宛先には1つだけ（送れなくても、後ろの文は追い越さない）
                 sent.insert(item.to)
                 await relayDeliver(id: id, item: item)
@@ -712,11 +732,100 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
     private func markConnected(id: String, kind: AgentKind, generation: Int) {
         guard pairs[id]?.members[kind]?.generation == generation, pairs[id]?.members[kind]?.state == .connecting else { return }
         pairs[id]?.members[kind]?.state = .connected
+        startPingIfReady(id)
     }
 
     private func markFailed(id: String, kind: AgentKind, generation: Int, reason: String) {
         guard pairs[id]?.members[kind]?.generation == generation else { return }
         pairs[id]?.members[kind]?.state = .failed(reason)
+        // 起動できなかった人がいれば、ping・pong はしない（状態の行で分かる）
+        pairs[id]?.pingRequested = false
+    }
+
+    // MARK: - 開いたときの ping・pong（#16）
+
+    /// Claude に頼む文。Claude が notify.sh で Codex に ping を送り、Codex が notify.sh で pong を返す（両方向の取り次ぎを本物の道で確かめる）。
+    /// 頭に「[状況]」は付けない（[状況] には返事も notify.sh も要らないと伝えてあるため）
+    static func pingRequest(token: String) -> String {
+        """
+        [Agent Dashboard: つながりの確かめ] 相方の Codex とのつながりを確かめます。次の1行だけをそのまま実行し、ほかの作業や返事はしないでください。
+        bash ~/.claude/cmux/scripts/notify.sh codex 'ping \(token): これはつながりの確かめです。次の1行だけをそのまま実行し、ほかの作業や返事はしないでください。 bash ~/.claude/cmux/scripts/notify.sh claude "pong \(token)"'
+        """
+    }
+
+    /// 2人ともつながったら始める（1回の開きにつき1回）
+    private func startPingIfReady(_ id: String) {
+        guard let runtime = pairs[id], runtime.pingRequested, !runtime.closed,
+              runtime.members.values.allSatisfy({ $0.state == .connected }) else { return }
+        pairs[id]?.pingRequested = false
+        let token = String(UUID().uuidString.prefix(8)).lowercased()
+        pairs[id]?.pingToken = token
+        Task { await self.pingStart(id: id, token: token) }
+    }
+
+    private func pingStart(id: String, token: String) async {
+        let deadline = ContinuousClock.now + factory.pingTimeout
+        // Claude が空くまで待つ（ユーザーさんがすぐ送ったときなど）。取り次ぎと同じく、作業中・答え待ちには送らない
+        while pairs[id]?.pingToken == token, let member = pairs[id]?.members[.claude],
+              member.status == .running || member.status == .waiting || !member.pending.isEmpty {
+            if ContinuousClock.now >= deadline { break }
+            try? await Task.sleep(for: .milliseconds(500))
+        }
+        guard pairs[id]?.pingToken == token, let member = pairs[id]?.members[.claude], let connection = member.connection,
+              member.state == .connected, member.status != .running, member.status != .waiting, member.pending.isEmpty else {
+            pingFinish(id: id, token: token, ok: false, reason: "Claude が空かなかったので、確かめられませんでした")
+            return
+        }
+        let generation = member.generation
+        let text = Self.pingRequest(token: token)
+        let before = markRunning(id: id, kind: .claude, generation: generation)
+        let entry = addScreen(id, .claude, mark: "›", "[つながりの確かめ] Codex への ping を頼みました（印 \(token)）", pending: true)
+        let error = await Self.runConfirmed({ try connection.sendConfirmed(text) })
+        guard pairs[id] != nil else { return }
+        switch error {
+        case .writeFailed?, .notRunning?, .rejected?:
+            // 届いていない
+            restoreStatus(id: id, kind: .claude, generation: generation, to: before)
+            removeScreen(id, .claude, entry: entry)
+            pingFinish(id: id, token: token, ok: false, reason: "Claude に頼めませんでした")
+            return
+        default:
+            // 送れた・届いたか分からない（Claude の stream-json には受け付けの返事が無い）
+            settleScreen(id, .claude, entry: entry)
+        }
+        try? await Task.sleep(until: deadline)
+        let seconds = Int(factory.pingTimeout.components.seconds)
+        pingFinish(id: id, token: token, ok: false, reason: "\(seconds) 秒たっても pong が届きませんでした")
+    }
+
+    /// つながりの確かめの返事の形（文の全体が「pong <16進の8文字>」。前後の空白は除く）なら、相方に届けずに outbox から消す。
+    /// 今待っている印なら ✓ を出す。期限のあと・開き直したあと・アプリを開き直したあとの返事も、印を覚えていなくても形で見分けて届けない
+    /// （#17 必須2・再確認の必須）。印を含む普通の伝言は、形が違うのでそのまま届ける（#17 必須1）
+    private func consumePong(id: String, item: RelayItem) -> Bool {
+        guard item.from == .codex, item.to == .claude, pairs[id] != nil else { return false }
+        let text = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard Self.isPong(text) else { return false }
+        try? FileManager.default.removeItem(at: item.url)
+        if let token = pairs[id]?.pingToken, text == "pong \(token)" {
+            pingFinish(id: id, token: token, ok: true, reason: "")
+        }
+        return true
+    }
+
+    /// 「pong 」のあとに、印（UUID の頭の8文字を小文字にしたもの）の形が続くか
+    static func isPong(_ text: String) -> Bool {
+        guard text.hasPrefix("pong ") else { return false }
+        let token = text.dropFirst("pong ".count)
+        return token.count == 8 && token.allSatisfy { "0123456789abcdef".contains($0) }
+    }
+
+    /// 結果を2人の画面の末尾に1行で出す（同じ印で2回は出さない）
+    private func pingFinish(id: String, token: String, ok: Bool, reason: String) {
+        guard pairs[id]?.pingToken == token else { return }
+        pairs[id]?.pingToken = nil
+        let line = ok ? "つながりの確かめ: Claude → Codex（ping）・Codex → Claude（pong）が届きました"
+                      : "つながりの確かめ: \(reason)"
+        for kind in [AgentKind.claude, .codex] { addScreen(id, kind, mark: ok ? "✓" : "✗", line) }
     }
 
     /// 知らせを組の様子に入れる。世代が違う（つなぎ直した前の）知らせは捨てる

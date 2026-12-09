@@ -230,7 +230,15 @@ elif sc == "pair":
             continue
         reply(m, {"turn": {"id": "U1"}}); status("active")
         imgs = [i for i in m["params"]["input"] if i.get("type") == "localImage"]
-        if imgs:
+        if "つながりの確かめ" in text:
+            # 開いたときの ping・pong（#17）: 届いた印で、本物の notify.sh を通して Claude に pong を返す（MOCK_NO_PONG なら返さない）
+            import re, subprocess
+            tok = re.search(r"ping (\w+)", text).group(1)
+            if not os.environ.get("MOCK_NO_PONG"):
+                subprocess.run(["bash", os.path.expanduser("~/.claude/cmux/scripts/notify.sh"), "claude", f"pong {tok}"],
+                               stdout=subprocess.DEVNULL)
+            message("ponged")
+        elif imgs:
             # 画像つき（195番）: localImage の数と、場所にファイルがあるかを返す
             message(f"image={len(imgs)} exists={all(os.path.exists(i['path']) for i in imgs)}")
         elif "draw" in text:

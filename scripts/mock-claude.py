@@ -26,7 +26,7 @@ def request(rid, tool, inp, subtype="can_use_tool"):
     emit({"type": "control_request", "request_id": rid, "request": {"subtype": subtype, "tool_name": tool, "input": inp}})
 
 if sc == "pair":
-    # 直接の組の試し（178番）: 送られるたびに答える。"ask" を含むと選択肢の質問を出し、届いた答えを発言にする
+    # 直接の組の試し（178番）: 送られるたびに答える。"ask" を含むと選択肢の質問を出し、届いた答えを発言にする。
     n = 0
     while True:
         m = readline()
@@ -40,6 +40,15 @@ if sc == "pair":
             imgs = [b for b in content if b.get("type") == "image"]
             png = all(base64.b64decode(b["source"]["data"]).startswith(b"\x89PNG") and b["source"]["media_type"] == "image/png" for b in imgs)
             emit(text(f"image={len(imgs)} png={png}")); result()
+        elif "つながりの確かめ" in content:
+            # 開いたときの ping・pong（#17）: 頼まれた印で、本物の notify.sh を通して Codex に ping を送る（MOCK_NO_PING なら送らない）
+            import os, re, subprocess
+            tok = re.search(r"ping (\w+)", content).group(1)
+            if not os.environ.get("MOCK_NO_PING"):
+                subprocess.run(["bash", os.path.expanduser("~/.claude/cmux/scripts/notify.sh"), "codex",
+                                f'ping {tok}: これはつながりの確かめです。 bash ~/.claude/cmux/scripts/notify.sh claude "pong {tok}"'],
+                               stdout=subprocess.DEVNULL)
+            emit(text("pinged")); result()
         elif "relay" in m["message"]["content"]:
             # 本物の notify.sh を通す（outbox に置き、アプリが Codex に取り次ぐ。190番）
             import os, subprocess

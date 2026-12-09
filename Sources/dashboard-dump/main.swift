@@ -890,6 +890,87 @@ if CommandLine.arguments.contains("--hub-mock-probe"), let index = CommandLine.a
             check(fast == ["› fastreply now", "• Ran echo fast", "• fast done"], "送った文が、返事の道具より上に出る（\(fast)）")
         } catch { check(false, "画面の末尾: \(error)") }
 
+        print("== 直接の組: 開いたときの ping・pong（#17）")
+        do {
+            func pingLines(_ hub: PairHub, _ kind: AgentKind, _ mark: String) async -> Int {
+                guard let t = await member(hub, kind)?.target, let lines = try? await hub.readScreen(t, lines: 400) else { return 0 }
+                return lines.filter { $0.hasPrefix(mark + " つながりの確かめ") }.count
+            }
+            var pingFactory = factory
+            pingFactory.pingOnOpen = true
+            pingFactory.pingTimeout = .seconds(20)
+            let hubP = PairHub(sources: [DirectSource(store: PairStore(url: base.appendingPathComponent("store-ping/direct-pairs.json")),
+                                                      factory: pingFactory, workRoot: base.appendingPathComponent("work-ping"))])
+            let pid = try await hubP.createDirectPair(name: "ping", folder: folder)
+            check(await until(30) { let c = await pingLines(hubP, .claude, "✓"), x = await pingLines(hubP, .codex, "✓"); return c == 1 && x == 1 },
+                  "作ったとき: ping・pong が届き、2人の画面に ✓ が1行ずつ出る")
+            let cLines = try await hubP.readScreen(await member(hubP, .claude)!.target, lines: 400)
+            let xLines = try await hubP.readScreen(await member(hubP, .codex)!.target, lines: 400)
+            check(cLines.contains { $0.hasPrefix("› [つながりの確かめ] Codex への ping を頼みました") }, "Claude の画面に頼んだ行が出る")
+            check(xLines.contains { $0.hasPrefix("› [Claude から] ping ") }, "Codex には Claude からの ping が取り次がれた")
+            let pongTexts = await hubP.history(pairId: pid).map(\.text).filter { $0.contains("pong ") && $0.contains("[Codex から]") }
+            check(pongTexts.isEmpty && !cLines.contains { $0.contains("[Codex から] pong") }, "pong は Claude に届けない（アプリが受け取る）")
+            try await hubP.openDirectPair(pid)
+            check(await until(30) { let c = await pingLines(hubP, .claude, "✓"), x = await pingLines(hubP, .codex, "✓"); return c == 2 && x == 2 },
+                  "開き直したとき: もう1回 ping・pong が届く")
+            try? await Task.sleep(for: .seconds(2))
+            let okCount = await pingLines(hubP, .claude, "✓"), ngCount = await pingLines(hubP, .claude, "✗")
+            check(okCount == 2 && ngCount == 0, "1回の開きにつき1回だけ（✓ \(okCount)・✗ \(ngCount)）")
+            try? await hubP.closeDirectPair(pid)
+
+            // pong が来ないときは、期限で ✗ を出す
+            var noPong = pingFactory
+            noPong.codex = { CodexConnection(executable: mockCodex, environment: $0.merging(["MOCK_NO_PONG": "1"]) { $1 }) }
+            noPong.pingTimeout = .seconds(4)
+            let hubN = PairHub(sources: [DirectSource(store: PairStore(url: base.appendingPathComponent("store-noping/direct-pairs.json")),
+                                                      factory: noPong, workRoot: base.appendingPathComponent("work-noping"))])
+            let nid = try await hubN.createDirectPair(name: "noping", folder: folder)
+            check(await until(30) { let c = await pingLines(hubN, .claude, "✗"), x = await pingLines(hubN, .codex, "✗"); return c == 1 && x == 1 },
+                  "pong が来ないと、期限で2人の画面に ✗ が出る")
+            check(await pingLines(hubN, .claude, "✓") == 0, "pong が来ないときは ✓ を出さない")
+            // #17 必須1・2: 印を含む普通の伝言は届ける。期限のあとの正しい pong は届けない
+            let nUUID = String(nid.dropFirst("direct:".count))
+            let nOutbox = base.appendingPathComponent("work-noping").appendingPathComponent("direct-" + nUUID).appendingPathComponent("outbox")
+            let nLines = try await hubN.readScreen(await member(hubN, .claude)!.target, lines: 400)
+            let nToken = nLines.first { $0.contains("印 ") }.flatMap { $0.components(separatedBy: "印 ").last?.prefix(8) }.map(String.init) ?? ""
+            check(nToken.count == 8, "頼んだ行から印が読める（\(nToken)）")
+            func putRelay(_ name: String, _ text: String) throws {
+                let data = try JSONSerialization.data(withJSONObject: ["to": "claude", "from": "codex", "text": text])
+                try data.write(to: nOutbox.appendingPathComponent("\(Int(Date().timeIntervalSince1970))-\(name).json"))
+            }
+            func nHistory() async -> [String] { await hubN.history(pairId: nid).map(\.text) }
+            let normal = "確認中です。pong \(nToken) をまだ送れていません。"
+            try putRelay("normal", normal)
+            check(await until(15) { await nHistory().contains("[Codex から] " + normal) }, "印を含む普通の伝言は、Claude にそのまま届く")
+            try putRelay("late", "pong \(nToken)")
+            check(await until(15) { ((try? FileManager.default.contentsOfDirectory(atPath: nOutbox.path)) ?? []).allSatisfy { !$0.hasSuffix("late.json") } },
+                  "期限のあとの pong は outbox から片づく")
+            try? await Task.sleep(for: .seconds(2))
+            let lateDelivered = await nHistory().contains("[Codex から] pong \(nToken)")
+            let okAfterLate = await pingLines(hubN, .claude, "✓")
+            check(!lateDelivered && okAfterLate == 0, "期限のあとの pong は Claude に届けず、✓ も出さない")
+            try? await hubN.closeDirectPair(nid)
+            // #17 再確認の必須: アプリを開き直したあと（印を覚えていない）も、outbox に残った古い pong は届けない。普通の伝言は届ける
+            try? await Task.sleep(for: .seconds(2))
+            try putRelay("stale", "pong \(nToken)")
+            let normal2 = "開き直したあとの普通の伝言 pong \(nToken) を含む"
+            try putRelay("normal2", normal2)
+            let hubR = PairHub(sources: [DirectSource(store: PairStore(url: base.appendingPathComponent("store-noping/direct-pairs.json")),
+                                                      factory: factory, workRoot: base.appendingPathComponent("work-noping"))])
+            try await hubR.openDirectPair(nid)
+            func rHistory() async -> [String] { await hubR.history(pairId: nid).map(\.text) }
+            check(await until(20) { await rHistory().contains("[Codex から] " + normal2) }, "開き直したあとも、普通の未配送の伝言は届く")
+            check(await until(10) { ((try? FileManager.default.contentsOfDirectory(atPath: nOutbox.path)) ?? []).allSatisfy { !$0.hasSuffix("stale.json") } },
+                  "開き直したあと、残っていた古い pong は outbox から片づく")
+            let staleDelivered = await rHistory().contains("[Codex から] pong \(nToken)")
+            check(!staleDelivered, "開き直したあと、残っていた古い pong は Claude に届けない")
+            try? await hubR.closeDirectPair(nid)
+
+            // 切っているとき（既定）は送らない: ここまでの組（hub2）の画面に、つながりの確かめは無い
+            let plain = try await hub2.readScreen(await member(hub2, .claude)!.target, lines: 400)
+            check(!plain.contains { $0.contains("つながりの確かめ") }, "pingOnOpen が切ってあれば送らない")
+        } catch { check(false, "ping・pong: \(error)") }
+
         print("== 直接の組: 名前の変更・作業内容・組の ID")
         try await hub2.renameDirectPair(pairId, name: "新しい名前")
         let renamed = await pairState(hub2)?.name
