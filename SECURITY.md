@@ -34,7 +34,7 @@
 
 ### 4. 子のプロセスとファイルの場所
 
-- 子に渡す環境は、親の環境から `CMUX_` で始まるものを除き、PATH を整え、直接のワークスペースの値（`AGENT_DASHBOARD_PAIR_ID`・`AGENT_DASHBOARD_DIR`・`AGENT_DASHBOARD_AGENT`）を足したもの（`LineProcess.start`）。除いた値を渡し直す変更や、秘密を足して渡す変更が無いか。
+- 子に渡す環境は、親の環境から `CMUX_` で始まるものを除き、PATH を整え、直接のワークスペースの値（`AGENT_DASHBOARD_PAIR_ID`・`AGENT_DASHBOARD_DIR`・`AGENT_DASHBOARD_AGENT`（役の名前 a・b）・`AGENT_DASHBOARD_PARTNER_KIND`（相方の種類 claude・codex））を足したもの（`LineProcess.start`）。除いた値を渡し直す変更や、秘密を足して渡す変更が無いか。
 - 子の作業用の場所は、システムの一時フォルダの下の `agent-dashboard/direct-<UUID>/`。ID が UUID の形で、場所が作業用の親の直下にあるときだけ使っているか（`DirectSource.workDir`）。
 - 一時フォルダでの読み書きは、取り次ぎ（`outbox/`）と作業内容（`task.json`）の一時ファイルに限っているか。ワークスペースの一覧は `~/Library/Application Support/AgentDashboard/direct-pairs.json` に保存し、秘密を入れていないか。
 - ほかの場所のファイルを消す・書き換える処理を足していないか。
