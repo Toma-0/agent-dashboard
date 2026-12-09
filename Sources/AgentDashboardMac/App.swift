@@ -102,6 +102,22 @@ struct DashboardView: View {
     @State private var answerComposing = false
     @State private var chosenOptions: [String: [String: Int]] = [:]
 
+    @AppStorage("conversationCodexOnLeft") private var codexOnLeft = false
+
+    private var conversationOrder: [AgentKind] {
+        codexOnLeft ? [.codex, .claude] : [.claude, .codex]
+    }
+
+    private var swapColumnsButton: some View {
+        Button {
+            codexOnLeft.toggle()
+        } label: {
+            Label("左右を入れ替え", systemImage: "arrow.left.arrow.right")
+        }
+        .buttonStyle(DashboardButtonStyle(primary: false))
+        .help("Claude と Codex の会話の列を入れ替える")
+    }
+
     private var pairs: [Pair] { Pairs.group(model.agents) }
     private var pair: Pair? { pairs.first { $0.id == pairID } }
     private var pending: [InputRequest] {
@@ -448,6 +464,7 @@ struct DashboardView: View {
                         .lineLimit(1).truncationMode(.middle)
                 }
                 Spacer()
+                swapColumnsButton
                 PairManagementMenu(pair: pair) { action in manage(action, pair) }
                     .fixedSize()
                 if pair.capabilities.contains(.manage),
@@ -456,7 +473,8 @@ struct DashboardView: View {
                 }
             }
             HStack(alignment: .top, spacing: 10) {
-                ForEach(pair.members, id: \.target.agent) { member in
+                ForEach(conversationOrder.compactMap { kind in pair.members.first { $0.target.agent == kind } },
+                        id: \.target.agent) { member in
                     let kind = member.target.agent
                     PairMemberCard(kind: kind, status: member.status, selected: direct.selectedAgent == kind,
                                    selectable: !direct.composing && !direct.sending, context: member.contextPercent,
@@ -537,7 +555,7 @@ struct DashboardView: View {
     private func conversationColumns(messages: [PairMessage], emptyText: String,
                                      openImage: ((PairImage) -> Void)? = nil) -> some View {
         HStack(alignment: .top, spacing: 10) {
-            ForEach([AgentKind.claude, .codex], id: \.self) { kind in
+            ForEach(conversationOrder, id: \.self) { kind in
                 conversationColumn(kind, messages: messages.filter { $0.from == .agent(kind) || $0.to == .agent(kind) },
                                    emptyText: emptyText, openImage: openImage)
             }
@@ -610,6 +628,7 @@ struct DashboardView: View {
             HStack {
                 Text("会話 · \(pair.name)").font(.headline)
                 Spacer()
+                if !pair.hasRepeatedKind { swapColumnsButton }
                 Button("画面の末尾") { showingScreen = true }
                     .buttonStyle(DashboardButtonStyle(primary: false))
                 closeButton(.cmux(pair))
@@ -632,7 +651,7 @@ struct DashboardView: View {
                 }
             } else {
                 HStack(alignment: .top, spacing: 10) {
-                    ForEach([AgentKind.claude, .codex], id: \.self) { kind in
+                    ForEach(conversationOrder, id: \.self) { kind in
                         paneCard(kind, pane: pair.agent(kind), name: nil)
                     }
                 }
