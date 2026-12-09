@@ -510,7 +510,7 @@ struct DashboardView: View {
     private func directPairView(_ pair: PairState) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("会話 · \(pair.name)").font(.headline)
+                Text("画面の末尾 · \(pair.name)").font(.headline)
                 if let folder = pair.folder {
                     Text(verbatim: folder).font(.caption).foregroundStyle(DashboardTheme.muted)
                         .lineLimit(1).truncationMode(.middle)
@@ -524,25 +524,43 @@ struct DashboardView: View {
                     closeButton(.direct(pair))
                 }
             }
-            HStack(alignment: .top, spacing: 10) {
-                ForEach(conversationOrder.compactMap { kind in pair.members.first { $0.target.agent == kind } },
-                        id: \.target.agent) { member in
-                    let kind = member.target.agent
-                    PairMemberCard(kind: kind, status: member.status, selected: direct.selectedAgent == kind,
-                                   selectable: !direct.composing && !direct.sending, context: member.contextPercent,
-                                   fiveHour: member.fiveHour, sevenDay: member.sevenDay, progress: member.progress) {
-                        direct.selectedAgent = kind
-                        focusRequest += 1
-                    } history: {
-                        MemberHistoryButton(kind: kind, messages: direct.messages)
-                    } activity: {
-                        MemberActivity(member: member, reconnect: direct.reconnect, interrupt: { direct.interrupt(kind) })
+            GeometryReader { geometry in
+                PaneColumns(count: pair.members.count, size: geometry.size) { width in
+                    ForEach(conversationOrder.compactMap { kind in pair.members.first { $0.target.agent == kind } },
+                            id: \.target) { member in
+                        let kind = member.target.agent
+                        DirectPanePreview(member: member, hub: direct.hub, selected: direct.selectedAgent == kind,
+                                          draft: direct.draft, select: {
+                            guard !direct.composing, !direct.sending else { return }
+                            direct.selectedAgent = kind
+                            focusRequest += 1
+                        }) {
+                            HStack(spacing: 6) {
+                                switch member.connection {
+                                case .failed, .disconnected:
+                                    Button("つなぎ直す", action: direct.reconnect)
+                                case .connected where member.status == .running:
+                                    Button("停止") { direct.interrupt(kind) }
+                                        .accessibilityLabel("\(kindName(kind)) の作業を止める")
+                                default: EmptyView()
+                                }
+                                if let image = direct.messages.last(where: {
+                                    ($0.from == .agent(kind) || $0.to == .agent(kind)) && !$0.images.isEmpty
+                                })?.images.last {
+                                    Button { openedImage = ConversationImageSelection(image: image, pairID: pair.id) } label: {
+                                        Image(systemName: "photo")
+                                    }
+                                    .accessibilityLabel("\(kindName(kind)) の最新の画像を拡大・送信")
+                                }
+                                MemberHistoryButton(kind: kind, messages: direct.messages)
+                            }
+                            .buttonStyle(.borderless)
+                        }
+                        .frame(width: width, height: geometry.size.height)
                     }
                 }
             }
-            conversationColumns(messages: direct.messages, emptyText: "このアプリで開いてからの会話がここに出ます") { image in
-                openedImage = ConversationImageSelection(image: image, pairID: pair.id)
-            }
+            .frame(minHeight: 112, maxHeight: .infinity)
             .sheet(item: $openedImage) { selection in
                 ConversationImageSheet(selection: selection, model: direct)
             }

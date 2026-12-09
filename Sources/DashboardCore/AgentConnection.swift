@@ -111,6 +111,36 @@ public enum ConnectionEvent: Sendable {
     case turnFinished(isError: Bool)
     /// プロセスが終わった
     case ended(reason: String)
+    /// 道具を使い始めた（直接の組の「画面の末尾」に出す。284番）
+    case tool(ConnectionTool)
+}
+
+/// 使った道具の名前と、画面に出す一言（命令・ファイルの場所・検索の言葉など。1行に縮める）
+public struct ConnectionTool: Sendable, Equatable {
+    public let name: String
+    public let detail: String?
+
+    public init(name: String, detail: String?) {
+        self.name = name
+        self.detail = detail.map(Self.oneLine).flatMap { $0.isEmpty ? nil : $0 }
+    }
+
+    /// 最初の行だけを、長ければ縮めて返す。2行以上あったときは「…」を付ける
+    static func oneLine(_ text: String) -> String {
+        let lines = text.split(whereSeparator: \.isNewline)
+        let first = lines.first.map { String($0).trimmingCharacters(in: .whitespaces) } ?? ""
+        let cut = first.count > 160 ? String(first.prefix(160)) + "…" : first
+        return lines.count > 1 && !cut.hasSuffix("…") ? cut + " …" : cut
+    }
+
+    /// Claude の道具（tool_use）の中身から、画面に出す一言を選ぶ。知らない道具は名前だけ
+    static func claude(name: String, input: [String: Any]) -> ConnectionTool {
+        let key: [String: String] = ["Bash": "command", "Read": "file_path", "Write": "file_path", "Edit": "file_path",
+                                     "MultiEdit": "file_path", "NotebookEdit": "notebook_path", "Grep": "pattern",
+                                     "Glob": "pattern", "WebFetch": "url", "WebSearch": "query", "Task": "description",
+                                     "Agent": "description"]
+        return ConnectionTool(name: name, detail: key[name].flatMap { input[$0] as? String })
+    }
 }
 
 public struct ConnectionMessage: Sendable {

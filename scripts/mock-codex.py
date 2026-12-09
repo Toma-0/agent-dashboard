@@ -216,6 +216,12 @@ elif sc == "pair":
         if "noreply" in text: sys.exit(0)
         if "reject" in text:
             emit({"id": m["id"], "error": {"code": -32000, "message": "no"}}); continue
+        if "fastreply" in text:
+            # すばやい返事（302番 必須3）: turn/start の返事より前に、道具の始まりを知らせる
+            note("item/started", {"threadId": "T1", "turnId": "U1", "item": {"type": "commandExecution", "id": "c5", "command": "echo fast", "cwd": here, "commandActions": []}})
+            reply(m, {"turn": {"id": "U1"}}); status("active")
+            message("fast done"); turn_done(); status("idle")
+            continue
         if "bare" in text:
             # 受け付けたか分からない返事（209番の回帰。210番）: 作業中を知らせ、識別子だけを返し、3秒たってから答え・終わり・待機を知らせる
             status("active"); emit({"id": m["id"]})
@@ -233,6 +239,15 @@ elif sc == "pair":
             with open(png, "wb") as f: f.write(b"\x89PNG\r\n\x1a\n" + b"\0" * 16)
             note("item/completed", {"threadId": "T1", "turnId": "U1", "completedAtMs": 1700000005000,
                                     "item": {"type": "imageGeneration", "id": "g", "status": "completed", "revisedPrompt": "blue circle", "result": "", "savedPath": png}})
+        elif "usetool" in text:
+            # 道具を使ったふり（284番 画面の末尾）: 命令・ファイルの変更・別の会話の命令（出さない）・発言（道具ではない）
+            note("item/started", {"threadId": "T1", "turnId": "U1", "item": {"type": "commandExecution", "id": "c1", "command": "git status", "cwd": here, "commandActions": []}})
+            note("item/started", {"threadId": "T1", "turnId": "U1", "item": {"type": "fileChange", "id": "f1", "changes": [{"path": "a.swift", "kind": "update", "diff": ""}, {"path": "b.swift", "kind": "add", "diff": ""}]}})
+            note("item/started", {"threadId": "T2", "turnId": "U9", "item": {"type": "commandExecution", "id": "c9", "command": "rm -rf other", "cwd": here, "commandActions": []}})
+            note("item/started", {"threadId": "T1", "turnId": "U1", "item": {"type": "agentMessage", "id": "m1", "text": ""}})
+            # 別の会話の発言（出さない。302番 必須1）
+            note("item/completed", {"threadId": "T2", "turnId": "U9", "completedAtMs": 0, "item": {"type": "agentMessage", "id": "m9", "text": "other thread said"}})
+            message("tools done")
         elif "approve" in text:
             n += 1
             approval(940 + n, command="ls")

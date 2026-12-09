@@ -65,6 +65,7 @@ func probeName(_ e: ConnectionEvent) -> String {
     case .usage(let u): return "usage(\(u.window ?? "-"),\(u.status ?? "-"))"
     case .turnFinished(let err): return "turnFinished(error=\(err))"
     case .ended: return "ended"
+    case .tool(let t): return "tool(\(t.name))"
     }
 }
 func isTurnEnd(_ e: ConnectionEvent) -> Bool { if case .turnFinished = e { return true }; return false }
@@ -780,6 +781,42 @@ if CommandLine.arguments.contains("--hub-mock-probe"), let index = CommandLine.a
         }, "Codex が生成した画像が、画像つきの発言として履歴に入る")
         check(await until(10) { await member(hub2, .codex)?.status == .idle }, "Codex が待機に戻った")
 
+        print("== 直接の組: 画面の末尾（284番）")
+        do {
+            let cs = await member(hub2, .claude)!.target
+            try await hub2.send("usetool please", to: cs)
+            // 最後の Read が出て、作業中の行が消えるまで待つ（途中の画面で比べないように。307番 任意1）
+            check(await until(10) { ((try? await hub2.readScreen(cs, lines: 50)) ?? []).last == "⏺ Read(/tmp/x.txt)" },
+                  "Claude が道具を使った")
+            let claudeScreen = try await hub2.readScreen(cs, lines: 50)
+            let tail = Array(claudeScreen.suffix(5))
+            check(tail == ["› usetool please", "⏺ 道具を使います", "⏺ Bash(ls -la …)", "⏺ 続けます", "⏺ Read(/tmp/x.txt)"],
+                  "Claude の画面: 届いた順（文・道具・文・道具。道具の前後の文はつなげない）。命令は1行目だけ。質問の道具は出さない（\(tail)）")
+            let xs = await member(hub2, .codex)!.target
+            try await hub2.send("usetool please", to: xs)
+            check(await until(10) { await texts(hub2, pairId).contains("tools done") }, "Codex が道具を使った")
+            check(await until(10) { await member(hub2, .codex)?.status == .idle }, "Codex が待機に戻った")
+            let codexScreen = try await hub2.readScreen(xs, lines: 50)
+            let ctail = Array(codexScreen.suffix(4))
+            check(ctail == ["› usetool please", "• Ran git status", "• Edited a.swift, b.swift", "• tools done"],
+                  "Codex の画面: 命令・ファイルの変更・発言。別の会話の命令と発言の始まりは出さない（\(ctail)）")
+            check(!codexScreen.contains { $0.contains("rm -rf other") }, "別の会話の命令は出さない")
+            let historyTexts = await texts(hub2, pairId)
+            check(!codexScreen.contains { $0.contains("other thread said") } && !historyTexts.contains("other thread said"),
+                  "別の会話の発言は、画面にも履歴にも入らない（302番 必須1）")
+            let two = try await hub2.readScreen(xs, lines: 2)
+            check(two == ["• Edited a.swift, b.swift", "• tools done"], "行の数を指定すると末尾だけ（\(two)）")
+            check(!claudeScreen.contains { $0.hasPrefix("⏺") && $0.contains("Codex") }, "画面は人ごと（Claude の画面に Codex の発言は出ない）")
+            let zero = try await hub2.readScreen(xs, lines: 0)
+            check(zero.isEmpty, "行の数が0なら空（302番 任意2）")
+            // 送った文は、返事より上に出る（返事が送り終わりより先に届いても。302番 必須3）
+            try await hub2.send("fastreply now", to: xs)
+            check(await until(10) { await texts(hub2, pairId).contains("fast done") }, "Codex がすばやく返事をした")
+            check(await until(10) { await member(hub2, .codex)?.status == .idle }, "Codex が待機に戻った（すばやい返事）")
+            let fast = Array(try await hub2.readScreen(xs, lines: 50).suffix(3))
+            check(fast == ["› fastreply now", "• Ran echo fast", "• fast done"], "送った文が、返事の道具より上に出る（\(fast)）")
+        } catch { check(false, "画面の末尾: \(error)") }
+
         print("== 直接の組: 名前の変更・作業内容・組の ID")
         try await hub2.renameDirectPair(pairId, name: "新しい名前")
         let renamed = await pairState(hub2)?.name
@@ -918,6 +955,26 @@ if CommandLine.arguments.contains("--hub-mock-probe"), let index = CommandLine.a
         check(await until(10) { await codexCount(hub2, pairId, "pong") == pongs0 + 1 }, "後ろの文は詰まらずに届いた")
         let rejCount = await relayedCount("[Claude から] please reject"), afterCount = await relayedCount("[Claude から] next-one")
         check(rejCount == 0 && afterCount == 1, "断られた文は履歴に入らず、後ろの文は1回だけ入る")
+        // 302番 必須3: 画面の行は送る前に置き、断られた（届いていない）文の行は消す
+        let rejScreen = try await hub2.readScreen(member(hub2, .codex)!.target, lines: 400)
+        check(!rejScreen.contains { $0.contains("please reject") } && rejScreen.contains("› [Claude から] next-one"),
+              "断られた文の行は画面に残らず、後ろの文の行は出る")
+        // 307番 必須1: 画面が上限（400行）まであるときに断られても、それまでの行は押し出されずに残る
+        do {
+            let xt = await member(hub2, .codex)!.target
+            pongs0 = await codexCount(hub2, pairId, "pong")
+            try await hub2.send((1...400).map { "fill \($0)" }.joined(separator: "\n"), to: xt)
+            check(await until(10) { await codexCount(hub2, pairId, "pong") == pongs0 + 1 }, "400行の文が届いた")
+            check(await until(10) { await member(hub2, .codex)?.status == .idle }, "Codex が待機に戻った（400行）")
+            let full = try await hub2.readScreen(xt, lines: 400)
+            let big = (1...400).map { "please reject \($0)" }.joined(separator: "\n")
+            let bigJSON = String(data: try JSONSerialization.data(withJSONObject: ["to": "codex", "from": "claude", "text": big]), encoding: .utf8)!
+            put("\(now + 3)-bigrej.json", bigJSON)
+            check(await until(10) { failedNames().contains("\(now + 3)-bigrej.json") }, "400行の断られた文は failed/ に移った")
+            let afterBig = try await hub2.readScreen(xt, lines: 400)
+            check(full.count == 400 && afterBig == full,
+                  "400行の断られた文のあとも、それまでの400行が残る（\(full.count) → \(afterBig.count)、同じ: \(afterBig == full)）")
+        } catch { check(false, "400行の画面: \(error)") }
         check(await until(5) { outboxJSON().isEmpty && sendingNames().isEmpty }, "outbox・sending/ が空になった（断られたあと）")
 
         // 201番 必須2: sending/ に残った文（送っている途中で止まったもの）は、見回りでは送らない
@@ -949,6 +1006,9 @@ if CommandLine.arguments.contains("--hub-mock-probe"), let index = CommandLine.a
         let warnNr = await hub2.snapshot().sourceErrors[.direct]
         check(warnNr?.contains("届いたか分かりません") == true && warnNr?.contains("noreply") == false, "届いたか分からないと警告が出る（本文は入らない）")
         check(await relayedCount("[Claude から] noreply") == 0, "返事が無い文は履歴に入らない")
+        // 届いたか分からない文の行は、画面に残す（302番 必須3。明確に届いていないときだけ消す）
+        let nrScreen = try await hub2.readScreen(member(hub2, .codex)!.target, lines: 400)
+        check(nrScreen.contains("› [Claude から] noreply"), "届いたか分からない文の行は画面に残る")
         // 開き直すと、sending/ に残っていた文は送らずに failed/ に移る
         try await hub2.openDirectPair(pairId)
         check(await until(15) { await pairState(hub2)?.members.allSatisfy { $0.connection == .connected } == true }, "開き直した（返事なしのあと）")

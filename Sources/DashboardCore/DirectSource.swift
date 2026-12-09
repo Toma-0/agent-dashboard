@@ -6,7 +6,7 @@ import Foundation
 /// - 会話の ID が分かったら PairStore に保存し、openPair で再開する
 /// - 履歴は、このアプリが開いている間に送ったもの・届いた発言だけ（再開前の会話は出ない。178番 D）
 /// - 相方への取り次ぎ（190番）: 子が notify.sh で outbox/ に置いた文を見回りで拾い、相方が空いていれば送る
-public actor DirectSource: ManagedPairSource {
+public actor DirectSource: ManagedPairSource, ScreenPairSource {
     /// つなぎを作る（試しでは、ふりに差し替える）。渡す値は子に渡す環境変数（AGENT_DASHBOARD_PAIR_ID）
     public struct Factory: Sendable {
         public var claude: @Sendable (_ environment: [String: String]) -> AgentConnection
@@ -64,11 +64,24 @@ public actor DirectSource: ManagedPairSource {
         var stored: StoredPair
         var members: [AgentKind: Member] = [.claude: Member(), .codex: Member()]
         var messages: [PairMessage] = []
+        /// 人ごとの画面の末尾の行（届いた文・発言・使った道具。開き直しても残す。284番）
+        var screens: [AgentKind: [ScreenRow]] = [:]
         /// 閉じている（開くまで・閉じたあと）。取り次ぎの見回りをしない
         var closed = true
         /// 取り次げない文を failed/ に移した、などの警告（本文は入れない）。開き直すと消える
         var relayWarning: String?
     }
+
+    /// 画面の1行。entry は足したときのまとまりの番号（送れなかった文の行を、あとから消すため。302番 必須3）
+    private struct ScreenRow {
+        let entry: Int
+        let text: String
+    }
+
+    /// 画面に足したまとまりの通し番号
+    private var screenEntry = 0
+    /// 送っている途中の文のまとまり。届いていないと分かれば消すので、行の上限の数に入れない（307番 必須1）
+    private var pendingScreen = Set<Int>()
 
     public nonisolated let origin = PairOrigin.direct
     /// 子に渡す環境変数
@@ -336,11 +349,17 @@ public actor DirectSource: ManagedPairSource {
         let date = Date()
         // 送る前に手元で running にする（running の知らせが届くまでのあいだに、取り次ぎが割り込まないように）
         let before = markRunning(id: id, kind: target.agent, generation: target.generation)
+        // 画面の行は送る前に置く（すぐ返事が来ても、送った文が返事より上に出るように。302番 必須3）
+        let entry = addScreen(id, target.agent, mark: "›", Self.withImages(text, count: attachments.count), pending: true)
+        // 消さなかったら（送れた・届いたか分からない）、確かな行にする
+        defer { settleScreen(id, target.agent, entry: entry) }
         do { try await Task.detached(priority: .userInitiated) { try connection.send(text, images: images) }.value } catch {
             // 書き始めたあとの失敗（writeUnconfirmed）は届いたかもしれないので、running のままにする（取り次ぎが割り込まないように。
-            // 状態は子からの知らせで直る）。ほかの失敗は届いていないので元に戻す（201番 追記1）
+            // 状態は子からの知らせで直る）。ほかの失敗は届いていないので元に戻す（201番 追記1）。
+            // 画面の行も、届いていないと分かるときだけ消す
             if (error as? ConnectionError) != .writeUnconfirmed {
                 restoreStatus(id: id, kind: target.agent, generation: target.generation, to: before)
+                removeScreen(id, target.agent, entry: entry)
             }
             throw (error as? ConnectionError).map(Self.hubError) ?? error
         }
@@ -515,6 +534,9 @@ public actor DirectSource: ManagedPairSource {
         let date = Date()
         // 送る前に手元で running にする（送っているあいだに idle の知らせが来ても、そちらが後に入る）
         let before = markRunning(id: id, kind: item.to, generation: generation)
+        // 画面の行は送る前に置く（302番 必須3）。届いていないと分かるとき（書けなかった・起動していない・断られた）だけ消す
+        let entry = addScreen(id, item.to, mark: "›", text, pending: true)
+        defer { settleScreen(id, item.to, entry: entry) }
         // 受け付けを待つ（Codex は最長 30 秒）。actor の外で待つ。エラーの文に本文は入れない
         let error = await Self.runConfirmed({ try connection.sendConfirmed(text) })
         // 送っているあいだに組を外したときは、何もしない（消した作業用の場所を作り直さないため）
@@ -522,14 +544,16 @@ public actor DirectSource: ManagedPairSource {
         if let error {
             switch error {
             case .writeFailed, .notRunning:
-                // 届いていないので、手元の running を元に戻す
+                // 届いていないので、手元の running と画面の行を元に戻す
                 restoreStatus(id: id, kind: item.to, generation: generation, to: before)
+                removeScreen(id, item.to, entry: entry)
                 // 届いていない。outbox に戻して、次の見回りで試す。戻せなければ sending/ に残る（開いたときに failed/ へ）
                 if (try? FileManager.default.moveItem(at: sending, to: item.url)) == nil {
                     pairs[id]?.relayWarning = "ワークスペース「\(pairName)」: 送れなかった文（\(name)）を outbox に戻せませんでした。outbox/sending/ に残しています"
                 }
             case .rejected:
                 restoreStatus(id: id, kind: item.to, generation: generation, to: before)
+                removeScreen(id, item.to, entry: entry)
                 let moved = relayMoveToFailed(id, sending)
                 pairs[id]?.relayWarning = "ワークスペース「\(pairName)」: 取り次ぐ文（\(name)）を相手が受け付けませんでした。送り直さずに "
                     + (moved ? "outbox/failed/ に移しました" : "outbox/sending/ に残しています")
@@ -548,6 +572,76 @@ public actor DirectSource: ManagedPairSource {
         guard pairs[id]?.members[item.to]?.generation == generation else { return }
         pairs[id]?.messages.append(PairMessage(source: item.to, from: item.from.map { .agent($0) } ?? .unknown,
                                                to: .agent(item.to), text: text, date: date))
+    }
+
+    // MARK: - 画面の末尾（284番）
+
+    /// 人ごとに覚えておく画面の行の上限
+    static let screenLimit = 400
+
+    /// 画面の末尾を読む。覚えている行の末尾に、今の状態の1行（作業中・答え待ち・起動中・つながっていない）を足す。
+    /// 画面はワークスペースと人ごとなので、宛先の世代・会話 ID は見ない（開き直す前の行も、古い宛先からも読める。302番 任意1）
+    public func readScreen(_ target: TargetKey, lines: Int) async throws -> [String] {
+        guard lines > 0 else { return [] }
+        guard let id = Self.rawId(target.pairId), let runtime = pairs[id], let member = runtime.members[target.agent] else {
+            throw PairHubError.notFound
+        }
+        var status: [String] = []
+        switch member.state {
+        case .connected:
+            if !member.pending.isEmpty { status = ["? 答えを待っています（\(member.pending.count) 件）"] }
+            else if member.status == .running { status = ["✻ 作業中…"] }
+        case .connecting: status = ["… 起動中"]
+        case .failed(let reason), .disconnected(let reason): status = ["✗ つながっていません（\(reason)）"]
+        }
+        let keep = max(0, lines - status.count)
+        return (runtime.screens[target.agent] ?? []).suffix(keep).map(\.text) + status
+    }
+
+    /// 人ごとの画面の行に足す。1行目に印、2行目からは字下げ（端末の見た目に寄せる）。足したまとまりの番号を返す。
+    /// pending は送っている途中の文（settleScreen か removeScreen で片づける）
+    @discardableResult
+    private func addScreen(_ id: String, _ kind: AgentKind, mark: String, _ text: String, pending: Bool = false) -> Int {
+        screenEntry += 1
+        let entry = screenEntry
+        guard pairs[id] != nil else { return entry }
+        let rows = text.split(separator: "\n", omittingEmptySubsequences: false).enumerated()
+            .map { ScreenRow(entry: entry, text: ($0.offset == 0 ? mark + " " : "  ") + String($0.element)) }
+        pairs[id]?.screens[kind, default: []].append(contentsOf: rows)
+        if pending { pendingScreen.insert(entry) }
+        trimScreen(id, kind)
+        return entry
+    }
+
+    /// 送れなかった文の行を消す（ほかの行は残す）
+    private func removeScreen(_ id: String, _ kind: AgentKind, entry: Int) {
+        pendingScreen.remove(entry)
+        pairs[id]?.screens[kind]?.removeAll { $0.entry == entry }
+    }
+
+    /// 送っている途中の文を、確かな行にする（消したあとに呼んでもよい）
+    private func settleScreen(_ id: String, _ kind: AgentKind, entry: Int) {
+        guard pendingScreen.remove(entry) != nil else { return }
+        trimScreen(id, kind)
+    }
+
+    /// 確かな行が上限を超えた分だけ、古い確かな行から捨てる。送っている途中の行は数えず、捨てない
+    /// （送れなかったときに、その行に押し出された行を失わないため。307番 必須1）
+    private func trimScreen(_ id: String, _ kind: AgentKind) {
+        guard let screen = pairs[id]?.screens[kind] else { return }
+        var excess = screen.filter { !pendingScreen.contains($0.entry) }.count - Self.screenLimit
+        guard excess > 0 else { return }
+        var kept: [ScreenRow] = []
+        kept.reserveCapacity(screen.count - excess)
+        for row in screen {
+            if excess > 0, !pendingScreen.contains(row.entry) { excess -= 1; continue }
+            kept.append(row)
+        }
+        pairs[id]?.screens[kind] = kept
+    }
+
+    private static func withImages(_ text: String, count: Int) -> String {
+        count == 0 ? text : text + "\n[画像 \(count) 枚]"
     }
 
     /// 手元で running にする。前の状態を返す
@@ -649,6 +743,12 @@ public actor DirectSource: ManagedPairSource {
             pairs[id]?.messages.append(PairMessage(source: kind, from: .agent(kind), to: .user, text: message.text,
                                                    date: message.date ?? Date(),
                                                    images: message.images.map { PairImage(path: $0.path, caption: $0.prompt) }))
+            addScreen(id, kind, mark: kind == .claude ? "⏺" : "•", Self.withImages(message.text, count: message.images.count))
+        case .tool(let tool):
+            // Claude は「Bash(命令)」、Codex は「Ran 命令」の形（それぞれの端末の見た目に寄せる）
+            let line = kind == .claude ? tool.name + (tool.detail.map { "(\($0))" } ?? "")
+                                       : tool.name + (tool.detail.map { " " + $0 } ?? "")
+            addScreen(id, kind, mark: kind == .claude ? "⏺" : "•", line)
         case .request(let request):
             member.pending.append(request)
             member.pendingDates[request.id] = Date()

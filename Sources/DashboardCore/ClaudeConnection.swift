@@ -203,11 +203,25 @@ public final class ClaudeConnection: AgentConnection, @unchecked Sendable {
             }
         case "assistant":
             let content = (json["message"] as? [String: Any])?["content"] as? [[String: Any]] ?? []
-            let text = content.compactMap { $0["type"] as? String == "text" ? $0["text"] as? String : nil }.joined()
-            if !text.isEmpty {
-                continuation.yield(.message(ConnectionMessage(role: .assistant, text: text,
-                                                              date: Pairs.parseDate(json["timestamp"] as? String))))
+            let date = Pairs.parseDate(json["timestamp"] as? String)
+            // 届いた順に出す。道具（画面の末尾に出す。284番）の前後の文は、つなげずに別の発言にする（302番 必須2）。
+            // 質問の道具は要求として出るので、道具としては出さない
+            var text = ""
+            func flush() {
+                if !text.isEmpty { continuation.yield(.message(ConnectionMessage(role: .assistant, text: text, date: date))) }
+                text = ""
             }
+            for block in content {
+                switch block["type"] as? String {
+                case "text": text += block["text"] as? String ?? ""
+                case "tool_use":
+                    guard let name = block["name"] as? String, name != "AskUserQuestion" else { continue }
+                    flush()
+                    continuation.yield(.tool(.claude(name: name, input: block["input"] as? [String: Any] ?? [:])))
+                default: break
+                }
+            }
+            flush()
         case "control_request":
             handleRequest(json)
         case "control_cancel_request":

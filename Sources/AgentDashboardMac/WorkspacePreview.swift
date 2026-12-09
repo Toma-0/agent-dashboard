@@ -39,17 +39,24 @@ struct WorkspacePreview: View {
                         .background(DashboardTheme.paper, in: RoundedRectangle(cornerRadius: 14))
                         .overlay(RoundedRectangle(cornerRadius: 13).strokeBorder(panelBorder))
                 } else {
-                    let spacing: CGFloat = 8
-                    let width = max(215, (geometry.size.width - CGFloat(agents.count - 1) * spacing)
-                                    / CGFloat(agents.count))
-                    ScrollView(.horizontal) {
-                        HStack(spacing: spacing) {
-                            ForEach(agents) { agent in
-                                PanePreview(agent: agent, showPaneID: agents.filter { $0.kind == agent.kind }.count > 1,
-                                            selected: agent.id == selection, refreshedSections: preview(agent)) { select(agent.id) }
-                                    .id(PaneIdentity(agent))
-                                    .frame(width: width, height: geometry.size.height)
+                    PaneColumns(count: agents.count, size: geometry.size) { width in
+                        ForEach(agents) { agent in
+                            let refreshed = preview(agent)
+                            let sections = refreshed ?? agent.sections
+                            let name = agents.filter { $0.kind == agent.kind }.count > 1
+                                ? paneLabel(agent) : (agent.surfaceTitle.isEmpty ? agent.surfaceRef : agent.surfaceTitle)
+                            let notes = watchNotes(agent)
+                            PanePreview(kind: agent.kind, status: agent.status, selected: agent.id == selection,
+                                        titleDetail: notes.isEmpty ? name : "\(notes) / \(name)",
+                                        watched: agent.kind == .watcher || agent.watchedBy != nil || agent.monitors > 0,
+                                        ctx: agent.ctx, fiveHour: agent.fiveHour, sevenDay: agent.sevenDay,
+                                        progress: agent.taskProgress,
+                                        chat: sections == .empty ? PreviewTypography.lines(for: agent, refreshed: refreshed == nil ? nil : []) : sections.chat,
+                                        sections: sections, select: { select(agent.id) }) {
+                                MemberHistoryButton(kind: agent.kind, path: agent.historyPath)
                             }
+                            .id(PaneIdentity(agent))
+                            .frame(width: width, height: geometry.size.height)
                         }
                     }
                 }
@@ -78,20 +85,68 @@ private struct PaneIdentity: Hashable {
     }
 }
 
-private struct PanePreview: View {
-    let agent: Agent
-    let showPaneID: Bool
+struct PaneColumns<Content: View>: View {
+    let count: Int
+    let size: CGSize
+    @ViewBuilder let content: (CGFloat) -> Content
+
+    var body: some View {
+        let spacing: CGFloat = 8
+        let width = max(215, (size.width - CGFloat(max(0, count - 1)) * spacing) / CGFloat(max(1, count)))
+        ScrollView(.horizontal) { HStack(spacing: spacing) { content(width) } }
+    }
+}
+
+struct DirectPanePreview<Controls: View>: View {
+    let member: MemberState
+    let hub: PairHub
     let selected: Bool
-    let refreshedSections: ScreenSections?
+    let draft: String
     let select: () -> Void
+    @ViewBuilder let controls: () -> Controls
+    @State private var rows: [String] = []
+
+    var body: some View {
+        var sections = ScreenSections.empty
+        let prompt = member.target.agent == .claude ? "❯" : "›"
+        sections.input = (prompt + " " + (selected ? draft : "")).components(separatedBy: "\n")
+        return PanePreview(kind: member.target.agent, status: member.status, selected: selected,
+                           titleDetail: member.task ?? "", watched: false, ctx: member.contextPercent,
+                           fiveHour: member.fiveHour, sevenDay: member.sevenDay, progress: member.progress,
+                           chat: rows, sections: sections, select: select, controls: controls)
+            .task(id: member.target) {
+                while !Task.isCancelled {
+                    let next: [String]
+                    do { next = try await hub.readScreen(member.target, lines: 400) }
+                    catch { next = ["画面の末尾を取得できませんでした"] }
+                    guard !Task.isCancelled else { return }
+                    if next != rows { rows = next }
+                    try? await Task.sleep(for: .seconds(1))
+                }
+            }
+    }
+}
+
+private struct PanePreview<Controls: View>: View {
+    let kind: AgentKind
+    let status: AgentStatus
+    let selected: Bool
+    let titleDetail: String
+    let watched: Bool
+    let ctx, fiveHour, sevenDay: Double?
+    let progress: TaskProgress?
+    let chat: [String]
+    let sections: ScreenSections
+    let select: () -> Void
+    @ViewBuilder let controls: () -> Controls
     @State private var hovering = false
     @State private var glitchTrigger = 0
     @State private var frameOffset: CGFloat = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var frameState: (label: String, color: Color) {
-        if agent.kind == .watcher { return ("見張り中", DashboardTheme.violet) }
-        switch agent.status {
+        if kind == .watcher { return ("見張り中", DashboardTheme.violet) }
+        switch status {
         case .waiting: return ("入力待ち", DashboardTheme.pink)
         case .running: return ("作業中", DashboardTheme.blue)
         case .idle: return ("待機中", DashboardTheme.mint)
@@ -99,19 +154,15 @@ private struct PanePreview: View {
         }
     }
 
-    private var watched: Bool {
-        agent.kind == .watcher || agent.watchedBy != nil || agent.monitors > 0
-    }
-
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 0) {
                 Button(action: select) {
                     HStack(spacing: 6) {
-                        if agent.kind != .watcher {
-                            PaneCat(kind: agent.kind, status: agent.status)
+                        if kind != .watcher {
+                            PaneCat(kind: kind, status: status)
                         }
-                        Text(kindName(agent.kind)).fontWeight(.semibold).foregroundStyle(DashboardTheme.terminalInk)
+                        Text(kindName(kind)).fontWeight(.semibold).foregroundStyle(DashboardTheme.terminalInk)
                         if selected {
                             Text("選択中").fontWeight(.semibold).foregroundStyle(DashboardTheme.sky)
                         }
@@ -127,11 +178,11 @@ private struct PanePreview: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("\(kindName(agent.kind)) / \(titleDetail) の画面を選ぶ")
+                .accessibilityLabel(titleDetail.isEmpty ? "\(kindName(kind)) の画面を選ぶ" : "\(kindName(kind)) / \(titleDetail) の画面を選ぶ")
                 .accessibilityValue(frameState.label)
                 .help(titleDetail)
-                if agent.kind != .watcher {
-                    MemberHistoryButton(kind: agent.kind, path: agent.historyPath)
+                if kind != .watcher {
+                    controls()
                         .padding(.trailing, 8)
                 }
             }
@@ -147,9 +198,9 @@ private struct PanePreview: View {
                 }
                 .allowsHitTesting(false)
             }
-            if agent.kind != .watcher {
+            if kind != .watcher {
                 GeometryReader { geometry in
-                    UsageMeter(label: "ctx", value: agent.ctx, tint: DashboardTheme.sky)
+                    UsageMeter(label: "ctx", value: ctx, tint: DashboardTheme.sky)
                         .frame(width: (geometry.size.width - 32) / 3)
                         .frame(maxHeight: .infinity)
                 }
@@ -159,24 +210,20 @@ private struct PanePreview: View {
             }
 
             GeometryReader { geometry in
-                let sections = refreshedSections ?? agent.sections
                 let height = geometry.size.height
                 VStack(alignment: .leading, spacing: 0) {
-                    let chat = sections == .empty
-                        ? PreviewTypography.lines(for: agent, refreshed: refreshedSections == nil ? nil : [])
-                        : sections.chat
                     HStack(spacing: 0) {
-                        PaneTerminal(lines: chat, kind: agent.kind, muted: watched, select: select)
+                        PaneTerminal(lines: chat, kind: kind, muted: watched, select: select)
                             .frame(maxHeight: .infinity)
-                            .accessibilityLabel("\(kindName(agent.kind)) のチャット")
-                        if agent.kind != .watcher {
+                            .accessibilityLabel("\(kindName(kind)) のチャット")
+                        if kind != .watcher {
                             VStack(spacing: 4) {
-                                if let progress = agent.taskProgress {
+                                if let progress = progress {
                                     TaskProgressRing(done: progress.done, total: progress.total)
                                 }
                                 HStack(spacing: 6) {
-                                    LimitLevelMeter(label: "5h", value: agent.fiveHour)
-                                    LimitLevelMeter(label: "7d", value: agent.sevenDay)
+                                    LimitLevelMeter(label: "5h", value: fiveHour)
+                                    LimitLevelMeter(label: "7d", value: sevenDay)
                                 }
                             }
                             .padding(.horizontal, 6)
@@ -207,9 +254,8 @@ private struct PanePreview: View {
         .background(panel)
         .clipShape(RoundedRectangle(cornerRadius: 11))
         .overlay {
-            let sections = refreshedSections ?? agent.sections
-            let done = sections.status.contains { PreviewTypography.tone(for: $0, kind: agent.kind) == .done }
-            if !reduceMotion && agent.kind != .watcher && (agent.status == .running || agent.status == .waiting) {
+            let done = sections.status.contains { PreviewTypography.tone(for: $0, kind: kind) == .done }
+            if !reduceMotion && kind != .watcher && (status == .running || status == .waiting) {
                 TimelineView(.animation(minimumInterval: 1.0 / 12)) { context in
                     frameLight(time: context.date.timeIntervalSinceReferenceDate, done: done)
                 }
@@ -234,7 +280,7 @@ private struct PanePreview: View {
             }
         }
         .onHover { hovering = $0 }
-        .onChange(of: agent.status) { _, _ in
+        .onChange(of: status) { _, _ in
             if !reduceMotion { glitchTrigger += 1 }
         }
         .task(id: glitchTrigger) {
@@ -254,12 +300,12 @@ private struct PanePreview: View {
     private func frameLight(time: TimeInterval?, done: Bool) -> some View {
         let shape = RoundedRectangle(cornerRadius: 11)
         let color = frameState.color
-        let pulse = agent.status == .waiting ? time.map { (sin($0 * 2.5) + 1) * 0.5 } ?? 1 : 1
+        let pulse = status == .waiting ? time.map { (sin($0 * 2.5) + 1) * 0.5 } ?? 1 : 1
         let thickness: CGFloat = selected ? 2 : 1
         return shape.strokeBorder(color.opacity(0.54 + 0.3 * pulse), lineWidth: thickness)
             .shadow(color: color.opacity((selected || hovering ? 0.65 : 0.42) * pulse), radius: 5)
             .overlay {
-                if agent.status == .running, let time {
+                if status == .running, let time {
                     let angle = Angle.degrees(time.truncatingRemainder(dividingBy: 3) * 120)
                     shape.strokeBorder(
                         AngularGradient(colors: [.clear, .clear, DashboardTheme.sky, .clear],
@@ -288,7 +334,7 @@ private struct PanePreview: View {
                 .frame(width: 34)
                 .accessibilityHidden(true)
                 .onTapGesture(perform: select)
-            PaneTerminal(lines: lines, kind: agent.kind, muted: muted || watched, followsBottom: false, select: select)
+            PaneTerminal(lines: lines, kind: kind, muted: muted || watched, followsBottom: false, select: select)
         }
             .frame(height: min(limit, CGFloat(lines.count) * PreviewTypography.lineHeight + 6))
             .overlay(alignment: .top) {
@@ -299,11 +345,6 @@ private struct PanePreview: View {
             .accessibilityLabel(label)
     }
 
-    private var titleDetail: String {
-        let name = showPaneID ? paneLabel(agent) : (agent.surfaceTitle.isEmpty ? agent.surfaceRef : agent.surfaceTitle)
-        let notes = watchNotes(agent)
-        return notes.isEmpty ? name : "\(notes) / \(name)"
-    }
 }
 
 private struct LimitLevelMeter: View {

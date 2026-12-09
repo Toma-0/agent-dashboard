@@ -214,9 +214,13 @@ extension PairSource {
     public func warning() async -> String? { nil }
 }
 
-/// 端末の操作ができる持ち主（cmux だけ。178番 追記1 任意1）
-public protocol TerminalPairSource: PairSource {
+/// 画面の末尾を読める持ち主（cmux は端末の画面、直接の組は会話・道具・状態から作った行。284番）
+public protocol ScreenPairSource: PairSource {
     func readScreen(_ target: TargetKey, lines: Int) async throws -> [String]
+}
+
+/// 端末の操作ができる持ち主（cmux だけ。178番 追記1 任意1）
+public protocol TerminalPairSource: ScreenPairSource {
     func sendKey(_ key: String, to target: TargetKey, replyTo: RequestKey?, check: SendCheck?) async throws
 }
 
@@ -291,7 +295,7 @@ public actor PairHub {
     // MARK: - 端末の操作（cmux の組だけ）
 
     public func readScreen(_ target: TargetKey, lines: Int) async throws -> [String] {
-        guard let source = try owner(target.pairId) as? TerminalPairSource else { throw PairHubError.notSupported }
+        guard let source = try owner(target.pairId) as? ScreenPairSource else { throw PairHubError.notSupported }
         return try await source.readScreen(target, lines: lines)
     }
 

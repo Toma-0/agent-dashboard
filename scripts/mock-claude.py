@@ -56,6 +56,15 @@ if sc == "pair":
             e = os.environ
             emit(text("env=" + "|".join(e.get(k, "") for k in ["AGENT_DASHBOARD_PAIR_ID", "AGENT_DASHBOARD_DIR", "AGENT_DASHBOARD_AGENT"])
                       + "|cmux=" + e.get("CMUX_WORKSPACE_ID", ""))); result()
+        elif "usetool" in m["message"]["content"]:
+            # 道具を使ったふり（284番 画面の末尾）: 文・Bash（2行の命令）・Read・質問（画面には出さない）を1つの発言で
+            emit({"type": "assistant", "message": {"content": [
+                {"type": "text", "text": "道具を使います"},
+                {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "ls -la\necho two", "description": "d"}},
+                {"type": "text", "text": "続けます"},
+                {"type": "tool_use", "id": "t2", "name": "Read", "input": {"file_path": "/tmp/x.txt"}},
+                {"type": "tool_use", "id": "t3", "name": "AskUserQuestion", "input": {"questions": []}}]}})
+            result()
         elif "askmulti" in m["message"]["content"] or "askdup" in m["message"]["content"]:
             n += 1
             multi = "askmulti" in m["message"]["content"]

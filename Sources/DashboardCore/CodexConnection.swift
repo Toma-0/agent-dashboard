@@ -449,9 +449,14 @@ public final class CodexConnection: AgentConnection, @unchecked Sendable {
         case "turn/started":
             guard isCurrentThread(params) else { break }
             currentTurnId = (params["turn"] as? [String: Any])?["id"] as? String
+        case "item/started":
+            // 道具を使い始めた（画面の末尾に出す。今の会話のものだけ。284番）
+            guard isCurrentThread(params), let tool = Self.tool(params["item"] as? [String: Any] ?? [:]) else { break }
+            continuation.yield(.tool(tool))
         case "item/completed":
             let item = params["item"] as? [String: Any] ?? [:]
-            if item["type"] as? String == "agentMessage", let text = item["text"] as? String, !text.isEmpty {
+            // 発言も今の会話のものだけ出す（別の会話の発言が画面と履歴に入らないように。302番 必須1）
+            if item["type"] as? String == "agentMessage", isCurrentThread(params), let text = item["text"] as? String, !text.isEmpty {
                 let date = (params["completedAtMs"] as? Double).map { Date(timeIntervalSince1970: $0 / 1000) }
                 continuation.yield(.message(ConnectionMessage(role: .assistant, text: text, date: date)))
             } else if item["type"] as? String == "imageGeneration", isCurrentThread(params) {
@@ -512,6 +517,23 @@ public final class CodexConnection: AgentConnection, @unchecked Sendable {
     }
 
     /// 確かめた今の会話の知らせ・要求か。会話が決まる前・ID が無い・型ちがい・別の会話は false（176番 必須1）
+    /// 道具の項目から、画面に出す名前と一言を作る。道具でない項目（発言・考えなど）は nil
+    static func tool(_ item: [String: Any]) -> ConnectionTool? {
+        switch item["type"] as? String {
+        case "commandExecution": return ConnectionTool(name: "Ran", detail: item["command"] as? String)
+        case "fileChange":
+            let paths = (item["changes"] as? [[String: Any]] ?? []).compactMap { $0["path"] as? String }
+            return ConnectionTool(name: "Edited", detail: paths.isEmpty ? nil : paths.joined(separator: ", "))
+        case "webSearch": return ConnectionTool(name: "Searched", detail: item["query"] as? String)
+        case "mcpToolCall":
+            let name = [item["server"] as? String, item["tool"] as? String].compactMap { $0 }.joined(separator: ".")
+            return ConnectionTool(name: name.isEmpty ? "Tool" : name, detail: nil)
+        case "dynamicToolCall": return ConnectionTool(name: (item["tool"] as? String) ?? "Tool", detail: nil)
+        case "imageView": return ConnectionTool(name: "Viewed", detail: item["path"] as? String)
+        default: return nil
+        }
+    }
+
     private func isCurrentThread(_ params: [String: Any]) -> Bool {
         guard let threadId, let got = params["threadId"] as? String else { return false }
         return got == threadId
