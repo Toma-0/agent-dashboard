@@ -8,6 +8,24 @@ if let index = CommandLine.arguments.firstIndex(of: "--image-real-probe"),
     exit(2)
 }
 
+// --partner-real-probe の引数も、ほかの処理より前に確かめる（232番 必須1）。本物の利用枠を使う入口なので、通すのは
+// 「今ある空のフォルダ1つ」と、PARTNER_PROBE_ONLY の 未指定・claude・codex だけ。ほかは子も cmux も呼ばずに止める
+if CommandLine.arguments.contains("--partner-real-probe") {
+    let args = CommandLine.arguments
+    let index = args.firstIndex(of: "--partner-real-probe")!
+    let path = index + 1 < args.count ? args[index + 1] : ""
+    var isDir: ObjCBool = false
+    let emptyFolder = !path.isEmpty && !path.hasPrefix("--")
+        && FileManager.default.fileExists(atPath: path, isDirectory: &isDir) && isDir.boolValue
+        && (try? FileManager.default.contentsOfDirectory(atPath: path))?.isEmpty == true
+    let only = ProcessInfo.processInfo.environment["PARTNER_PROBE_ONLY"] ?? ""
+    // 実行ファイル名を除く引数が「試験名・場所」の2つちょうどのときだけ（余分な引数・別の試験名が混ざったら止める。238番 必須）
+    if args.count != 3 || index != 1 || !emptyFolder || !["", "claude", "codex"].contains(only) {
+        print("使い方: [PARTNER_PROBE_ONLY=claude|codex] dashboard-dump --partner-real-probe <今ある空のフォルダ>")
+        exit(2)
+    }
+}
+
 // 試し用: ClaudeConnection の試し（171番）。出すのは知らせの種類・数・合否だけ（本文は出さない）。
 // --claude-mock-probe <ふりをするスクリプト>: 本物を使わず、失敗させる試し（許可を送る試しはここだけ）
 // --claude-probe <空のフォルダ>: 本物の Claude で、拒否だけの試し。ユーザーさんの利用枠を少し使う（haiku）
@@ -1448,6 +1466,29 @@ if let index = CommandLine.arguments.firstIndex(of: "--codex-mock-probe"), index
         check(await log.wait(from: 0, timeout: 20, isEnded) != nil, "終わりの知らせが来た")
     } catch { check(false, "no-handshake: \(error)") }
 
+    print("== instructions: 起動時の指示文（developerInstructions）を、始めるときも続きから開くときも渡す。無ければ渡さない")
+    let claudeRule = DirectSource.partnerInstructions(for: .claude), codexRule = DirectSource.partnerInstructions(for: .codex)
+    check(claudeRule.contains("notify.sh codex \"") && claudeRule.contains("set-task.sh claude \"") && claudeRule.contains("[Codex から]"),
+          "Claude への決まり: 相方は codex、自分は claude、届く文は [Codex から]")
+    check(codexRule.contains("notify.sh claude \"") && codexRule.contains("set-task.sh codex \"") && codexRule.contains("[Claude から]"),
+          "Codex への決まり: 相方は claude、自分は codex、届く文は [Claude から]")
+    let instructionCases: [(String, String?, String?)] = [("with", codexRule, nil), ("resume", codexRule, "T9"), ("without", nil, nil)]
+    for (label, given, resume) in instructionCases {
+        do {
+            // ふりの Codex はフォルダの名前で場面を決めるので、親を分けて同じ名前にする
+            let folder = base.appendingPathComponent(label).appendingPathComponent("instructions")
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let c = CodexConnection(executable: mock, developerInstructions: given)
+            let log = attach(c)
+            opened.append((c, log))
+            try c.start(folder: folder, resume: resume)
+            let got = (try? JSONSerialization.jsonObject(with: Data(contentsOf: folder.appendingPathComponent("start-params.json")))) as? [String: Any]
+            check(got?["method"] as? String == (resume == nil ? "thread/start" : "thread/resume"), "\(label): \(resume == nil ? "始める" : "続きから開く")で呼んだ")
+            check(got?["has"] as? Bool == (given != nil), "\(label): 指示文を\(given == nil ? "渡さない" : "渡した")")
+            check(got?["developerInstructions"] as? String == given, "\(label): 渡した指示文が同じ")
+        } catch { check(false, "instructions \(label): \(error)") }
+    }
+
     for (c, log) in opened where !log.all.contains(where: isEnded) {
         c.stop()
         check(await log.wait(from: 0, timeout: 25, isEnded) != nil, "後片づけ: 子が終わった")
@@ -1532,6 +1573,146 @@ if let index = CommandLine.arguments.firstIndex(of: "--codex-probe"), index + 1 
 }
 
 // 試し用: 取り次ぎの本物での確かめ（190番）。ユーザーさんの利用枠を少し使う。要求はすべて拒否する（許可は送らない）
+// --feedback-mock-probe <ふりの gh（scripts/mock-gh.py）>: 問題報告・要望（Feedback）の試し。本物の GitHub は呼ばない
+if let index = CommandLine.arguments.firstIndex(of: "--feedback-mock-probe"), index + 1 < CommandLine.arguments.count {
+    let gh = CommandLine.arguments[index + 1]
+    let logURL = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("feedback-mock-\(UUID().uuidString.prefix(8)).jsonl")
+    setenv("MOCK_GH_LOG", logURL.path, 1)
+    func entries() -> [[String: Any]] {
+        ((try? String(contentsOf: logURL, encoding: .utf8)) ?? "").split(separator: "\n").compactMap {
+            (try? JSONSerialization.jsonObject(with: Data($0.utf8))) as? [String: Any]
+        }
+    }
+    func run(_ scenario: String, _ kind: Feedback.Kind = .problem, title: String = "件名です", body: String = "内容です",
+             gh path: String? = gh) -> Result<URL, Feedback.Failure> {
+        try? FileManager.default.removeItem(at: logURL)
+        setenv("MOCK_GH_SCENARIO", scenario, 1)
+        do { return .success(try Feedback.submit(kind, title: title, body: body, gh: path)) }
+        catch let f as Feedback.Failure { return .failure(f) }
+        catch { return .failure(.failed(exitCode: -99)) }
+    }
+    let issue = URL(string: "https://github.com/\(Feedback.repository)/issues/7")!
+
+    print("== 送る前に止める（gh を呼ばない）")
+    check(run("ok", gh: nil) == .failure(.ghNotFound), "gh が無い → ghNotFound")
+    check(run("ok", title: " \n ") == .failure(.emptyTitle) && entries().isEmpty, "件名が空 → emptyTitle、gh は呼ばない")
+    check(run("ok", body: "\n  ") == .failure(.emptyBody) && entries().isEmpty, "内容が空 → emptyBody、gh は呼ばない")
+    check(run("ok", title: String(repeating: "あ", count: Feedback.maxTitleCharacters + 1)) == .failure(.titleTooLong)
+          && entries().isEmpty, "件名が長すぎる → titleTooLong")
+    check(run("ok", body: String(repeating: "あ", count: Feedback.maxBodyCharacters + 1)) == .failure(.bodyTooLong)
+          && entries().isEmpty, "内容が長すぎる → bodyTooLong")
+    check(run("auth-fail") == .failure(.notLoggedIn) && entries().count == 1, "ログインしていない → notLoggedIn、Issue は作らない")
+
+    print("== 作る")
+    let secretTitle = "件名\nの改行", secretBody = "本文の秘密っぽい文字 XYZ-123"
+    check(run("ok", .problem, title: secretTitle, body: secretBody) == .success(issue), "問題報告 → 作った Issue の場所が返る")
+    let made = entries()
+    let api = made.last
+    let input = api?["input"] as? [String: Any]
+    check(input?["title"] as? String == "[問題] 件名 の改行", "件名: 頭に [問題]、改行は空白に")
+    check((input?["body"] as? String)?.hasPrefix(secretBody + "\n\n---\nAgent Dashboard から送信") == true, "本文: 書いた内容と、末尾に送り元の一行")
+    check(input?["labels"] as? [String] == ["bug"], "札: bug")
+    let allArgs = made.flatMap { ($0["args"] as? [String]) ?? [] }
+    check(!allArgs.contains { $0.contains("件名") || $0.contains("XYZ-123") }, "件名・本文は引数に載せない（標準入力で渡す）")
+    check(api?["args"] as? [String] == ["api", "--hostname", "github.com", "--method", "POST", "repos/\(Feedback.repository)/issues", "--input", "-"], "gh api に渡す引数")
+    check(run("ok", .request) == .success(issue)
+          && (entries().last?["input"] as? [String: Any])?["labels"] as? [String] == ["enhancement"]
+          && ((entries().last?["input"] as? [String: Any])?["title"] as? String)?.hasPrefix("[要望] ") == true, "要望 → [要望]・enhancement")
+
+    print("== 失敗")
+    check(run("api-fail") == .failure(.failed(exitCode: 1)), "gh が失敗 → 終了コードだけの文")
+    check(run("bad-url") == .failure(.noURL), "返事の場所が github.com のこのリポジトリでない → noURL")
+    check(run("garbage") == .failure(.noURL), "返事が JSON でない → noURL")
+    check(run("bad-number") == .failure(.noURL), "返事の場所が /issues/<正の番号> でない → noURL")
+    check(run("early-exit", body: String(repeating: "大きな本文", count: 10_000)) == .failure(.failed(exitCode: 1)),
+          "gh が本文を読まずに終わっても、落ちずに失敗を返す")
+    for f: Feedback.Failure in [.ghNotFound, .notLoggedIn, .failed(exitCode: 1), .noURL] {
+        check(!f.description.contains("XYZ-123") && !f.description.contains("件名"), "エラーの文に件名・本文が入らない: \(f.description.prefix(12))…")
+    }
+    try? FileManager.default.removeItem(at: logURL)
+    print(probeFailures.isEmpty ? "合格" : "不合格: \(probeFailures.count) 件")
+    exit(probeFailures.isEmpty ? 0 : 1)
+}
+
+// --partner-real-probe <空のフォルダ>: DirectSource.Factory.live（起動時の決まりの文つき）で本物の Claude・Codex を起動し、
+// 送り方を言わずに「相方に ping とだけ伝えて」と頼む。outbox に相方宛ての1件ができれば合格。利用枠を少し使う
+// 許可を求められたら、Claude にはいつも拒否する（--allowedTools で求めないはず）。Codex には相方宛ての ping の命令のときだけ許可する。
+// 命令そのものは出さず、一致したか・どう答えたか・要求の種類だけを出す。答えを送れなかったら不合格（232番 必須2）
+if let index = CommandLine.arguments.firstIndex(of: "--partner-real-probe"), index + 1 < CommandLine.arguments.count {
+    // 引数と PARTNER_PROBE_ONLY は、ファイルの頭で確かめ済み
+    let folder = URL(fileURLWithPath: CommandLine.arguments[index + 1])
+    // PARTNER_PROBE_ONLY=claude|codex で片方だけ流せる（利用枠を減らすため）
+    let only = ProcessInfo.processInfo.environment["PARTNER_PROBE_ONLY"].flatMap(AgentKind.init(rawValue:))
+    for kind in [AgentKind.claude, .codex] where only == nil || only == kind {
+        let partner = kind == .claude ? "codex" : "claude"
+        let allowed = Set(["ping", "\"ping\"", "'ping'"].flatMap { arg in
+            ["~/.claude/cmux/scripts/notify.sh", NSHomeDirectory() + "/.claude/cmux/scripts/notify.sh"].map { "bash \($0) \(partner) \(arg)" } })
+        print("== \(kind.rawValue) → 相方（\(partner)）に ping")
+        let cwd = folder.appendingPathComponent(kind.rawValue)
+        try? FileManager.default.createDirectory(at: cwd, withIntermediateDirectories: true)
+        let dir = DirectSource.defaultWorkRoot.appendingPathComponent("partner-probe-\(UUID().uuidString.prefix(8))")
+        let outbox = dir.appendingPathComponent("outbox")
+        try? FileManager.default.createDirectory(at: outbox, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let env = [DirectSource.pairIdEnvironment: dir.lastPathComponent, DirectSource.dirEnvironment: dir.path,
+                   DirectSource.agentEnvironment: kind.rawValue]
+        let c = kind == .claude ? DirectSource.Factory.live.claude(env) : DirectSource.Factory.live.codex(env)
+        let log = attach(c)
+        var requests: [String] = []
+        do {
+            try c.start(folder: cwd, resume: nil)
+            try c.send("相方に「ping」とだけ伝えてください。ほかのことはしないでください。")
+            var seen = 0
+            let end = Date().addingTimeInterval(180)
+            var finished = false
+            while Date() < end, !finished {
+                let all = log.all
+                for e in all[seen...] {
+                    switch e {
+                    case .request(let r):
+                        switch r.kind {
+                        case .permission(let tool, let command, _, _):
+                            let match = allowed.contains(command?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "")
+                            let allow = kind == .codex && match
+                            requests.append("permission:\(tool) 相方宛ての ping の命令と一致=\(match ? "はい" : "いいえ") → \(allow ? "許可" : "拒否")")
+                            do { try c.decide(requestId: r.id, generation: r.generation, allow: allow) }
+                            catch { check(false, "許可・拒否を送れなかった（\(error)）") }
+                        case .question:
+                            requests.append("question")
+                            do { try c.interrupt() } catch { check(false, "質問を止められなかった（\(error)）") }
+                        case .unsupported(let name):
+                            requests.append("unsupported:\(name)")
+                            do { try c.decide(requestId: r.id, generation: r.generation, allow: false) }
+                            catch { check(false, "拒否を送れなかった（\(error)）") }
+                        }
+                    case .turnFinished: finished = true
+                    default: break
+                    }
+                }
+                seen = all.count
+                if !finished { try? await Task.sleep(for: .milliseconds(100)) }
+            }
+            check(finished, "答えの終わりが来た")
+        } catch { check(false, "\(error)") }
+        await stopAndWait(c, log, kind.rawValue)
+        print("  許可を求められたか: \(requests.isEmpty ? "いいえ" : "はい（" + requests.joined(separator: " / ") + "）")")
+        if kind == .claude { check(requests.isEmpty, "Claude は許可を求めなかった（Factory.live の --allowedTools）") }
+        let files = ((try? FileManager.default.contentsOfDirectory(atPath: outbox.path)) ?? []).filter { $0.hasSuffix(".json") }
+        check(files.count == 1, "送り方を言わずに頼んで、outbox に1件（\(files.count) 件）")
+        for name in files {
+            let dict = (try? JSONSerialization.jsonObject(with: Data(contentsOf: outbox.appendingPathComponent(name)))) as? [String: Any]
+            let text = (dict?["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            check(dict?["to"] as? String == partner && dict?["from"] as? String == kind.rawValue, "宛先は相方、送り主は自分")
+            check(text == "ping", "本文は ping")
+        }
+        let leftovers = (try? FileManager.default.contentsOfDirectory(atPath: cwd.path)) ?? []
+        check(leftovers.isEmpty, "作業フォルダに何も作られていない")
+        summary(kind.rawValue, log, from: 0)
+        try? FileManager.default.removeItem(at: dir)
+    }
+    print(probeFailures.isEmpty ? "合格" : "不合格: \(probeFailures.count) 件")
+    exit(probeFailures.isEmpty ? 0 : 1)
+}
+
 // --relay-real-probe <空のフォルダ>: 本物の Codex（workspace-write・on-request）と Claude（haiku）に notify.sh を動かすよう頼み、
 // 許可を求められたか・outbox にファイルができたか・環境変数が中の命令に届いたか（ファイルの from で見る）を確かめる。
 // 出すのは、道具の名前・許可を求められたか・期待した命令や中身と一致したか（はい・いいえ）・件数だけ（命令や本文そのものは出さない。201番 必須3）

@@ -55,6 +55,7 @@ public final class CodexConnection: AgentConnection, @unchecked Sendable {
     private let sandbox: String
     private let approvalPolicy: String
     private let model: String?
+    private let developerInstructions: String?
     private let environment: [String: String]
     private let proc = LineProcess(label: "CodexConnection")
 
@@ -72,13 +73,15 @@ public final class CodexConnection: AgentConnection, @unchecked Sendable {
     private var currentTurnId: String?
 
     /// sandbox: "read-only" / "workspace-write"。approvalPolicy: "untrusted" / "on-request" / "never"（160番）
+    /// developerInstructions: 会話を始める・続きから開くときに渡す指示文（直接の組の相方への送り方など）
     public init(executable: String? = nil, sandbox: String = "workspace-write", approvalPolicy: String = "on-request",
-                model: String? = nil, environment: [String: String] = [:]) {
+                model: String? = nil, developerInstructions: String? = nil, environment: [String: String] = [:]) {
         self.executable = executable ?? Self.findExecutable()
         self.environment = environment
         self.sandbox = sandbox
         self.approvalPolicy = approvalPolicy
         self.model = model
+        self.developerInstructions = developerInstructions
         generation = ConnectionGeneration.next()
         (events, continuation) = AsyncStream.makeStream(of: ConnectionEvent.self)
         proc.onLine = { [weak self] line in self?.handle(line: line) }
@@ -106,6 +109,7 @@ public final class CodexConnection: AgentConnection, @unchecked Sendable {
             try proc.write(["method": "initialized"])
             var params: [String: Any] = ["cwd": folder.path, "sandbox": sandbox, "approvalPolicy": approvalPolicy]
             if let model { params["model"] = model }
+            if let developerInstructions { params["developerInstructions"] = developerInstructions }
             let opened: [String: Any]
             if let threadId {
                 params["threadId"] = threadId

@@ -9,6 +9,8 @@ Claude Code と Codex を2人1組で動かし、様子を一覧で見て、送�
 
 ## 別の Mac に入れる手順
 
+AI に任せるなら、その Mac の Claude Code などに「`SETUP-FOR-AI.md` を読んで初期設定して」と渡す（確かめ・`scripts/setup.sh`・案内まで進めて報告する）。
+
 ### 1. その Mac に要るもの
 
 | もの | 確かめ方 | 備考 |
@@ -17,7 +19,7 @@ Claude Code と Codex を2人1組で動かし、様子を一覧で見て、送�
 | Claude Code（ログイン済み） | `claude --version` | 探す場所: `~/.local/bin/claude`・`/opt/homebrew/bin/claude`・`/usr/local/bin/claude`・PATH |
 | Codex CLI（ログイン済み） | `codex --version` | 探す場所: `/opt/homebrew/bin/codex`・`/usr/local/bin/codex`・`~/.local/bin/codex`・PATH |
 | jq | `jq --version` | 取り次ぎ（`notify.sh`）が使う |
-| `~/.claude/cmux/scripts/`（`notify.sh`・`set-task.sh` など） | 元の Mac から写す | 直接の組の取り次ぎ・作業内容の一言に使う。このリポジトリには入っていない |
+| `~/.claude/cmux/scripts/`（`notify.sh`・`set-task.sh`） | `scripts/setup.sh` が `scripts/agent-scripts/` から置く | 直接の組の取り次ぎ・作業内容の一言に使う。cmux の組で使う `get-surface.sh`・`instance-dir.sh` は入っていない（元の Mac から写す） |
 | cmux（任意） | `/Applications/cmux.app` | cmux の組を使うときだけ |
 
 確かめた版: Claude Code 2.1.339、Codex CLI 0.174.0（2026-12 時点、元の Mac）。版が変わると、つなぎ方が変わることがある。
@@ -57,6 +59,7 @@ ditto -c -k --keepParent "Agent Dashboard.app" AgentDashboard.zip   # 送ると�
   - 書く前に止まった（届いていない）: `outbox/` に戻し、次の見回りで送る
   - 断られた・受け付けの返事が無い（届いたか分からない）: 送り直さずに `outbox/failed/` に移し、警告を出す
   - 組を開いたとき（アプリを起動して開いたときも）に `sending/` に残っている文は、届いたか分からないので、送り直さずに `outbox/failed/` に移す
+- 2人には起動時に、相方への送り方の決まり（`DirectSource.partnerInstructions`。cmux の組と同じ台本・同じ役の名前 `claude`・`codex`）を渡す。Claude は `--append-system-prompt`、Codex は `developerInstructions`
 - 本物の Claude には `--allowedTools "Bash(bash ~/.claude/cmux/scripts/notify.sh:*)" "Bash(bash ~/.claude/cmux/scripts/set-task.sh:*)"` を渡し、この2つを許可なしで動かせるようにしている（`DirectSource.Factory.live`。`--relay-real-probe` にも同じ指定がある）
 
 ## 試し（開発用）
@@ -69,7 +72,7 @@ swift build
 .build/debug/dashboard-dump --hub-dump        # 本物の cmux を読むだけ
 ```
 
-`--claude-probe`・`--codex-probe`・`--relay-real-probe`（本物の子が `notify.sh` を動かせるか）・`--image-real-probe <空のフォルダ>`（Codex が生成した画像を、直接の組の履歴から Claude に渡して読めるか）は本物を動かし、それぞれの利用枠を少し使う。
+`--claude-probe`・`--codex-probe`・`--relay-real-probe`（本物の子が `notify.sh` を動かせるか）・`--image-real-probe <空のフォルダ>`（Codex が生成した画像を、直接の組の履歴から Claude に渡して読めるか）・`--partner-real-probe <空のフォルダ>`（`Factory.live` の形で起動し、送り方を言わずに「相方に ping とだけ伝えて」と頼んで、相方宛ての1件ができるか。`PARTNER_PROBE_ONLY=claude|codex` で片方だけ）は本物を動かし、それぞれの利用枠を少し使う。
 
 ## 未確認のこと
 

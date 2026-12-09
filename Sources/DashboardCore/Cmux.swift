@@ -56,7 +56,8 @@ public enum CmuxError: Error, Equatable, CustomStringConvertible {
 }
 
 /// プロセスを動かして待つ。時間切れなら止めて CmuxError.timedOut。
-func runProcess(_ path: String, _ args: [String], timeout: TimeInterval = 5) throws -> String {
+/// input: 標準入力に書いて閉じる中身（引数に載せたくない本文を渡すため。ほかのプロセスから引数は見える）
+func runProcess(_ path: String, _ args: [String], timeout: TimeInterval = 5, input: Data? = nil) throws -> String {
     let process = Process()
     process.executableURL = URL(fileURLWithPath: path)
     process.arguments = args
@@ -65,10 +66,22 @@ func runProcess(_ path: String, _ args: [String], timeout: TimeInterval = 5) thr
     process.standardOutput = out
     process.standardError = err
     // 出力を閉じたあとも動き続けるプロセスでも、終わるのを待つところまで同じ期限で止める（200番 必須3）
+    let inPipe = input.map { _ in Pipe() }
+    if let inPipe {
+        process.standardInput = inPipe
+        // 相手が先に終わって閉じた pipe に書いても、アプリが落ちないようにする（書き込みはエラーになる）
+        signal(SIGPIPE, SIG_IGN)
+    }
     let exited = DispatchSemaphore(value: 0)
     process.terminationHandler = { _ in exited.signal() }
     let deadline = DispatchTime.now() + timeout
     do { try process.run() } catch { throw CmuxError.launchFailed }
+    if let inPipe, let input {
+        DispatchQueue.global().async {
+            try? inPipe.fileHandleForWriting.write(contentsOf: input)
+            try? inPipe.fileHandleForWriting.close()
+        }
+    }
     // 出力が大きいと詰まるので、待つ前に読み始める
     var outData = Data()
     var errData = Data()

@@ -41,6 +41,11 @@ def handshake(rate_limits=True):
     m = read()  # initialized
     m = read()
     p = m["params"]
+    if sc == "instructions":
+        # 受け取った指示文を作業フォルダに書く（試しが照らし合わせる）
+        with open(os.path.join(here, "start-params.json"), "w") as f:
+            json.dump({"method": m.get("method"), "has": "developerInstructions" in p,
+                       "developerInstructions": p.get("developerInstructions")}, f, ensure_ascii=False)
     r = {"thread": {"id": p.get("threadId", "T1")}, "model": "mock-model", "cwd": p["cwd"],
          "sandbox": SANDBOX[p["sandbox"]], "approvalPolicy": p["approvalPolicy"], "approvalsReviewer": "user"}
     if sc == "weak-sandbox": r["sandbox"] = {"type": "dangerFullAccess"}
@@ -277,6 +282,9 @@ elif sc == "turn-bare-busy":
     emit({"id": m["id"]})
     time.sleep(1.5)
     message("late"); turn_done(); status("idle")
+    read(30)
+elif sc == "instructions":
+    handshake()
     read(30)
 elif sc == "stall":
     # 起動のあと入力を読まない（203番 必須1: 書き始めてから期限切れ）

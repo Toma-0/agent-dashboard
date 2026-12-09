@@ -17,6 +17,7 @@ public actor DirectSource: ManagedPairSource {
         /// ふりの Codex は、組のフォルダ名で場面を選ぶ（名前が pair のフォルダを使う）
         /// 本物の Claude にだけ、notify.sh・set-task.sh を許可なしで動かせる指定を足す（201番。くろが本物で確かめた形。
         /// dashboard-dump の --relay-real-probe にも同じ文字列がある。変えるときは2か所を合わせる）
+        /// 2人には起動時に、相方への送り方（partnerInstructions）を渡す。Claude は --append-system-prompt、Codex は developerInstructions
         public static var live: Factory {
             let env = ProcessInfo.processInfo.environment
             let mockClaude = env["AGENT_DASHBOARD_MOCK_CLAUDE"].flatMap { $0.isEmpty ? nil : $0 }
@@ -24,10 +25,12 @@ public actor DirectSource: ManagedPairSource {
             return Factory(
                 claude: { ClaudeConnection(executable: mockClaude,
                                            extraArgs: mockClaude == nil ? ["--allowedTools", "Bash(bash ~/.claude/cmux/scripts/notify.sh:*)",
-                                                                           "Bash(bash ~/.claude/cmux/scripts/set-task.sh:*)"]
+                                                                           "Bash(bash ~/.claude/cmux/scripts/set-task.sh:*)",
+                                                                           "--append-system-prompt", DirectSource.partnerInstructions(for: .claude)]
                                                                         : ["--scenario", "pair"],
                                            environment: $0) },
-                codex: { CodexConnection(executable: mockCodex, environment: $0) })
+                codex: { CodexConnection(executable: mockCodex, developerInstructions: DirectSource.partnerInstructions(for: .codex),
+                                         environment: $0) })
         }
 
         public init(claude: @escaping @Sendable ([String: String]) -> AgentConnection,
@@ -67,6 +70,23 @@ public actor DirectSource: ManagedPairSource {
     /// - AGENT_DASHBOARD_DIR: 組の作業用の場所（<workRoot>/direct-<UUID>）。set-task.sh は task.json に、notify.sh は outbox/ に書く
     /// - AGENT_DASHBOARD_AGENT: claude か codex（notify.sh の送り主）
     /// 場所は一時フォルダの中にする（Codex の workspaceWrite の隔離でも書けるように。~/.claude は書けない）
+    /// 直接の組の2人に起動時に渡す決まり。cmux の組と同じ台本（notify.sh・set-task.sh）と同じ役の名前（claude・codex）で、
+    /// 相方に作業を託し、返事を受け取れるようにする（cmux の外では cmux のコマンドが断られるため、使わないよう伝える）
+    public static func partnerInstructions(for kind: AgentKind) -> String {
+        let me = kind == .claude ? "Claude" : "Codex"
+        let partner: AgentKind = kind == .claude ? .codex : .claude
+        let partnerName = partner == .claude ? "Claude" : "Codex"
+        return """
+        あなたは Agent Dashboard の「直接の組」の \(me) です。相方の \(partnerName) も、同じフォルダで別に動いています。
+        この組は cmux の外で動いているので、cmux のコマンド（cmux send・get-surface.sh など）は使えません。相方とのやりとりは、cmux の組と同じ次の台本でできます。
+        - 相方に作業を託す・結果や質問を返すとき: `bash ~/.claude/cmux/scripts/notify.sh \(partner.rawValue) "<文>"` を実行する。アプリが相方の入力として届ける。
+        - 相方から届く文は「[\(partnerName) から]」で始まる。
+        - 相方に送ったあと、返事を同じ番の中で待ち続けない（sleep で待つなど）。自分の番を終えれば、相方の返事は新しい入力として届く。
+        - やっている作業の一言: `bash ~/.claude/cmux/scripts/set-task.sh \(kind.rawValue) "<一言>" [済んだ数/全体]`
+        - この2つの台本は、ほかの命令（`; echo` や `&&` など）をつなげずに、単独で実行する。つなげると許可を求める画面が出る。終了コードは道具の結果で分かる。
+        """
+    }
+
     public static let pairIdEnvironment = "AGENT_DASHBOARD_PAIR_ID"
     public static let dirEnvironment = "AGENT_DASHBOARD_DIR"
     public static let agentEnvironment = "AGENT_DASHBOARD_AGENT"

@@ -37,6 +37,8 @@ struct DashboardView: View {
         let target: TargetKey
         let text: String
     }
+    @State private var feedbackKind: Feedback.Kind = .problem
+    @State private var showingFeedback = false
     @State private var directReview: DirectSendReview?
     @State private var directSheet: DirectSheet?
     @State private var openedImage: ConversationImageSelection?
@@ -215,6 +217,9 @@ struct DashboardView: View {
         .onChange(of: model.sending) { _, sending in
             if !sending { focusComposer() }
         }
+        .sheet(isPresented: $showingFeedback) {
+            FeedbackForm(kind: feedbackKind)
+        }
         .sheet(item: $directReview, onDismiss: focusComposer) { review in
             confirmationPanel(title: "この文章を送信しますか？", destination: "\(review.name) / \(kindName(review.target.agent))",
                               text: review.text, cancel: { directReview = nil }) {
@@ -265,6 +270,13 @@ struct DashboardView: View {
                     .buttonStyle(.plain)
                     .help("直接の組を作る")
                     .accessibilityLabel("直接の組を作る")
+                Spacer()
+                ForEach(Feedback.Kind.allCases, id: \.self) { kind in
+                    Button(kind == .problem ? "問題報告" : "要望") {
+                        feedbackKind = kind
+                        showingFeedback = true
+                    }.buttonStyle(.borderless)
+                }
             } claude: {
                 Text("Claude")
             } codex: {
@@ -972,6 +984,71 @@ struct DashboardView: View {
     private func focusComposer() {
         let editable = direct.selectedPairID == nil ? model.canEdit && pending.isEmpty : direct.canSend && direct.pending.isEmpty
         if editable && activeQuestion == nil { focusRequest += 1 }
+    }
+}
+
+private struct FeedbackForm: View {
+    let kind: Feedback.Kind
+    @Environment(\.dismiss) private var dismiss
+    @State private var title = ""
+    @State private var bodyText = ""
+    @State private var submitting = false
+    @State private var error: String?
+    @State private var submittedURL: URL?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(kind == .problem ? "問題報告" : "要望").font(.title2.bold())
+            Text("公開のリポジトリに載ります。秘密や個人の情報は書かないでください。")
+                .foregroundStyle(DashboardTheme.warning)
+            Text(verbatim: "GitHub · " + Feedback.repository).font(.caption)
+            TextField("件名", text: $title)
+            Text("内容").font(.headline)
+            TextEditor(text: $bodyText)
+                .accessibilityLabel("内容")
+                .frame(minHeight: 140)
+                .overlay(RoundedRectangle(cornerRadius: 5).stroke(DashboardTheme.line).allowsHitTesting(false))
+            Text("本文の末尾に macOS のバージョンが入ります。").font(.caption)
+            if let error { Text(verbatim: error).foregroundStyle(DashboardTheme.warning) }
+            HStack {
+                if submitting { ProgressView().controlSize(.small).accessibilityLabel("送信中") }
+                Spacer()
+                Button(submittedURL == nil ? "取消" : "閉じる") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                if let submittedURL {
+                    Link("作成した Issue を開く", destination: submittedURL)
+                } else {
+                    Button("GitHub に送信", action: submit)
+                        .buttonStyle(DashboardButtonStyle(primary: true))
+                        .disabled(title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+                                  bodyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+        }
+        .padding(20).frame(width: 500, height: 390)
+        .disabled(submitting).interactiveDismissDisabled(submitting)
+    }
+
+    private func submit() {
+        guard !submitting, submittedURL == nil else { return }
+        submitting = true
+        error = nil
+        let kind = kind, title = title, content = bodyText
+        Task {
+            defer { submitting = false }
+            do {
+                let url = try await Task.detached(priority: .userInitiated) {
+                    try Feedback.submit(kind, title: title, body: content)
+                }.value
+                submittedURL = url
+                if NSWorkspace.shared.open(url) { dismiss() }
+                else { error = "送信できました。作成した Issue を開いてください。" }
+            } catch let failure as Feedback.Failure {
+                error = failure.description
+            } catch {
+                self.error = "送信できませんでした。"
+            }
+        }
     }
 }
 
