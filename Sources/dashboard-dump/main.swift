@@ -229,6 +229,79 @@ if let index = CommandLine.arguments.firstIndex(of: "--claude-mock-probe"), inde
         await stopAndWait(c, log, "permission-extra")
     } catch { check(false, "permission-extra: \(error)") }
 
+    print("== permission-file: Read・Write・Edit は決まった項目だけなら許可でき、画面に場所と一言を出す（#45）")
+    do {
+        let (c, log) = make("permission-file")
+        try c.start(folder: folder, resume: nil)
+        /// 1つ確認を出させ、許可（allowable のときだけ）か拒否を送り、相手に届いた答えを返す
+        func ask(_ label: String, _ tool: String, _ input: [String: Any], allowable: Bool,
+                 command: String?, detail: String?) async throws {
+            let mark = log.count
+            let data = try JSONSerialization.data(withJSONObject: ["tool": tool, "input": input], options: [.sortedKeys])
+            try c.send(String(decoding: data, as: UTF8.self))
+            guard case .request(let r)? = await log.wait(from: mark, timeout: 15, isRequest),
+                  case .permission(let t, let cmd, _, let det) = r.kind else { return check(false, "\(label): 確認が届かなかった") }
+            check(t == tool && r.allowable == allowable && cmd == command && det == detail,
+                  "\(label): allowable=\(r.allowable) command=\(cmd ?? "nil") detail=\(det ?? "nil")")
+            if allowable {
+                try c.decide(requestId: r.id, generation: r.generation, allow: true)
+            } else {
+                expectThrow("\(label): 許可", .notAllowable) { try c.decide(requestId: r.id, generation: r.generation, allow: true) }
+                try c.decide(requestId: r.id, generation: r.generation, allow: false)
+            }
+            _ = await log.wait(from: mark, timeout: 15, isTurnEnd)
+            // 届いた答えの input を JSON として読み、送った input と値で比べる（値の中の空白もそのまま比べる）
+            let got = log.texts(from: mark).joined()
+            let prefix = allowable ? "behavior=allow input=" : "behavior=deny input="
+            let back = got.hasPrefix(prefix)
+                ? try? JSONSerialization.jsonObject(with: Data(got.dropFirst(prefix.count).utf8), options: [.fragmentsAllowed]) : nil
+            let same = allowable ? (back as? NSDictionary) == (input as NSDictionary) : back is NSNull
+            check(same, "\(label): 届いた答え（\(got)）")
+        }
+        try await ask("Read 場所だけ", "Read", ["file_path": "/tmp/a.txt"], allowable: true, command: "/tmp/a.txt", detail: nil)
+        try await ask("Read 範囲つき", "Read", ["file_path": "/tmp/a.txt", "offset": 10, "limit": 5], allowable: true,
+                      command: "/tmp/a.txt", detail: "10 行目から 5 行を読みます")
+        try await ask("Read ページ", "Read", ["file_path": "/tmp/a.pdf", "pages": "1-3"], allowable: true,
+                      command: "/tmp/a.pdf", detail: "1-3 ページを読みます")
+        try await ask("Write", "Write", ["file_path": "/tmp/b.txt", "content": "あいう\n"], allowable: true,
+                      command: "/tmp/b.txt", detail: "4 文字を書きます（同じ名前のファイルがあれば上書きします）")
+        try await ask("Edit", "Edit", ["file_path": "/tmp/b.txt", "old_string": "あ", "new_string": "かき"], allowable: true,
+                      command: "/tmp/b.txt", detail: "1 文字を 2 文字に置き換えます")
+        try await ask("Edit すべて", "Edit", ["file_path": "/tmp/b.txt", "old_string": "あ", "new_string": "", "replace_all": true],
+                      allowable: true, command: "/tmp/b.txt", detail: "1 文字を 0 文字に置き換えます（すべての箇所）")
+        try await ask("Write 知らない項目", "Write", ["file_path": "/tmp/b.txt", "content": "x", "mode": "append"], allowable: false,
+                      command: "/tmp/b.txt", detail: "1 文字を書きます（同じ名前のファイルがあれば上書きします）")
+        try await ask("Write 中身なし", "Write", ["file_path": "/tmp/b.txt"], allowable: false, command: "/tmp/b.txt", detail: nil)
+        try await ask("Edit 置き換え先なし", "Edit", ["file_path": "/tmp/b.txt", "old_string": "あ"], allowable: false,
+                      command: "/tmp/b.txt", detail: nil)
+        try await ask("Read 場所が文字でない", "Read", ["file_path": 3], allowable: false, command: nil, detail: nil)
+        // 333番 必須1: 画面に出した場所・一言と、許可して返す中身がずれる入力は拒否だけ
+        try await ask("Write 場所が空", "Write", ["file_path": "", "content": "x"], allowable: false,
+                      command: "", detail: "1 文字を書きます（同じ名前のファイルがあれば上書きします）")
+        try await ask("Write 場所が空白だけ", "Write", ["file_path": "  ", "content": "x"], allowable: false,
+                      command: "  ", detail: "1 文字を書きます（同じ名前のファイルがあれば上書きします）")
+        try await ask("Edit すべてが文字", "Edit", ["file_path": "/tmp/b.txt", "old_string": "あ", "new_string": "い", "replace_all": "true"],
+                      allowable: false, command: "/tmp/b.txt", detail: "1 文字を 1 文字に置き換えます")
+        try await ask("Edit すべてが数", "Edit", ["file_path": "/tmp/b.txt", "old_string": "あ", "new_string": "い", "replace_all": 1],
+                      allowable: false, command: "/tmp/b.txt", detail: "1 文字を 1 文字に置き換えます")
+        try await ask("Read 行数が文字", "Read", ["file_path": "/tmp/a.txt", "limit": "3"], allowable: false,
+                      command: "/tmp/a.txt", detail: nil)
+        try await ask("Read 行数が真偽値", "Read", ["file_path": "/tmp/a.txt", "limit": true], allowable: false,
+                      command: "/tmp/a.txt", detail: nil)
+        try await ask("Read 行数が小数", "Read", ["file_path": "/tmp/a.txt", "offset": 2.5], allowable: false,
+                      command: "/tmp/a.txt", detail: nil)
+        try await ask("Read ページが空", "Read", ["file_path": "/tmp/a.pdf", "pages": ""], allowable: false,
+                      command: "/tmp/a.pdf", detail: nil)
+        // 空の中身で上書き・空白を含む文の置き換えは許可できる（値の空白もそのまま返る）
+        try await ask("Write 中身が空", "Write", ["file_path": "/tmp/b.txt", "content": ""], allowable: true,
+                      command: "/tmp/b.txt", detail: "0 文字を書きます（同じ名前のファイルがあれば上書きします）")
+        try await ask("Edit 空白を含む文", "Edit", ["file_path": "/tmp/b.txt", "old_string": "a  b", "new_string": "c d ", "replace_all": false],
+                      allowable: true, command: "/tmp/b.txt", detail: "4 文字を 4 文字に置き換えます")
+        try await ask("ほかの道具", "NotebookEdit", ["notebook_path": "/tmp/n.ipynb", "new_source": "x"], allowable: false,
+                      command: nil, detail: nil)
+        await stopAndWait(c, log, "permission-file")
+    } catch { check(false, "permission-file: \(error)") }
+
     print("== dup-id: 同じ要求 ID が2回 → つなぎを止める")
     do {
         let (c, log) = make("dup-id")

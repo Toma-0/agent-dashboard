@@ -274,18 +274,79 @@ public final class ClaudeConnection: AgentConnection, @unchecked Sendable {
             }
             allowable = false
         } else {
-            // Read は読む場所（file_path）を、画面に出る command に入れる（288番。場所が見えないまま許可を押せないように）
-            let command = input[tool == "Read" ? "file_path" : "command"] as? String
-            kind = .permission(tool: tool, command: command, cwd: nil, detail: input["description"] as? String)
+            // Read・Write・Edit は対象の場所（file_path）を、画面に出る command に入れる（288番・#45。場所が見えないまま許可を押せないように）
+            let fileTool = Self.fileToolKeys[tool]
+            let command = input[fileTool == nil ? "command" : "file_path"] as? String
+            kind = .permission(tool: tool, command: command, cwd: nil,
+                               detail: fileTool == nil ? input["description"] as? String : Self.fileToolDetail(tool, input))
             // 試して確かめた形だけ許可できる。ほかは拒否だけ
             // - Bash で、中身が命令と説明だけ
-            // - Read で、中身が読む場所だけ（288番。offset・limit などが付いたものは拒否だけ）
-            allowable = command != nil && (tool == "Bash" && Set(input.keys).isSubset(of: Self.allowableBashKeys)
-                                           || tool == "Read" && Set(input.keys) == ["file_path"])
+            // - Read・Write・Edit で、中身がその道具の決まった項目だけ、欠かせない項目がそろい、どの項目も決まった型（#45）
+            //   画面に出した場所・一言と、許可して返す中身がずれないように、空の場所や型の合わない項目は拒否だけ
+            if let fileTool {
+                allowable = Set(input.keys).isSubset(of: fileTool.keys)
+                    && fileTool.allSatisfy { key, spec in input[key].map { spec.type.matches($0) } ?? !spec.required }
+            } else {
+                allowable = command != nil && tool == "Bash" && Set(input.keys).isSubset(of: Self.allowableBashKeys)
+            }
         }
         pending[id] = Pending(kind: kind, input: input, allowable: allowable)
         continuation.yield(.request(ConnectionRequest(id: id, generation: generation, kind: kind, allowable: allowable)))
         continuation.yield(.status(.waiting))
+    }
+
+    /// ファイルの道具の項目の型（#45）
+    enum FileValue {
+        case path, text, int, bool, pages
+        /// path・pages は空・空白だけを断る。text は空でもよい（空の中身で上書き・空の文字への置き換えは意味がある）
+        func matches(_ value: Any) -> Bool {
+            switch self {
+            case .path, .pages: return (value as? String).map { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? false
+            case .text: return value is String
+            case .int: return ClaudeConnection.intValue(value) != nil
+            case .bool: return ClaudeConnection.boolValue(value) != nil
+            }
+        }
+    }
+
+    /// 許可できるファイルの道具の項目（#45）。ここにない項目・欠かせない項目の欠け・型の合わない項目があれば拒否だけ
+    static let fileToolKeys: [String: [String: (type: FileValue, required: Bool)]] = [
+        "Read": ["file_path": (.path, true), "offset": (.int, false), "limit": (.int, false), "pages": (.pages, false)],
+        "Write": ["file_path": (.path, true), "content": (.text, true)],
+        "Edit": ["file_path": (.path, true), "old_string": (.text, true), "new_string": (.text, true), "replace_all": (.bool, false)],
+    ]
+
+    /// JSON の数を整数として読む。true・false（JSON の真偽値）や小数は整数にしない
+    static func intValue(_ value: Any) -> Int? {
+        guard let n = value as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() else { return nil }
+        return value as? Int
+    }
+
+    /// JSON の真偽値だけを読む。1・0 などの数は真偽値にしない
+    static func boolValue(_ value: Any) -> Bool? {
+        guard let n = value as? NSNumber, CFGetTypeID(n) == CFBooleanGetTypeID() else { return nil }
+        return n.boolValue
+    }
+
+    /// 画面に出す、何をするかの一言（#45）
+    static func fileToolDetail(_ tool: String, _ input: [String: Any]) -> String? {
+        switch tool {
+        case "Write":
+            guard let content = input["content"] as? String else { return nil }
+            return "\(content.count) 文字を書きます（同じ名前のファイルがあれば上書きします）"
+        case "Edit":
+            guard let old = input["old_string"] as? String, let new = input["new_string"] as? String else { return nil }
+            let all = input["replace_all"].flatMap(boolValue) == true ? "（すべての箇所）" : ""
+            return "\(old.count) 文字を \(new.count) 文字に置き換えます\(all)"
+        case "Read":
+            var parts: [String] = []
+            if let offset = input["offset"].flatMap(intValue) { parts.append("\(offset) 行目から") }
+            if let limit = input["limit"].flatMap(intValue) { parts.append("\(limit) 行") }
+            if let pages = input["pages"] as? String, FileValue.pages.matches(pages) { parts.append("\(pages) ページ") }
+            return parts.isEmpty ? nil : parts.joined(separator: " ") + "を読みます"
+        default:
+            return nil
+        }
     }
 
     private static func questions(_ input: [String: Any]) -> [InputRequest.Question]? {

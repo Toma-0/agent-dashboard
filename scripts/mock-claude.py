@@ -142,6 +142,24 @@ elif sc in ("permission", "permission-extra"):
         if msg.get("type") == "control_response":
             behaviors.append(msg["response"]["response"]["behavior"])
             emit(text("behaviors=" + ",".join(behaviors))); result()
+elif sc == "permission-file":
+    # #45: 送られた文（JSON の tool・input）を、そのまま確認として出す。届いた答えの behavior と updatedInput を発言にする
+    n = 0
+    while True:
+        m = readline()
+        if m is None: break
+        if m.get("type") != "user": continue
+        init(); n += 1
+        spec = json.loads(m["message"]["content"])
+        request(f"f{n}", spec["tool"], spec["input"])
+        while True:
+            r = readline()
+            if r is None: sys.exit(0)
+            if r.get("type") == "control_response":
+                resp = r["response"]["response"]
+                emit(text("behavior=" + resp["behavior"] + " input="
+                          + json.dumps(resp.get("updatedInput"), ensure_ascii=False, sort_keys=True))); result()
+                break
 elif sc == "dup-id":
     readline(); init()
     request("r1", "Bash", {"command": "ls", "description": "d"})
