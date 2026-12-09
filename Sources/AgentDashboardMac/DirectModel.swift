@@ -150,9 +150,9 @@ final class DirectModel: ObservableObject {
 
     /// 下書きを、選んでいる人に送る。宛先は押した時点の相手に固定する
     @discardableResult
-    func send() async -> Bool {
-        let text = draft
-        guard !sending, Self.filled(text), let pairId = selectedPairID, let seen = member(selectedAgent)?.target else {
+    func send(_ text: String, to seen: TargetKey) async -> Bool {
+        let pairId = seen.pairId
+        guard !sending, Self.filled(text), selectedPairID == pairId, selectedAgent == seen.agent else {
             return false
         }
         sending = true

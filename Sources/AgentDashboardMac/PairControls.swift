@@ -134,40 +134,48 @@ struct TaskProgressRing: View {
 }
 
 /// 選択と管理操作は親に渡し、履歴は押した人の分だけを開く。
-struct DirectMemberCard: View {
-    let member: MemberState
+struct PairMemberCard<History: View, Activity: View>: View {
+    let kind: AgentKind
+    let status: AgentStatus?
     let selected: Bool
-    let history: [PairMessage]
+    let selectable: Bool
+    let context: Double?
+    let fiveHour: Double?
+    let sevenDay: Double?
+    let progress: TaskProgress?
     let select: () -> Void
-    let reconnect: () -> Void
-    let interrupt: () -> Void
+    @ViewBuilder let history: () -> History
+    @ViewBuilder let activity: () -> Activity
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 6) {
             HStack {
                 Button(action: select) {
                     HStack {
-                        PaneCat(kind: member.target.agent, status: member.status)
-                        Text(kindName(member.target.agent)).font(.headline)
+                        if let status { PaneCat(kind: kind, status: status) }
+                        Text(kindName(kind)).font(.headline)
+                        if let status { AgentStatusLabel(kind: kind, state: status) }
                         if selected { Image(systemName: "checkmark.circle.fill") }
                         Spacer()
                     }.contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("\(kindName(kind)) を宛先に選ぶ")
                 .accessibilityAddTraits(selected ? .isSelected : [])
-                MemberHistoryButton(kind: member.target.agent, messages: history)
+                .disabled(!selectable)
+                history()
             }
-            MemberActivity(member: member, reconnect: reconnect, interrupt: interrupt)
-            UsageMeter(label: "ctx", value: member.contextPercent, tint: DashboardTheme.sky)
-            if let progress = member.progress {
-                TaskProgressRing(done: progress.done, total: progress.total)
-            }
-            HStack {
-                UsageMeter(label: "5h", value: member.fiveHour, tint: DashboardTheme.mint)
-                UsageMeter(label: "7d", value: member.sevenDay, tint: DashboardTheme.violet)
+            activity()
+            if status != nil {
+                HStack {
+                    UsageMeter(label: "ctx", value: context, tint: DashboardTheme.sky)
+                    UsageMeter(label: "5h", value: fiveHour, tint: DashboardTheme.mint)
+                    UsageMeter(label: "7d", value: sevenDay, tint: DashboardTheme.violet)
+                }
+                if let progress { TaskProgressRing(done: progress.done, total: progress.total) }
             }
         }
         .padding(10).frame(maxWidth: .infinity, alignment: .topLeading).dashboardSurface()
-        .overlay(RoundedRectangle(cornerRadius: 12).stroke(selected ? DashboardTheme.sky : .clear))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(selected ? DashboardTheme.sky : .clear).allowsHitTesting(false))
     }
 }

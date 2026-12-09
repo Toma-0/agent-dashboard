@@ -6,14 +6,17 @@ struct DirectRequestView: View {
     let answer: (RequestKey, [String: [String]]) async throws -> Void
     let decide: (RequestKey, Bool) async throws -> Void
 
+    let close: () -> Void
+
     var body: some View {
-        Contents(request: request, answer: answer, decide: decide).id(request.key)
+        Contents(request: request, answer: answer, decide: decide, close: close).id(request.key)
     }
 
     private struct Contents: View {
         let request: PendingRequest
         let answer: (RequestKey, [String: [String]]) async throws -> Void
         let decide: (RequestKey, Bool) async throws -> Void
+        let close: () -> Void
         @State private var selections: [String: [String]] = [:]
         @State private var other: [String: String] = [:]
         @State private var busy = false
@@ -55,11 +58,19 @@ struct DirectRequestView: View {
                         }
                     }
                     let values = selections.merging(other.filter { !$0.value.isEmpty }.mapValues { [$0] }) { _, new in new }
-                    Button("回答を送る") { run { try await answer(request.key, values) } }
+                    Button("回答を送信") { run { try await answer(request.key, values) } }
                         .disabled(!questions.allSatisfy { values[$0.id]?.isEmpty == false })
                 }
                 if let failure { Text(failure).foregroundStyle(DashboardTheme.pink) }
-            }.disabled(busy || submitted).padding(12).dashboardSurface()
+                Button("閉じる (Esc)", action: close)
+                    .buttonStyle(DashboardButtonStyle(primary: false))
+            }
+            .disabled(busy || submitted)
+            .background {
+                ConfirmationKeys(confirm: nil, cancel: close, canCancel: {
+                    !busy && !submitted && (NSApp.keyWindow?.firstResponder as? NSTextView)?.hasMarkedText() != true
+                })
+            }
         }
 
         private func run(_ action: @escaping () async throws -> Void) {

@@ -3,18 +3,31 @@ import SwiftUI
 
 struct MemberHistoryButton: View {
     let kind: AgentKind
+    var panes: [Agent] = []
     var path: String?
     var messages: [PairMessage]? = nil
     @EnvironmentObject private var direct: DirectModel
     @State private var history: PaneHistory?
 
     var body: some View {
-        Button("History") {
-            let memberMessages = messages?.filter {
-                $0.source == kind || $0.from == .agent(kind) || $0.to == .agent(kind)
+        Group {
+            if panes.count > 1 {
+                Menu("History") {
+                    ForEach(panes) { pane in
+                        Button("\(pane.surfaceTitle) · \(pane.surfaceRef)") {
+                            history = PaneHistory(kind: kind, path: pane.historyPath, messages: nil, pairID: nil)
+                        }
+                    }
+                }.fixedSize()
+            } else {
+                Button("History") {
+                    let memberMessages = messages?.filter {
+                        $0.source == kind || $0.from == .agent(kind) || $0.to == .agent(kind)
+                    }
+                    history = PaneHistory(kind: kind, path: path, messages: memberMessages,
+                                          pairID: memberMessages == nil ? nil : direct.selectedPairID)
+                }
             }
-            history = PaneHistory(kind: kind, path: path, messages: memberMessages,
-                                  pairID: memberMessages == nil ? nil : direct.selectedPairID)
         }
         .buttonStyle(.borderless)
         .foregroundStyle(DashboardTheme.sky)
