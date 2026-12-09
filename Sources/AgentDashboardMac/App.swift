@@ -92,19 +92,16 @@ struct DashboardView: View {
                     } else {
                         conversation(pair)
                     }
-                    if model.composing {
-                        composer
-                    } else if !pending.isEmpty {
+                    if !model.composing && !pending.isEmpty {
                         pendingQuestions(pair)
-                    } else if loadedPairID == pair.id {
-                        if pair.members.contains(where: { $0.status == .waiting }) {
-                            Text("表示できる質問がありません。元のペインで確認してください。")
-                                .foregroundStyle(DashboardTheme.muted)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(12).dashboardSurface()
-                        } else {
-                            composer
-                        }
+                    } else if !model.composing && loadedPairID == pair.id && pair.members.contains(where: { $0.status == .waiting }) {
+                        Text("表示できる質問がありません。元のペインで確認してください。")
+                            .foregroundStyle(DashboardTheme.muted)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(12).dashboardSurface()
+                    } else if loadedPairID == pair.id || model.composing {
+                        // 変換の開始・確定をまたいで同じ NSTextView に入力を続ける。
+                        composer
                     }
                 }
             }
