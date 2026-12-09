@@ -164,10 +164,15 @@ struct DashboardView: View {
                 }
                 Spacer()
                 ForEach(Feedback.Kind.allCases, id: \.self) { kind in
-                    Button(kind == .problem ? "問題報告" : "要望") {
+                    Button {
                         feedbackKind = kind
                         showingFeedback = true
-                    }.buttonStyle(.borderless)
+                    } label: {
+                        Text(kind == .problem ? "問題報告" : "要望")
+                            .font(.system(size: 14, weight: .semibold))
+                            .frame(minWidth: 62, minHeight: 36)
+                    }
+                    .buttonStyle(DashboardButtonStyle(primary: false))
                 }
             }
             .font(.caption)
