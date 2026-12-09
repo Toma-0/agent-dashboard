@@ -1,16 +1,78 @@
 import Foundation
 
+/// 直接のワークスペースの中の役（#26）。種類（Claude・Codex）とは別に、1人目を a、2人目を b と呼ぶ。
+/// 相方への送り方（notify.sh の宛先）・作業の一言（set-task.sh）の名前にも使う
+public enum MemberRole: String, CaseIterable, Sendable {
+    case a, b
+
+    public var partner: MemberRole { self == .a ? .b : .a }
+}
+
+/// 直接のワークスペースの1人（役・種類・会話）
+public struct StoredMember: Codable, Equatable, Sendable {
+    /// a か b
+    public let role: String
+    /// claude か codex
+    public let kind: String
+    /// Claude の session_id・Codex の threadId
+    public var conversation: String?
+    /// 動いた版（記録だけ）
+    public var version: String?
+
+    public init(role: String, kind: String, conversation: String? = nil, version: String? = nil) {
+        self.role = role
+        self.kind = kind
+        self.conversation = conversation
+        self.version = version
+    }
+}
+
 /// 直接の組の保存。リポジトリの外（~/Library/Application Support/AgentDashboard/direct-pairs.json）に置く。秘密は入れない
 public struct StoredPair: Codable, Equatable, Sendable {
     /// 頭（direct:）なしの UUID
     public let id: String
     public var name: String
     public var folder: String
+    /// Claude＋Codex の組の会話（#26 より前の形。Claude＋Codex の組では members と同じ値を入れ続ける）
     public var claudeSession: String?
     public var codexThread: String?
     /// 動いた版（記録だけ。版が変わったときの知らせは、まだ作っていない）
     public var claudeVersion: String?
     public var codexVersion: String?
+    /// 役ごとの種類・会話（#26）。無い（#26 より前の保存）ときは、a が Claude・b が Codex
+    public var members: [StoredMember]?
+
+    /// 役 a・b の順の2人。members が無いときは、前の形の値から作る
+    public var resolvedMembers: [StoredMember] {
+        if let members { return MemberRole.allCases.compactMap { role in members.first { $0.role == role.rawValue } } }
+        return [StoredMember(role: MemberRole.a.rawValue, kind: AgentKind.claude.rawValue, conversation: claudeSession, version: claudeVersion),
+                StoredMember(role: MemberRole.b.rawValue, kind: AgentKind.codex.rawValue, conversation: codexThread, version: codexVersion)]
+    }
+
+    /// members が無いか、a・b が1人ずつで、種類が claude か codex
+    var hasValidMembers: Bool {
+        guard let members else { return true }
+        return members.count == 2 && Set(members.map(\.role)) == Set(MemberRole.allCases.map(\.rawValue))
+            && members.allSatisfy { $0.kind == AgentKind.claude.rawValue || $0.kind == AgentKind.codex.rawValue }
+    }
+
+    /// 会話の ID と版を、役のところに記録する。legacy なら前の形の欄（claudeSession など）にも入れる
+    /// （Claude＋Codex の組だけ。同じ種類が2人の組は、前の形では表せないので入れない）
+    mutating func record(role: MemberRole, conversation: String?, version: String?, legacy: Bool) {
+        var list = resolvedMembers
+        guard let index = list.firstIndex(where: { $0.role == role.rawValue }) else { return }
+        list[index].conversation = conversation
+        list[index].version = version
+        members = list
+        guard legacy else { return }
+        if list[index].kind == AgentKind.claude.rawValue {
+            claudeSession = conversation
+            claudeVersion = version
+        } else {
+            codexThread = conversation
+            codexVersion = version
+        }
+    }
 }
 
 public final class PairStore: @unchecked Sendable {
@@ -40,6 +102,8 @@ public final class PairStore: @unchecked Sendable {
             let data = try Data(contentsOf: url)
             let pairs = try JSONDecoder().decode([StoredPair].self, from: data)
             guard pairs.allSatisfy({ Self.isValidId($0.id) }) else { throw InvalidId() }
+            // 役と種類の形が違うもの（#26）も、読めなかった扱いにする（ファイルには触らない）
+            guard pairs.allSatisfy(\.hasValidMembers) else { throw InvalidId() }
             return pairs
         }
     }

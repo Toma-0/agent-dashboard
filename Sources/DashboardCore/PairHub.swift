@@ -43,13 +43,16 @@ public struct TargetKey: Hashable, Sendable {
     public let conversation: String?
     /// cmux だけ
     public let pane: CmuxPane?
+    /// 直接だけ。役（a・b。#26）。同じ種類が2人いても1人に決まる
+    public let role: String?
 
-    public init(pairId: String, agent: AgentKind, generation: Int, conversation: String?, pane: CmuxPane?) {
+    public init(pairId: String, agent: AgentKind, generation: Int, conversation: String?, pane: CmuxPane?, role: String? = nil) {
         self.pairId = pairId
         self.agent = agent
         self.generation = generation
         self.conversation = conversation
         self.pane = pane
+        self.role = role
     }
 }
 

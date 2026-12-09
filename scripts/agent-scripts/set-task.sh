@@ -1,15 +1,16 @@
 #!/bin/bash
 # Agent Dashboard の一覧に出す「やっている作業の一言」を書く。
-# 使い方: set-task.sh claude|codex "一言" [済んだ数/全体]
+# 使い方: set-task.sh claude|codex|a|b "一言" [済んだ数/全体]
 #   例: set-task.sh claude "画面のつなぎ替え" 3/7
+#   Agent Dashboard の直接の組では、自分の役の名前（a か b）を使う（#26）
 #   3つ目を省くと、その人の進み具合は消す（前の作業の数を残さない）
 # 書く先: ~/.claude/cmux/task/<CMUX_WORKSPACE_ID>.json（{"claude": ..., "claude_done": 3, "claude_total": 7, "codex": ..., "updated_at": ...}）
 # Agent Dashboard の直接の組（CMUX_WORKSPACE_ID が無く AGENT_DASHBOARD_DIR がある）では $AGENT_DASHBOARD_DIR/task.json に書く。
 # どちらも無いときは、何もせずに終わる。
 set -euo pipefail
 
-if [[ ( $# -ne 2 && $# -ne 3 ) || ( "$1" != "claude" && "$1" != "codex" ) || -z "$2" ]]; then
-  echo "使い方: set-task.sh claude|codex \"一言\" [済んだ数/全体]" >&2
+if [[ ( $# -ne 2 && $# -ne 3 ) || ( "$1" != "claude" && "$1" != "codex" && "$1" != "a" && "$1" != "b" ) || -z "$2" ]]; then
+  echo "使い方: set-task.sh claude|codex|a|b \"一言\" [済んだ数/全体]" >&2
   exit 2
 fi
 PROGRESS="${3:-}"

@@ -22,22 +22,29 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         /// 本物の Claude にだけ、notify.sh・set-task.sh を許可なしで動かせる指定を足す（201番。くろが本物で確かめた形。
         /// dashboard-dump の --relay-real-probe にも同じ文字列がある。変えるときは2か所を合わせる）
         /// 台本を家の絶対パスで書いた形は ~/ の指定では通らず、許可を求められた（288番、本物で確かめた）ので、その形も足す
-        /// 2人には起動時に、相方への送り方（partnerInstructions）を渡す。Claude は --append-system-prompt、Codex は developerInstructions
+        /// 2人には起動時に、相方への送り方（partnerInstructions）を渡す。Claude は --append-system-prompt、Codex は developerInstructions。
+        /// 役と相方の種類は、渡す環境変数（AGENT_DASHBOARD_AGENT・AGENT_DASHBOARD_PARTNER_KIND）から読む（#26）
         public static var live: Factory {
             let env = ProcessInfo.processInfo.environment
             let mockClaude = env["AGENT_DASHBOARD_MOCK_CLAUDE"].flatMap { $0.isEmpty ? nil : $0 }
             let mockCodex = env["AGENT_DASHBOARD_MOCK_CODEX"].flatMap { $0.isEmpty ? nil : $0 }
             var factory = Factory(
-                claude: { ClaudeConnection(executable: mockClaude,
-                                           extraArgs: mockClaude == nil ? ["--allowedTools", "Bash(bash ~/.claude/cmux/scripts/notify.sh:*)",
-                                                                           "Bash(bash ~/.claude/cmux/scripts/set-task.sh:*)",
-                                                                           "Bash(bash \(NSHomeDirectory())/.claude/cmux/scripts/notify.sh:*)",
-                                                                           "Bash(bash \(NSHomeDirectory())/.claude/cmux/scripts/set-task.sh:*)",
-                                                                           "--append-system-prompt", DirectSource.partnerInstructions(for: .claude)]
-                                                                        : ["--scenario", "pair"],
-                                           environment: $0) },
-                codex: { CodexConnection(executable: mockCodex, developerInstructions: DirectSource.partnerInstructions(for: .codex),
-                                         environment: $0) })
+                claude: { childEnv in
+                    ClaudeConnection(executable: mockClaude,
+                                     extraArgs: mockClaude == nil ? ["--allowedTools", "Bash(bash ~/.claude/cmux/scripts/notify.sh:*)",
+                                                                     "Bash(bash ~/.claude/cmux/scripts/set-task.sh:*)",
+                                                                     "Bash(bash \(NSHomeDirectory())/.claude/cmux/scripts/notify.sh:*)",
+                                                                     "Bash(bash \(NSHomeDirectory())/.claude/cmux/scripts/set-task.sh:*)",
+                                                                     "--append-system-prompt",
+                                                                     DirectSource.partnerInstructions(environment: childEnv, kind: .claude)]
+                                                                  : ["--scenario", "pair"],
+                                     environment: childEnv)
+                },
+                codex: { childEnv in
+                    CodexConnection(executable: mockCodex,
+                                    developerInstructions: DirectSource.partnerInstructions(environment: childEnv, kind: .codex),
+                                    environment: childEnv)
+                })
             // ふりは ping・pong の頼みを知らないので、本物のときだけ
             factory.pingOnOpen = mockClaude == nil && mockCodex == nil
             return factory
@@ -51,6 +58,8 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
     }
 
     private struct Member {
+        /// 種類（#26。同じ種類が2人いることがある）
+        var kind: AgentKind
         var connection: AgentConnection?
         var generation = 0
         var conversation: String?
@@ -69,10 +78,11 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
 
     private struct Runtime {
         var stored: StoredPair
-        var members: [AgentKind: Member] = [.claude: Member(), .codex: Member()]
+        /// 役ごと（#26）
+        var members: [MemberRole: Member]
         var messages: [PairMessage] = []
         /// 人ごとの画面の末尾の行（届いた文・発言・使った道具。開き直しても残す。284番）
-        var screens: [AgentKind: [ScreenRow]] = [:]
+        var screens: [MemberRole: [ScreenRow]] = [:]
         /// 閉じている（開くまで・閉じたあと）。取り次ぎの見回りをしない
         var closed = true
         /// 取り次げない文を failed/ に移した、などの警告（本文は入れない）。開き直すと消える
@@ -81,6 +91,17 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         var pingRequested = false
         /// 待っている pong の印。nil は待っていない
         var pingToken: String?
+
+        init(stored: StoredPair) {
+            self.stored = stored
+            var members: [MemberRole: Member] = [:]
+            for item in stored.resolvedMembers {
+                if let role = MemberRole(rawValue: item.role), let kind = AgentKind(rawValue: item.kind) {
+                    members[role] = Member(kind: kind)
+                }
+            }
+            self.members = members
+        }
     }
 
     /// 画面の1行。entry は足したときのまとまりの番号（送れなかった文の行を、あとから消すため。302番 必須3）
@@ -98,36 +119,62 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
     /// 子に渡す環境変数
     /// - AGENT_DASHBOARD_PAIR_ID: direct-<UUID>
     /// - AGENT_DASHBOARD_DIR: 組の作業用の場所（<workRoot>/direct-<UUID>）。set-task.sh は task.json に、notify.sh は outbox/ に書く
-    /// - AGENT_DASHBOARD_AGENT: claude か codex（notify.sh の送り主）
+    /// - AGENT_DASHBOARD_AGENT: 役 a か b（notify.sh の送り主・set-task.sh の名前。#26）
+    /// - AGENT_DASHBOARD_PARTNER_KIND: 相方の種類 claude か codex（相方への送り方の決まりを作るため。#26）
     /// 場所は一時フォルダの中にする（Codex の workspaceWrite の隔離でも書けるように。~/.claude は書けない）
-    /// 直接の組の2人に起動時に渡す決まり。cmux の組と同じ台本（notify.sh・set-task.sh）と同じ役の名前（claude・codex）で、
+    /// 直接の組の2人に起動時に渡す決まり。cmux の組と同じ台本（notify.sh・set-task.sh）で、役の名前（a・b。#26）を使って
     /// 相方に作業を託し、返事を受け取れるようにする（cmux の外では cmux のコマンドが断られるため、使わないよう伝える）
-    public static func partnerInstructions(for kind: AgentKind) -> String {
-        let me = kind == .claude ? "Claude" : "Codex"
-        let partner: AgentKind = kind == .claude ? .codex : .claude
-        let partnerName = partner == .claude ? "Claude" : "Codex"
+    public static func partnerInstructions(role: MemberRole, kind: AgentKind, partnerKind: AgentKind) -> String {
+        let same = kind == partnerKind
+        let me = displayName(kind: kind, role: role, sameKind: same)
+        let partner = role.partner
+        let partnerName = displayName(kind: partnerKind, role: partner, sameKind: same)
         return """
-        あなたは Agent Dashboard の「直接の組」の \(me) です。相方の \(partnerName) も、同じフォルダで別に動いています。
+        あなたは Agent Dashboard の「直接の組」の \(me)（役の名前 \(role.rawValue)）です。相方の \(partnerName)（役の名前 \(partner.rawValue)）も、同じフォルダで別に動いています。
         この組は cmux の外で動いているので、cmux のコマンド（cmux send・get-surface.sh など）は使えません。相方とのやりとりは、cmux の組と同じ次の台本でできます。
-        - 相方に作業を託す・結果や質問を返すとき: `bash ~/.claude/cmux/scripts/notify.sh \(partner.rawValue) "<文>"` を実行する。アプリが相方の入力として届ける。
+        - 相方に作業を託す・結果や質問を返すとき: `bash ~/.claude/cmux/scripts/notify.sh \(partner.rawValue) "<文>"` を実行する。宛先は役の名前（\(partner.rawValue)）。アプリが相方の入力として届ける。
         - 相方から届く文は「[\(partnerName) から]」で始まる。
         - 相方に送ったあと、返事を同じ番の中で待ち続けない（sleep で待つなど）。自分の番を終えれば、相方の返事は新しい入力として届く。
-        - やっている作業の一言: `bash ~/.claude/cmux/scripts/set-task.sh \(kind.rawValue) "<一言>" [済んだ数/全体]`
+        - やっている作業の一言: `bash ~/.claude/cmux/scripts/set-task.sh \(role.rawValue) "<一言>" [済んだ数/全体]`
         - この2つの台本は、ほかの命令（`; echo` や `&&` など）をつなげずに、単独で実行する。つなげると許可を求める画面が出る。終了コードは道具の結果で分かる。
         - notify.sh・set-task.sh は隔離のままで動く。上の権限（require_escalated など、隔離の外で動かす求め）は求めない。
         - 「[状況]」で始まる文は、アプリからのお知らせ（例: 相方が待機中になった）。返事も notify.sh も要らない。必要なら作業の進め方に生かす。
         """
     }
 
+    /// Claude＋Codex の組の決まり（a が Claude、b が Codex）
+    public static func partnerInstructions(for kind: AgentKind) -> String {
+        partnerInstructions(role: kind == .claude ? .a : .b, kind: kind, partnerKind: kind == .claude ? .codex : .claude)
+    }
+
+    /// 子に渡した環境変数から決まりを作る。役・相方の種類が無ければ、Claude＋Codex の組（a が Claude、b が Codex）とみなす
+    static func partnerInstructions(environment: [String: String], kind: AgentKind) -> String {
+        let role = environment[agentEnvironment].flatMap(MemberRole.init(rawValue:)) ?? (kind == .claude ? .a : .b)
+        let partnerKind = environment[partnerKindEnvironment].flatMap(AgentKind.init(rawValue:))
+            .flatMap { $0 == .claude || $0 == .codex ? $0 : nil } ?? (kind == .claude ? .codex : .claude)
+        return partnerInstructions(role: role, kind: kind, partnerKind: partnerKind)
+    }
+
+    /// 画面・知らせに出す名前。同じ種類が2人のときだけ役を添える（例: Claude（a））
+    public static func displayName(kind: AgentKind, role: MemberRole, sameKind: Bool) -> String {
+        let name = kind == .claude ? "Claude" : "Codex"
+        return sameKind ? "\(name)（\(role.rawValue)）" : name
+    }
+
     /// 1人が作業を終えて待機中になったときに、作業中のほかの人へ送る知らせ（ユーザーさんの頼み:
     /// 「同じワークスペースのうち一つでも待機中になったらそれを他の作業している子たちにも伝える」）
     public static func idleNotice(of kind: AgentKind) -> String {
-        "[状況] 相方の \(kind == .claude ? "Claude" : "Codex") が待機中になりました（作業を終えて空いています）。返事は要りません。"
+        idleNotice(named: kind == .claude ? "Claude" : "Codex")
+    }
+
+    public static func idleNotice(named name: String) -> String {
+        "[状況] 相方の \(name) が待機中になりました（作業を終えて空いています）。返事は要りません。"
     }
 
     public static let pairIdEnvironment = "AGENT_DASHBOARD_PAIR_ID"
     public static let dirEnvironment = "AGENT_DASHBOARD_DIR"
     public static let agentEnvironment = "AGENT_DASHBOARD_AGENT"
+    public static let partnerKindEnvironment = "AGENT_DASHBOARD_PARTNER_KIND"
     public static var defaultWorkRoot: URL {
         FileManager.default.temporaryDirectory.appendingPathComponent("agent-dashboard")
     }
@@ -181,12 +228,21 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         let pairId = PairOrigin.direct.prefix + id
         let taskDict = (try? workDir(id)).flatMap { Collector.readJSON($0.appendingPathComponent("task.json")) }
         let tasks = TaskProgress.tasks(taskDict)
-        let members = [AgentKind.claude, .codex].map { kind -> MemberState in
-            let m = runtime.members[kind] ?? Member()
-            let target = TargetKey(pairId: pairId, agent: kind, generation: m.generation, conversation: m.conversation, pane: nil)
+        // 役 a・b の順（#26）。作業の一言は役の名前で読み、その種類が1人だけなら種類の名前（前の形）でも読む
+        let members = MemberRole.allCases.compactMap { role -> MemberState? in
+            guard let m = runtime.members[role] else { return nil }
+            let unique = runtime.members.values.filter { $0.kind == m.kind }.count == 1
+            let target = TargetKey(pairId: pairId, agent: m.kind, generation: m.generation, conversation: m.conversation, pane: nil,
+                                   role: role.rawValue)
             let pending = m.pending.map { Self.pending($0, target: target, date: m.pendingDates[$0.id]) }
+            // 役の名前で一言が書かれていれば、前の形（種類の名前）の進み具合は古いので読まない
+            let roleTask = tasks[role.rawValue]
+            let task = roleTask ?? (unique ? tasks[m.kind.rawValue] : nil)
+            let roleProgress = TaskProgress.read(taskDict, name: role.rawValue)
+            let progress = roleTask != nil ? roleProgress
+                : roleProgress ?? (unique ? TaskProgress.read(taskDict, kind: m.kind) : nil)
             return MemberState(target: target, status: m.status, connection: m.state, contextPercent: m.contextPercent,
-                               fiveHour: m.fiveHour, sevenDay: m.sevenDay, task: tasks[kind.rawValue], progress: TaskProgress.read(taskDict, kind: kind), pending: pending,
+                               fiveHour: m.fiveHour, sevenDay: m.sevenDay, task: task, progress: progress, pending: pending,
                                cmuxAgent: nil)
         }
         return PairState(id: pairId, name: runtime.stored.name, origin: .direct, folder: runtime.stored.folder,
@@ -248,13 +304,24 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
 
     // MARK: - 組を作る・開く・閉じる・外す
 
+    /// Claude＋Codex の組を作る
     public func createPair(name: String, folder: URL) async throws -> String {
+        try await createPair(name: name, folder: folder, a: .claude, b: .codex)
+    }
+
+    /// 組み合わせを決めて作る（#26）。a・b は claude か codex（Claude＋Codex・Claude＋Claude・Codex＋Codex など）
+    public func createPair(name: String, folder: URL, a: AgentKind, b: AgentKind) async throws -> String {
+        guard [a, b].allSatisfy({ $0 == .claude || $0 == .codex }) else {
+            throw PairHubError.failed("組み合わせは Claude か Codex から選んでください")
+        }
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: folder.path, isDirectory: &isDir), isDir.boolValue else {
             throw PairHubError.failed("フォルダが見つかりません")
         }
         let id = UUID().uuidString
-        let stored = StoredPair(id: id, name: name, folder: folder.path)
+        var stored = StoredPair(id: id, name: name, folder: folder.path)
+        stored.members = [StoredMember(role: MemberRole.a.rawValue, kind: a.rawValue),
+                          StoredMember(role: MemberRole.b.rawValue, kind: b.rawValue)]
         // 作業用の場所を用意できてから登録する（194番 必須1。失敗しても組を残さない）
         let dir = try prepareWorkDir(id)
         // 保存できてから一覧に入れる（182番 必須1）
@@ -280,25 +347,29 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         pairs[id]?.pingRequested = factory.pingOnOpen
         pairs[id]?.pingToken = nil
         relayRecoverSending(id)
-        for kind in [AgentKind.claude, .codex] {
-            let previous = runtime.members[kind]?.connection
+        let saved = runtime.stored.resolvedMembers
+        for role in MemberRole.allCases {
+            guard let old = runtime.members[role] else { continue }
+            let kind = old.kind
+            let previous = old.connection
             previous?.stop()
-            let stopping = ((runtime.members[kind]?.stopping ?? []) + (previous.map { [$0] } ?? [])).filter { !$0.isStopped }
+            let stopping = (old.stopping + (previous.map { [$0] } ?? [])).filter { !$0.isStopped }
+            let partnerKind = runtime.members[role.partner]?.kind ?? kind
             let environment = [Self.pairIdEnvironment: "direct-" + id, Self.dirEnvironment: dir.path,
-                               Self.agentEnvironment: kind.rawValue]
+                               Self.agentEnvironment: role.rawValue, Self.partnerKindEnvironment: partnerKind.rawValue]
             let connection = kind == .claude ? factory.claude(environment) : factory.codex(environment)
-            var member = Member()
+            var member = Member(kind: kind)
             member.stopping = stopping
             member.connection = connection
             member.generation = connection.generation
-            member.conversation = kind == .claude ? runtime.stored.claudeSession : runtime.stored.codexThread
+            member.conversation = saved.first { $0.role == role.rawValue }?.conversation
             member.state = .connecting
             member.status = .idle
-            pairs[id]?.members[kind] = member
+            pairs[id]?.members[role] = member
             let generation = connection.generation
             Task { [weak self] in
                 for await event in connection.events {
-                    await self?.apply(id: id, kind: kind, generation: generation, event: event)
+                    await self?.apply(id: id, role: role, generation: generation, event: event)
                 }
             }
             let resume = member.conversation
@@ -307,15 +378,15 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
             Task.detached { [weak self] in
                 do {
                     if !stopping.allSatisfy({ $0.waitUntilStopped() }) {
-                        await self?.markFailed(id: id, kind: kind, generation: generation, reason: "前のつなぎが終わりません")
+                        await self?.markFailed(id: id, role: role, generation: generation, reason: "前のつなぎが終わりません")
                         connection.stop()
                         return
                     }
                     try connection.start(folder: folder, resume: resume)
-                    await self?.markConnected(id: id, kind: kind, generation: generation)
+                    await self?.markConnected(id: id, role: role, generation: generation)
                 } catch {
                     let text = (error as? CustomStringConvertible)?.description ?? "起動できませんでした"
-                    await self?.markFailed(id: id, kind: kind, generation: generation, reason: text)
+                    await self?.markFailed(id: id, role: role, generation: generation, reason: text)
                 }
             }
         }
@@ -327,8 +398,8 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         pairs[id]?.closed = true
         pairs[id]?.pingRequested = false
         pairs[id]?.pingToken = nil
-        for kind in [AgentKind.claude, .codex] {
-            pairs[id]?.members[kind]?.connection?.stop()
+        for role in MemberRole.allCases {
+            pairs[id]?.members[role]?.connection?.stop()
         }
     }
 
@@ -361,21 +432,21 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         guard attachments.allSatisfy({ $0.hasPrefix("/") }), images.allSatisfy({ ImageFile.read($0) != nil }) else {
             throw PairHubError.failed(ConnectionError.unreadableImage.description)
         }
-        let (id, connection) = try current(target)
+        let (id, role, connection) = try current(target)
         let date = Date()
         // 送る前に手元で running にする（running の知らせが届くまでのあいだに、取り次ぎが割り込まないように）
-        let before = markRunning(id: id, kind: target.agent, generation: target.generation)
+        let before = markRunning(id: id, role: role, generation: target.generation)
         // 画面の行は送る前に置く（すぐ返事が来ても、送った文が返事より上に出るように。302番 必須3）
-        let entry = addScreen(id, target.agent, mark: "›", Self.withImages(text, count: attachments.count), pending: true)
+        let entry = addScreen(id, role, mark: "›", Self.withImages(text, count: attachments.count), pending: true)
         // 消さなかったら（送れた・届いたか分からない）、確かな行にする
-        defer { settleScreen(id, target.agent, entry: entry) }
+        defer { settleScreen(id, role, entry: entry) }
         do { try await Task.detached(priority: .userInitiated) { try connection.send(text, images: images) }.value } catch {
             // 書き始めたあとの失敗（writeUnconfirmed）は届いたかもしれないので、running のままにする（取り次ぎが割り込まないように。
             // 状態は子からの知らせで直る）。ほかの失敗は届いていないので元に戻す（201番 追記1）。
             // 画面の行も、届いていないと分かるときだけ消す
             if (error as? ConnectionError) != .writeUnconfirmed {
-                restoreStatus(id: id, kind: target.agent, generation: target.generation, to: before)
-                removeScreen(id, target.agent, entry: entry)
+                restoreStatus(id: id, role: role, generation: target.generation, to: before)
+                removeScreen(id, role, entry: entry)
             }
             throw (error as? ConnectionError).map(Self.hubError) ?? error
         }
@@ -385,8 +456,8 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
     }
 
     public func answer(_ key: RequestKey, answers: [String: [String]]) async throws {
-        let (id, connection) = try current(key.target)
-        guard let request = pairs[id]?.members[key.target.agent]?.pending.first(where: { $0.id == key.requestId }) else {
+        let (id, role, connection) = try current(key.target)
+        guard let request = pairs[id]?.members[role]?.pending.first(where: { $0.id == key.requestId }) else {
             throw PairHubError.staleRequest
         }
         guard case .question(let questions) = request.kind else { throw PairHubError.invalidAnswer }
@@ -412,13 +483,13 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
     }
 
     public func decide(_ key: RequestKey, allow: Bool) async throws {
-        let (_, connection) = try current(key.target)
+        let (_, _, connection) = try current(key.target)
         let generation = key.target.generation, requestId = key.requestId
         try await Self.run { try connection.decide(requestId: requestId, generation: generation, allow: allow) }
     }
 
     public func interrupt(_ target: TargetKey) async throws {
-        let (_, connection) = try current(target)
+        let (_, _, connection) = try current(target)
         try await Self.run { try connection.interrupt() }
     }
 
@@ -427,8 +498,9 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
     /// outbox/ の1件。text は送る本文（記録・エラーの文に入れない）
     struct RelayItem {
         let url: URL
-        let to: AgentKind
-        let from: AgentKind?
+        /// 役（#26）
+        let to: MemberRole
+        let from: MemberRole?
         let text: String
     }
 
@@ -436,7 +508,7 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
     func relaySweep() async {
         for id in order {
             guard let runtime = pairs[id], !runtime.closed else { continue }
-            var sent: Set<AgentKind> = []
+            var sent: Set<MemberRole> = []
             for item in relayScan(id) {
                 // 待っている pong は相方に届けず、アプリが受け取る（番を増やさない・送り合いが止まらなくならないように。#16）。
                 // 宛先ごとの1件の決まりより先に見る（Claude 宛ての普通の伝言が待っていても、pong の受け取りが止まらないように。#49 の P2）
@@ -464,14 +536,15 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
                   let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
                 relayReject(id, url, "JSON の形が違う"); continue
             }
-            guard let toName = dict["to"] as? String, let to = AgentKind(rawValue: toName), to == .claude || to == .codex else {
-                relayReject(id, url, "宛先が claude・codex でない"); continue
+            // 宛先は役の名前（a・b。#26）。その種類が1人だけなら、種類の名前（claude・codex。前の形）も受ける
+            guard let toName = dict["to"] as? String, let to = roleNamed(toName, in: id) else {
+                relayReject(id, url, "宛先が a・b でない"); continue
             }
             guard let text = dict["text"] as? String, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 relayReject(id, url, "本文が無い"); continue
             }
             // 送り主が空・不明のときは nil（「[相方から]」を付けて送る）
-            let from = (dict["from"] as? String).flatMap(AgentKind.init(rawValue:)).flatMap { $0 == .claude || $0 == .codex ? $0 : nil }
+            let from = (dict["from"] as? String).flatMap { roleNamed($0, in: id) }
             // 自分宛ては、書き間違いの見込みが高く、届けると同じ人の中で回り続けるおそれがあるので送らない
             guard from != to else { relayReject(id, url, "宛先が送り主と同じ"); continue }
             let second = Int(url.lastPathComponent.prefix { $0.isNumber }) ?? Int.max
@@ -544,16 +617,14 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         }
         relayInFlight.insert(sending.path)
         defer { relayInFlight.remove(sending.path) }
-        let label: String
-        switch item.from {
-        case .claude?: label = "[Claude から]"
-        case .codex?: label = "[Codex から]"
-        default: label = "[相方から]"
-        }
+        let label = item.from.flatMap { displayName($0, in: id) }.map { "[\($0) から]" } ?? "[相方から]"
         let text = label + " " + item.text
+        // 履歴の種類は、送る前に控える（送っているあいだに組を外しても書けるように）
+        let toKind = member.kind
+        let fromKind = item.from.flatMap { pairs[id]?.members[$0]?.kind }
         let date = Date()
         // 送る前に手元で running にする（送っているあいだに idle の知らせが来ても、そちらが後に入る）
-        let before = markRunning(id: id, kind: item.to, generation: generation)
+        let before = markRunning(id: id, role: item.to, generation: generation)
         // 画面の行は送る前に置く（302番 必須3）。届いていないと分かるとき（書けなかった・起動していない・断られた）だけ消す
         let entry = addScreen(id, item.to, mark: "›", text, pending: true)
         defer { settleScreen(id, item.to, entry: entry) }
@@ -565,14 +636,14 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
             switch error {
             case .writeFailed, .notRunning:
                 // 届いていないので、手元の running と画面の行を元に戻す
-                restoreStatus(id: id, kind: item.to, generation: generation, to: before)
+                restoreStatus(id: id, role: item.to, generation: generation, to: before)
                 removeScreen(id, item.to, entry: entry)
                 // 届いていない。outbox に戻して、次の見回りで試す。戻せなければ sending/ に残る（開いたときに failed/ へ）
                 if (try? FileManager.default.moveItem(at: sending, to: item.url)) == nil {
                     pairs[id]?.relayWarning = "ワークスペース「\(pairName)」: 送れなかった文（\(name)）を outbox に戻せませんでした。outbox/sending/ に残しています"
                 }
             case .rejected:
-                restoreStatus(id: id, kind: item.to, generation: generation, to: before)
+                restoreStatus(id: id, role: item.to, generation: generation, to: before)
                 removeScreen(id, item.to, entry: entry)
                 let moved = relayMoveToFailed(id, sending)
                 pairs[id]?.relayWarning = "ワークスペース「\(pairName)」: 取り次ぐ文（\(name)）を相手が受け付けませんでした。送り直さずに "
@@ -590,8 +661,8 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         }
         // 送っているあいだに開き直した・外したときは、状態と履歴を書かない
         guard pairs[id]?.members[item.to]?.generation == generation else { return }
-        pairs[id]?.messages.append(PairMessage(source: item.to, from: item.from.map { .agent($0) } ?? .unknown,
-                                               to: .agent(item.to), text: text, date: date))
+        pairs[id]?.messages.append(PairMessage(source: toKind, from: fromKind.map { .agent($0) } ?? .unknown,
+                                               to: .agent(toKind), text: text, date: date))
     }
 
     // MARK: - 画面の末尾（284番）
@@ -603,7 +674,8 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
     /// 画面はワークスペースと人ごとなので、宛先の世代・会話 ID は見ない（開き直す前の行も、古い宛先からも読める。302番 任意1）
     public func readScreen(_ target: TargetKey, lines: Int) async throws -> [String] {
         guard lines > 0 else { return [] }
-        guard let id = Self.rawId(target.pairId), let runtime = pairs[id], let member = runtime.members[target.agent] else {
+        guard let id = Self.rawId(target.pairId), let runtime = pairs[id], let role = targetRole(target, in: id),
+              let member = runtime.members[role] else {
             throw PairHubError.notFound
         }
         var status: [String] = []
@@ -615,40 +687,40 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         case .failed(let reason), .disconnected(let reason): status = ["✗ つながっていません（\(reason)）"]
         }
         let keep = max(0, lines - status.count)
-        return (runtime.screens[target.agent] ?? []).suffix(keep).map(\.text) + status
+        return (runtime.screens[role] ?? []).suffix(keep).map(\.text) + status
     }
 
     /// 人ごとの画面の行に足す。1行目に印、2行目からは字下げ（端末の見た目に寄せる）。足したまとまりの番号を返す。
     /// pending は送っている途中の文（settleScreen か removeScreen で片づける）
     @discardableResult
-    private func addScreen(_ id: String, _ kind: AgentKind, mark: String, _ text: String, pending: Bool = false) -> Int {
+    private func addScreen(_ id: String, _ role: MemberRole, mark: String, _ text: String, pending: Bool = false) -> Int {
         screenEntry += 1
         let entry = screenEntry
         guard pairs[id] != nil else { return entry }
         let rows = text.split(separator: "\n", omittingEmptySubsequences: false).enumerated()
             .map { ScreenRow(entry: entry, text: ($0.offset == 0 ? mark + " " : "  ") + String($0.element)) }
-        pairs[id]?.screens[kind, default: []].append(contentsOf: rows)
+        pairs[id]?.screens[role, default: []].append(contentsOf: rows)
         if pending { pendingScreen.insert(entry) }
-        trimScreen(id, kind)
+        trimScreen(id, role)
         return entry
     }
 
     /// 送れなかった文の行を消す（ほかの行は残す）
-    private func removeScreen(_ id: String, _ kind: AgentKind, entry: Int) {
+    private func removeScreen(_ id: String, _ role: MemberRole, entry: Int) {
         pendingScreen.remove(entry)
-        pairs[id]?.screens[kind]?.removeAll { $0.entry == entry }
+        pairs[id]?.screens[role]?.removeAll { $0.entry == entry }
     }
 
     /// 送っている途中の文を、確かな行にする（消したあとに呼んでもよい）
-    private func settleScreen(_ id: String, _ kind: AgentKind, entry: Int) {
+    private func settleScreen(_ id: String, _ role: MemberRole, entry: Int) {
         guard pendingScreen.remove(entry) != nil else { return }
-        trimScreen(id, kind)
+        trimScreen(id, role)
     }
 
     /// 確かな行が上限を超えた分だけ、古い確かな行から捨てる。送っている途中の行は数えず、捨てない
     /// （送れなかったときに、その行に押し出された行を失わないため。307番 必須1）
-    private func trimScreen(_ id: String, _ kind: AgentKind) {
-        guard let screen = pairs[id]?.screens[kind] else { return }
+    private func trimScreen(_ id: String, _ role: MemberRole) {
+        guard let screen = pairs[id]?.screens[role] else { return }
         var excess = screen.filter { !pendingScreen.contains($0.entry) }.count - Self.screenLimit
         guard excess > 0 else { return }
         var kept: [ScreenRow] = []
@@ -657,7 +729,7 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
             if excess > 0, !pendingScreen.contains(row.entry) { excess -= 1; continue }
             kept.append(row)
         }
-        pairs[id]?.screens[kind] = kept
+        pairs[id]?.screens[role] = kept
     }
 
     private static func withImages(_ text: String, count: Int) -> String {
@@ -665,16 +737,16 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
     }
 
     /// 手元で running にする。前の状態を返す
-    private func markRunning(id: String, kind: AgentKind, generation: Int) -> AgentStatus? {
-        guard let member = pairs[id]?.members[kind], member.generation == generation else { return nil }
-        pairs[id]?.members[kind]?.status = .running
+    private func markRunning(id: String, role: MemberRole, generation: Int) -> AgentStatus? {
+        guard let member = pairs[id]?.members[role], member.generation == generation else { return nil }
+        pairs[id]?.members[role]?.status = .running
         return member.status
     }
 
     /// 送れなかったとき、手元で running にしたのを戻す（同じ世代で、まだ running のときだけ）
-    private func restoreStatus(id: String, kind: AgentKind, generation: Int, to status: AgentStatus?) {
-        guard let status, let member = pairs[id]?.members[kind], member.generation == generation, member.status == .running else { return }
-        pairs[id]?.members[kind]?.status = status
+    private func restoreStatus(id: String, role: MemberRole, generation: Int, to status: AgentStatus?) {
+        guard let status, let member = pairs[id]?.members[role], member.generation == generation, member.status == .running else { return }
+        pairs[id]?.members[role]?.status = status
     }
 
     // MARK: - 中
@@ -683,14 +755,39 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         pairId.hasPrefix(PairOrigin.direct.prefix) ? String(pairId.dropFirst(PairOrigin.direct.prefix.count)) : nil
     }
 
-    /// 宛先が今のつなぎ（同じ世代・同じ会話）か。違えば staleTarget
-    private func current(_ target: TargetKey) throws -> (String, AgentConnection) {
-        guard let id = Self.rawId(target.pairId), let member = pairs[id]?.members[target.agent],
-              let connection = member.connection, member.state == .connected,
+    /// 宛先が今のつなぎ（同じ役・同じ種類・同じ世代・同じ会話）か。違えば staleTarget
+    private func current(_ target: TargetKey) throws -> (String, MemberRole, AgentConnection) {
+        guard let id = Self.rawId(target.pairId), let role = targetRole(target, in: id), let member = pairs[id]?.members[role],
+              member.kind == target.agent, let connection = member.connection, member.state == .connected,
               member.generation == target.generation, member.conversation == target.conversation else {
             throw PairHubError.staleTarget
         }
-        return (id, connection)
+        return (id, role, connection)
+    }
+
+    /// 宛先の役。役が無い宛先（#26 より前の形）は、その種類が1人だけのときに限り種類で決める
+    private func targetRole(_ target: TargetKey, in id: String) -> MemberRole? {
+        if let name = target.role { return MemberRole(rawValue: name) }
+        return uniqueRole(of: target.agent, in: id)
+    }
+
+    /// その種類が組に1人だけなら、その役
+    private func uniqueRole(of kind: AgentKind, in id: String) -> MemberRole? {
+        let found = MemberRole.allCases.filter { pairs[id]?.members[$0]?.kind == kind }
+        return found.count == 1 ? found[0] : nil
+    }
+
+    /// 取り次ぎの宛先・送り主の名前を役にする。役の名前（a・b）か、組に1人だけの種類の名前（claude・codex。前の形）
+    private func roleNamed(_ name: String, in id: String) -> MemberRole? {
+        if let role = MemberRole(rawValue: name) { return pairs[id]?.members[role] == nil ? nil : role }
+        guard let kind = AgentKind(rawValue: name), kind == .claude || kind == .codex else { return nil }
+        return uniqueRole(of: kind, in: id)
+    }
+
+    /// 画面・知らせに出す名前（同じ種類が2人のときだけ役を添える）
+    private func displayName(_ role: MemberRole, in id: String) -> String? {
+        guard let kind = pairs[id]?.members[role]?.kind else { return nil }
+        return Self.displayName(kind: kind, role: role, sameKind: pairs[id]?.members[role.partner]?.kind == kind)
     }
 
     /// つなぎの呼び出しは書き込みを待つので、画面の外の処理で行い、失敗を入口の言葉に直す
@@ -729,27 +826,28 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
     }
 
     /// 起動し終えた。途中で切れていなければ「つながっている」にする
-    private func markConnected(id: String, kind: AgentKind, generation: Int) {
-        guard pairs[id]?.members[kind]?.generation == generation, pairs[id]?.members[kind]?.state == .connecting else { return }
-        pairs[id]?.members[kind]?.state = .connected
+    private func markConnected(id: String, role: MemberRole, generation: Int) {
+        guard pairs[id]?.members[role]?.generation == generation, pairs[id]?.members[role]?.state == .connecting else { return }
+        pairs[id]?.members[role]?.state = .connected
         startPingIfReady(id)
     }
 
-    private func markFailed(id: String, kind: AgentKind, generation: Int, reason: String) {
-        guard pairs[id]?.members[kind]?.generation == generation else { return }
-        pairs[id]?.members[kind]?.state = .failed(reason)
+    private func markFailed(id: String, role: MemberRole, generation: Int, reason: String) {
+        guard pairs[id]?.members[role]?.generation == generation else { return }
+        pairs[id]?.members[role]?.state = .failed(reason)
         // 起動できなかった人がいれば、ping・pong はしない（状態の行で分かる）
         pairs[id]?.pingRequested = false
     }
 
     // MARK: - 開いたときの ping・pong（#16）
 
-    /// Claude に頼む文。Claude が notify.sh で Codex に ping を送り、Codex が notify.sh で pong を返す（両方向の取り次ぎを本物の道で確かめる）。
+    /// a に頼む文（#26 で役の名前に）。a が notify.sh で b に ping を送り、b が notify.sh で a に pong を返す（両方向の取り次ぎを本物の道で確かめる）。
     /// 頭に「[状況]」は付けない（[状況] には返事も notify.sh も要らないと伝えてあるため）
-    static func pingRequest(token: String) -> String {
-        """
-        [Agent Dashboard: つながりの確かめ] 相方の Codex とのつながりを確かめます。次の1行だけをそのまま実行し、ほかの作業や返事はしないでください。
-        bash ~/.claude/cmux/scripts/notify.sh codex 'ping \(token): これはつながりの確かめです。次の1行だけをそのまま実行し、ほかの作業や返事はしないでください。 bash ~/.claude/cmux/scripts/notify.sh claude "pong \(token)"'
+    static func pingRequest(token: String, partnerName: String) -> String {
+        let partner = MemberRole.b.rawValue, me = MemberRole.a.rawValue
+        return """
+        [Agent Dashboard: つながりの確かめ] 相方の \(partnerName) とのつながりを確かめます。次の1行だけをそのまま実行し、ほかの作業や返事はしないでください。
+        bash ~/.claude/cmux/scripts/notify.sh \(partner) 'ping \(token): これはつながりの確かめです。次の1行だけをそのまま実行し、ほかの作業や返事はしないでください。 bash ~/.claude/cmux/scripts/notify.sh \(me) "pong \(token)"'
         """
     }
 
@@ -765,44 +863,45 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
 
     private func pingStart(id: String, token: String) async {
         let deadline = ContinuousClock.now + factory.pingTimeout
-        // Claude が空くまで待つ（ユーザーさんがすぐ送ったときなど）。取り次ぎと同じく、作業中・答え待ちには送らない
-        while pairs[id]?.pingToken == token, let member = pairs[id]?.members[.claude],
+        let aName = displayName(.a, in: id) ?? "相方", bName = displayName(.b, in: id) ?? "相方"
+        // a が空くまで待つ（ユーザーさんがすぐ送ったときなど）。取り次ぎと同じく、作業中・答え待ちには送らない
+        while pairs[id]?.pingToken == token, let member = pairs[id]?.members[.a],
               member.status == .running || member.status == .waiting || !member.pending.isEmpty {
             if ContinuousClock.now >= deadline { break }
             try? await Task.sleep(for: .milliseconds(500))
         }
-        guard pairs[id]?.pingToken == token, let member = pairs[id]?.members[.claude], let connection = member.connection,
+        guard pairs[id]?.pingToken == token, let member = pairs[id]?.members[.a], let connection = member.connection,
               member.state == .connected, member.status != .running, member.status != .waiting, member.pending.isEmpty else {
-            pingFinish(id: id, token: token, ok: false, reason: "Claude が空かなかったので、確かめられませんでした")
+            pingFinish(id: id, token: token, ok: false, reason: "\(aName) が空かなかったので、確かめられませんでした")
             return
         }
         let generation = member.generation
-        let text = Self.pingRequest(token: token)
-        let before = markRunning(id: id, kind: .claude, generation: generation)
-        let entry = addScreen(id, .claude, mark: "›", "[つながりの確かめ] Codex への ping を頼みました（印 \(token)）", pending: true)
+        let text = Self.pingRequest(token: token, partnerName: bName)
+        let before = markRunning(id: id, role: .a, generation: generation)
+        let entry = addScreen(id, .a, mark: "›", "[つながりの確かめ] \(bName) への ping を頼みました（印 \(token)）", pending: true)
         let error = await Self.runConfirmed({ try connection.sendConfirmed(text) })
         guard pairs[id] != nil else { return }
         switch error {
         case .writeFailed?, .notRunning?, .rejected?:
             // 届いていない
-            restoreStatus(id: id, kind: .claude, generation: generation, to: before)
-            removeScreen(id, .claude, entry: entry)
-            pingFinish(id: id, token: token, ok: false, reason: "Claude に頼めませんでした")
+            restoreStatus(id: id, role: .a, generation: generation, to: before)
+            removeScreen(id, .a, entry: entry)
+            pingFinish(id: id, token: token, ok: false, reason: "\(aName) に頼めませんでした")
             return
         default:
             // 送れた・届いたか分からない（Claude の stream-json には受け付けの返事が無い）
-            settleScreen(id, .claude, entry: entry)
+            settleScreen(id, .a, entry: entry)
         }
         try? await Task.sleep(until: deadline)
         let seconds = Int(factory.pingTimeout.components.seconds)
         pingFinish(id: id, token: token, ok: false, reason: "\(seconds) 秒たっても pong が届きませんでした")
     }
 
-    /// つながりの確かめの返事の形（文の全体が「pong <16進の8文字>」。前後の空白は除く）なら、相方に届けずに outbox から消す。
+    /// つながりの確かめの返事の形（文の全体が「pong <16進の8文字>」。前後の空白は除く）で、b から a への文なら、相方に届けずに outbox から消す。
     /// 今待っている印なら ✓ を出す。期限のあと・開き直したあと・アプリを開き直したあとの返事も、印を覚えていなくても形で見分けて届けない
     /// （#17 必須2・再確認の必須）。印を含む普通の伝言は、形が違うのでそのまま届ける（#17 必須1）
     private func consumePong(id: String, item: RelayItem) -> Bool {
-        guard item.from == .codex, item.to == .claude, pairs[id] != nil else { return false }
+        guard item.from == .b, item.to == .a, pairs[id] != nil else { return false }
         let text = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard Self.isPong(text) else { return false }
         try? FileManager.default.removeItem(at: item.url)
@@ -823,25 +922,23 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
     private func pingFinish(id: String, token: String, ok: Bool, reason: String) {
         guard pairs[id]?.pingToken == token else { return }
         pairs[id]?.pingToken = nil
-        let line = ok ? "つながりの確かめ: Claude → Codex（ping）・Codex → Claude（pong）が届きました"
+        let aName = displayName(.a, in: id) ?? "a", bName = displayName(.b, in: id) ?? "b"
+        let line = ok ? "つながりの確かめ: \(aName) → \(bName)（ping）・\(bName) → \(aName)（pong）が届きました"
                       : "つながりの確かめ: \(reason)"
-        for kind in [AgentKind.claude, .codex] { addScreen(id, kind, mark: ok ? "✓" : "✗", line) }
+        for role in MemberRole.allCases { addScreen(id, role, mark: ok ? "✓" : "✗", line) }
     }
 
     /// 知らせを組の様子に入れる。世代が違う（つなぎ直した前の）知らせは捨てる
-    private func apply(id: String, kind: AgentKind, generation: Int, event: ConnectionEvent) {
-        guard var member = pairs[id]?.members[kind], member.generation == generation else { return }
+    private func apply(id: String, role: MemberRole, generation: Int, event: ConnectionEvent) {
+        guard var member = pairs[id]?.members[role], member.generation == generation else { return }
+        let kind = member.kind
         var becameIdle = false
         switch event {
         case .started(let sessionId, let version, _):
             member.conversation = sessionId
-            if kind == .claude {
-                pairs[id]?.stored.claudeSession = sessionId
-                pairs[id]?.stored.claudeVersion = version
-            } else {
-                pairs[id]?.stored.codexThread = sessionId
-                pairs[id]?.stored.codexVersion = version
-            }
+            // 役のところに記録する。Claude＋Codex の組なら、前の形の欄（claudeSession・codexThread）にも入れる（#26）
+            pairs[id]?.stored.record(role: role, conversation: sessionId, version: version,
+                                     legacy: uniqueRole(of: kind, in: id) == role)
             do { try persist(storedList()) } catch {
                 saveWarning = "会話の ID を保存できませんでした（アプリを閉じたあと、今回の会話を再開できないかもしれません）"
             }
@@ -852,12 +949,12 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
             pairs[id]?.messages.append(PairMessage(source: kind, from: .agent(kind), to: .user, text: message.text,
                                                    date: message.date ?? Date(),
                                                    images: message.images.map { PairImage(path: $0.path, caption: $0.prompt) }))
-            addScreen(id, kind, mark: kind == .claude ? "⏺" : "•", Self.withImages(message.text, count: message.images.count))
+            addScreen(id, role, mark: kind == .claude ? "⏺" : "•", Self.withImages(message.text, count: message.images.count))
         case .tool(let tool):
             // Claude は「Bash(命令)」、Codex は「Ran 命令」の形（それぞれの端末の見た目に寄せる）
             let line = kind == .claude ? tool.name + (tool.detail.map { "(\($0))" } ?? "")
                                        : tool.name + (tool.detail.map { " " + $0 } ?? "")
-            addScreen(id, kind, mark: kind == .claude ? "⏺" : "•", line)
+            addScreen(id, role, mark: kind == .claude ? "⏺" : "•", line)
         case .request(let request):
             member.pending.append(request)
             member.pendingDates[request.id] = Date()
@@ -883,16 +980,16 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
             default: break
             }
         }
-        pairs[id]?.members[kind] = member
-        if becameIdle { noticeIdle(id: id, kind: kind) }
+        pairs[id]?.members[role] = member
+        if becameIdle { noticeIdle(id: id, role: role) }
     }
 
     /// 作業中 → 待機中に変わった1回につき、そのとき作業中のほかの人にだけ知らせる。
     /// 待機中の人には送らない（新しい番を始めてしまい、知らせが行き来するため）。届けられなければ捨てる（送り直さない）
-    private func noticeIdle(id: String, kind: AgentKind) {
-        guard let runtime = pairs[id], !runtime.closed else { return }
-        let text = Self.idleNotice(of: kind)
-        for (other, member) in runtime.members where other != kind && member.status == .running && member.pending.isEmpty {
+    private func noticeIdle(id: String, role: MemberRole) {
+        guard let runtime = pairs[id], !runtime.closed, let name = displayName(role, in: id) else { return }
+        let text = Self.idleNotice(named: name)
+        for (other, member) in runtime.members where other != role && member.status == .running && member.pending.isEmpty {
             // 受け手の番は、予約するこの時点で控える。送るまでに番が変わったら捨てる（252番 必須1）
             guard let connection = member.connection, let turn = connection.noticeTurn() else { continue }
             Task.detached(priority: .utility) { try? connection.sendNotice(text, turn: turn) }

@@ -980,9 +980,9 @@ if CommandLine.arguments.contains("--hub-mock-probe"), let index = CommandLine.a
         let pairDir = workRoot.appendingPathComponent("direct-" + uuid)
         let c2 = await member(hub2, .claude)!.target
         try await hub2.send("env", to: c2)
-        let envLine = "env=direct-\(uuid)|\(pairDir.path)|claude|cmux="
+        let envLine = "env=direct-\(uuid)|\(pairDir.path)|a|cmux="
         check(await until(10) { await texts(hub2, pairId).contains(envLine) },
-              "子に組の ID・作業用の場所・自分の名前が渡り、CMUX_WORKSPACE_ID は渡らない")
+              "子に組の ID・作業用の場所・自分の役の名前（a。#26）が渡り、CMUX_WORKSPACE_ID は渡らない")
         try await hub2.send("settask", to: c2)
         check(await until(10) { await texts(hub2, pairId).contains("settask=0") }, "子が本物の set-task.sh を動かせた")
         let tc = await member(hub2, .claude)?.task, pc = await member(hub2, .claude)?.progress
@@ -1387,6 +1387,40 @@ if CommandLine.arguments.contains("--hub-mock-probe"), let index = CommandLine.a
         check(closedRows == ["exit"], "待っているあいだに閉じた: 前の子は終わり、次の子は起動しない（\(closedRows)）")
         try? await hub6.removeDirectPair(pair6)
     } catch { check(false, "開き直しの待ち: \(error)") }
+    print("== 直接の組: 同じ種類を2人持てる（#26。役 a・b で見分ける）")
+    do {
+        let storeURL7 = base.appendingPathComponent("store7/direct-pairs.json")
+        let workRoot7 = base.appendingPathComponent("work7")
+        let same = DirectSource(store: PairStore(url: storeURL7), factory: factory, workRoot: workRoot7)
+        let pair7 = try await same.createPair(name: "同じ種類", folder: folder, a: .claude, b: .claude)
+        func state7() async -> PairState? { (try? await same.snapshot())?.first { $0.id == pair7 } }
+        let members7 = await state7()?.members ?? []
+        check(members7.map(\.target.role) == ["a", "b"] && members7.map(\.target.agent) == [.claude, .claude],
+              "役 a・b の2人で、どちらも Claude（\(members7.map { "\($0.target.role ?? "-"):\($0.target.agent.rawValue)" })）")
+        check(await until(15) { await state7()?.members.allSatisfy { $0.connection == .connected } == true }, "2人ともつながった")
+        let saved7 = (try? PairStore(url: storeURL7).load())?.first
+        check(saved7?.members?.map(\.kind) == ["claude", "claude"] && saved7?.claudeSession == nil,
+              "保存は役ごとの種類（claude・claude）。前の形の欄には入れない")
+        let outbox7 = workRoot7.appendingPathComponent("direct-" + String(pair7.dropFirst("direct:".count))).appendingPathComponent("outbox")
+        let now7 = Int(Date().timeIntervalSince1970)
+        try #"{"to":"b","from":"a","text":"same-kind"}"#.write(to: outbox7.appendingPathComponent("\(now7)-same.json"),
+                                                              atomically: true, encoding: .utf8)
+        // 同じ種類が2人なので、種類の名前（claude）では宛先が決まらない。送らずに failed/ に移す
+        try #"{"to":"claude","from":"a","text":"ambiguous"}"#.write(to: outbox7.appendingPathComponent("\(now7)-ambiguous.json"),
+                                                                    atomically: true, encoding: .utf8)
+        if let b = await state7()?.members.first(where: { $0.target.role == "b" })?.target {
+            check(await until(10) { ((try? await same.readScreen(b, lines: 50)) ?? []).contains("› [Claude（a） から] same-kind") },
+                  "a から b に役の名前で取り次ぎ、頭に [Claude（a） から] が付いた")
+        } else { check(false, "b が見つからない") }
+        check(await until(10) {
+            FileManager.default.fileExists(atPath: outbox7.appendingPathComponent("failed/\(now7)-ambiguous.json").path)
+        }, "種類の名前（claude）の宛先は、同じ種類が2人だと送らずに failed/ に移す")
+        // Claude の会話の ID は、最初の文を受けたときに決まる（文を受けた b だけ）
+        check(await until(10) {
+            (try? PairStore(url: storeURL7).load())?.first?.members?.first { $0.role == "b" }?.conversation == "mock-session"
+        }, "会話の ID は役（b）のところに保存された")
+        try? await same.removePair(pair7)
+    } catch { check(false, "同じ種類の2人: \(error)") }
     // 後片づけ: この試しが起動したふりの子が残っていないか（親がこの試しのものだけ。210番）
     let gone = await until(25) {
         let p = Process()
@@ -1894,10 +1928,14 @@ if let index = CommandLine.arguments.firstIndex(of: "--codex-mock-probe"), index
 
     print("== instructions: 起動時の指示文（developerInstructions）を、始めるときも続きから開くときも渡す。無ければ渡さない")
     let claudeRule = DirectSource.partnerInstructions(for: .claude), codexRule = DirectSource.partnerInstructions(for: .codex)
-    check(claudeRule.contains("notify.sh codex \"") && claudeRule.contains("set-task.sh claude \"") && claudeRule.contains("[Codex から]"),
-          "Claude への決まり: 相方は codex、自分は claude、届く文は [Codex から]")
-    check(codexRule.contains("notify.sh claude \"") && codexRule.contains("set-task.sh codex \"") && codexRule.contains("[Claude から]"),
-          "Codex への決まり: 相方は claude、自分は codex、届く文は [Claude から]")
+    check(claudeRule.contains("notify.sh b \"") && claudeRule.contains("set-task.sh a \"") && claudeRule.contains("[Codex から]"),
+          "Claude への決まり: 相方は b、自分は a、届く文は [Codex から]（#26 の役の名前）")
+    check(codexRule.contains("notify.sh a \"") && codexRule.contains("set-task.sh b \"") && codexRule.contains("[Claude から]"),
+          "Codex への決まり: 相方は a、自分は b、届く文は [Claude から]（#26 の役の名前）")
+    // 同じ種類が2人（#26）: 届く文の頭に役を添えて見分ける
+    let sameRule = DirectSource.partnerInstructions(role: .b, kind: .claude, partnerKind: .claude)
+    check(sameRule.contains("notify.sh a \"") && sameRule.contains("set-task.sh b \"") && sameRule.contains("[Claude（a） から]"),
+          "Claude＋Claude の b への決まり: 相方は a、自分は b、届く文は [Claude（a） から]")
     let instructionCases: [(String, String?, String?)] = [("with", codexRule, nil), ("resume", codexRule, "T9"), ("without", nil, nil)]
     for (label, given, resume) in instructionCases {
         do {
@@ -2070,7 +2108,9 @@ if let index = CommandLine.arguments.firstIndex(of: "--partner-real-probe"), ind
     // PARTNER_PROBE_ONLY=claude|codex で片方だけ流せる（利用枠を減らすため）
     let only = ProcessInfo.processInfo.environment["PARTNER_PROBE_ONLY"].flatMap(AgentKind.init(rawValue:))
     for kind in [AgentKind.claude, .codex] where only == nil || only == kind {
-        let partner = kind == .claude ? "codex" : "claude"
+        // 役の名前（#26）: Claude＋Codex の組では、Claude が a、Codex が b
+        let role: MemberRole = kind == .claude ? .a : .b
+        let partner = role.partner.rawValue
         let allowed = Set(["ping", "\"ping\"", "'ping'"].flatMap { arg in
             ["~/.claude/cmux/scripts/notify.sh", NSHomeDirectory() + "/.claude/cmux/scripts/notify.sh"].map { "bash \($0) \(partner) \(arg)" } })
         print("== \(kind.rawValue) → 相方（\(partner)）に ping")
@@ -2080,7 +2120,8 @@ if let index = CommandLine.arguments.firstIndex(of: "--partner-real-probe"), ind
         let outbox = dir.appendingPathComponent("outbox")
         try? FileManager.default.createDirectory(at: outbox, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let env = [DirectSource.pairIdEnvironment: dir.lastPathComponent, DirectSource.dirEnvironment: dir.path,
-                   DirectSource.agentEnvironment: kind.rawValue]
+                   DirectSource.agentEnvironment: role.rawValue,
+                   DirectSource.partnerKindEnvironment: kind == .claude ? AgentKind.codex.rawValue : AgentKind.claude.rawValue]
         let c = kind == .claude ? DirectSource.Factory.live.claude(env) : DirectSource.Factory.live.codex(env)
         let log = attach(c)
         var requests: [String] = []
@@ -2127,7 +2168,7 @@ if let index = CommandLine.arguments.firstIndex(of: "--partner-real-probe"), ind
         for name in files {
             let dict = (try? JSONSerialization.jsonObject(with: Data(contentsOf: outbox.appendingPathComponent(name)))) as? [String: Any]
             let text = (dict?["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            check(dict?["to"] as? String == partner && dict?["from"] as? String == kind.rawValue, "宛先は相方、送り主は自分")
+            check(dict?["to"] as? String == partner && dict?["from"] as? String == role.rawValue, "宛先は相方の役、送り主は自分の役")
             check(text == "ping", "本文は ping")
         }
         let leftovers = (try? FileManager.default.contentsOfDirectory(atPath: cwd.path)) ?? []

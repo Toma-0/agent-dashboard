@@ -77,7 +77,12 @@ public struct TaskProgress: Equatable, Sendable {
 
     /// 作業の一言のファイル（{"claude": ..., "claude_done": 3, "claude_total": 7, ...}）から読む
     public static func read(_ dict: [String: Any]?, kind: AgentKind) -> TaskProgress? {
-        guard let done = dict?["\(kind.rawValue)_done"] as? Int, let total = dict?["\(kind.rawValue)_total"] as? Int else { return nil }
+        read(dict, name: kind.rawValue)
+    }
+
+    /// 名前（種類 claude・codex、または直接のワークスペースの役 a・b）で読む
+    public static func read(_ dict: [String: Any]?, name: String) -> TaskProgress? {
+        guard let done = dict?["\(name)_done"] as? Int, let total = dict?["\(name)_total"] as? Int else { return nil }
         return TaskProgress(done: done, total: total)
     }
 

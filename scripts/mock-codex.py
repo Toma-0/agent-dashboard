@@ -234,8 +234,10 @@ elif sc == "pair":
             # 開いたときの ping・pong（#17）: 届いた印で、本物の notify.sh を通して Claude に pong を返す（MOCK_NO_PONG なら返さない）
             import re, subprocess
             tok = re.search(r"ping (\w+)", text).group(1)
+            # 返す先は頼みの文のとおり（#26 から役の名前 a・b）
+            back = re.search(r'notify\.sh (\w+) "pong', text).group(1)
             if not os.environ.get("MOCK_NO_PONG"):
-                subprocess.run(["bash", os.path.expanduser("~/.claude/cmux/scripts/notify.sh"), "claude", f"pong {tok}"],
+                subprocess.run(["bash", os.path.expanduser("~/.claude/cmux/scripts/notify.sh"), back, f"pong {tok}"],
                                stdout=subprocess.DEVNULL)
             message("ponged")
         elif imgs:

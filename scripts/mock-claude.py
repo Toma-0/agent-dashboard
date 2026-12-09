@@ -44,9 +44,12 @@ if sc == "pair":
             # 開いたときの ping・pong（#17）: 頼まれた印で、本物の notify.sh を通して Codex に ping を送る（MOCK_NO_PING なら送らない）
             import os, re, subprocess
             tok = re.search(r"ping (\w+)", content).group(1)
+            # 宛先は頼みの文のとおり（#26 から役の名前 a・b）
+            to = re.search(r"notify\.sh (\w+) 'ping", content).group(1)
+            back = re.search(r'notify\.sh (\w+) "pong', content).group(1)
             if not os.environ.get("MOCK_NO_PING"):
-                subprocess.run(["bash", os.path.expanduser("~/.claude/cmux/scripts/notify.sh"), "codex",
-                                f'ping {tok}: これはつながりの確かめです。 bash ~/.claude/cmux/scripts/notify.sh claude "pong {tok}"'],
+                subprocess.run(["bash", os.path.expanduser("~/.claude/cmux/scripts/notify.sh"), to,
+                                f'ping {tok}: これはつながりの確かめです。 bash ~/.claude/cmux/scripts/notify.sh {back} "pong {tok}"'],
                                stdout=subprocess.DEVNULL)
             emit(text("pinged")); result()
         elif "relay" in m["message"]["content"]:
