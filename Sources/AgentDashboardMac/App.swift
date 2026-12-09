@@ -105,6 +105,8 @@ struct DashboardView: View {
     }
     @State private var feedbackKind: Feedback.Kind = .problem
     @State private var showingFeedback = false
+    /// 残りの作業の一覧（#22）
+    @State private var showingIssues = false
     @State private var directReview: DirectSendReview?
     @State private var directSheet: DirectSheet?
     @State private var openedImage: ConversationImageSelection?
@@ -201,6 +203,15 @@ struct DashboardView: View {
                     Text(closeError).foregroundStyle(DashboardTheme.warning)
                 }
                 Spacer()
+                Button {
+                    showingIssues = true
+                } label: {
+                    Text("残りの作業")
+                        .font(.system(size: 14, weight: .semibold))
+                        .frame(minWidth: 62, minHeight: 36)
+                }
+                .buttonStyle(DashboardButtonStyle(primary: false))
+                .help("このアプリのリポジトリの、開いている issue を親 → 子の形で見る")
                 ForEach(Feedback.Kind.allCases, id: \.self) { kind in
                     Button {
                         feedbackKind = kind
@@ -357,6 +368,9 @@ struct DashboardView: View {
         }
         .sheet(isPresented: $showingFeedback) {
             FeedbackForm(kind: feedbackKind)
+        }
+        .sheet(isPresented: $showingIssues) {
+            IssueBoardSheet()
         }
         .sheet(item: $directReview, onDismiss: focusComposer) { review in
             confirmationPanel(title: "この文章を送信しますか？", destination: "\(review.name) / \(kindName(review.target.agent))",
