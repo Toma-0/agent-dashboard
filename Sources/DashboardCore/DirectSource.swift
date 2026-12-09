@@ -19,7 +19,7 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         /// 本物の Claude・Codex。開発用に、アプリを起動するときの環境変数 AGENT_DASHBOARD_MOCK_CLAUDE・AGENT_DASHBOARD_MOCK_CODEX に
         /// scripts/mock-*.py の場所があれば、ふりに差し替える（利用枠を使わずに画面を試すため。保存した設定からは読まない）。
         /// ふりの Codex は、組のフォルダ名で場面を選ぶ（名前が pair のフォルダを使う）
-        /// 本物の Claude にだけ、notify.sh・set-task.sh を許可なしで動かせる指定を足す（201番。くろが本物で確かめた形。
+        /// 本物の Claude にだけ、notify.sh・set-task.sh・board.sh（#65。本物ではまだ確かめていない）を許可なしで動かせる指定を足す（201番。くろが本物で確かめた形。
         /// dashboard-dump の --relay-real-probe にも同じ文字列がある。変えるときは2か所を合わせる）
         /// 台本を家の絶対パスで書いた形は ~/ の指定では通らず、許可を求められた（288番、本物で確かめた）ので、その形も足す
         /// 2人には起動時に、相方への送り方（partnerInstructions）を渡す。Claude は --append-system-prompt、Codex は developerInstructions。
@@ -33,8 +33,10 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
                     ClaudeConnection(executable: mockClaude,
                                      extraArgs: mockClaude == nil ? ["--allowedTools", "Bash(bash ~/.claude/cmux/scripts/notify.sh:*)",
                                                                      "Bash(bash ~/.claude/cmux/scripts/set-task.sh:*)",
+                                                                     "Bash(bash ~/.claude/cmux/scripts/board.sh:*)",
                                                                      "Bash(bash \(NSHomeDirectory())/.claude/cmux/scripts/notify.sh:*)",
                                                                      "Bash(bash \(NSHomeDirectory())/.claude/cmux/scripts/set-task.sh:*)",
+                                                                     "Bash(bash \(NSHomeDirectory())/.claude/cmux/scripts/board.sh:*)",
                                                                      "--append-system-prompt",
                                                                      DirectSource.partnerInstructions(environment: childEnv, kind: .claude)]
                                                                   : ["--scenario", "pair"],
@@ -136,8 +138,10 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         - 相方から届く文は「[\(partnerName) から]」で始まる。
         - 相方に送ったあと、返事を同じ番の中で待ち続けない（sleep で待つなど）。自分の番を終えれば、相方の返事は新しい入力として届く。
         - やっている作業の一言: `bash ~/.claude/cmux/scripts/set-task.sh \(role.rawValue) "<一言>" [済んだ数/全体]`
-        - この2つの台本は、ほかの命令（`; echo` や `&&` など）をつなげずに、単独で実行する。つなげると許可を求める画面が出る。終了コードは道具の結果で分かる。
-        - notify.sh・set-task.sh は隔離のままで動く。上の権限（require_escalated など、隔離の外で動かす求め）は求めない。
+        - ほかのワークスペースとも分け合う作業表: `bash ~/.claude/cmux/scripts/board.sh list`（表を読む）・`board.sh add "<題>" "<中身>"`（作業を置く）・`board.sh take`（待っている作業を1つ取る）・`board.sh done <番号>`（取った作業を終える）・`board.sh release <番号>`（取った作業をやめて表に戻す）。どれも `bash ~/.claude/cmux/scripts/board.sh` の形で動かす。
+        - take のあとは、自分の番を終える。取れた作業の中身（または、待っている作業が無いこと）は「[作業表から]」で始まる文で届く。
+        - これらの台本は、ほかの命令（`; echo` や `&&` など）をつなげずに、単独で実行する。つなげると許可を求める画面が出る。終了コードは道具の結果で分かる。
+        - notify.sh・set-task.sh・board.sh は隔離のままで動く。上の権限（require_escalated など、隔離の外で動かす求め）は求めない。
         - 「[状況]」で始まる文は、アプリからのお知らせ（例: 相方が待機中になった）。返事も notify.sh も要らない。必要なら作業の進め方に生かす。
         """
     }
@@ -191,15 +195,21 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
     private var relayIgnored: Set<String> = []
     /// 送っている途中の文（outbox/sending/ の中の場所）。開き直したときの片づけで動かさないため
     private var relayInFlight: Set<String> = []
+    /// 共有の作業表（#65）。nil なら作業表の頼みを拾わない
+    private let board: WorkBoard?
+    /// 組ごとに、最後に写した作業表（同じなら書かない）
+    private var boardMirrored: [String: Data] = [:]
     /// 取り次ぎの見回りの間隔
     static let relayInterval: Duration = .milliseconds(700)
     /// 取り次ぐ文の大きさの上限
     static let relayMaxBytes = 64 * 1024
 
-    public init(store: PairStore = PairStore(), factory: Factory = .live, workRoot: URL = DirectSource.defaultWorkRoot) {
+    public init(store: PairStore = PairStore(), factory: Factory = .live, workRoot: URL = DirectSource.defaultWorkRoot,
+                board: WorkBoard? = WorkBoard()) {
         self.store = store
         self.factory = factory
         self.workRoot = workRoot
+        self.board = board
         do {
             for stored in try store.load() {
                 pairs[stored.id] = Runtime(stored: stored)
@@ -214,6 +224,7 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
                 try? await Task.sleep(for: DirectSource.relayInterval)
                 guard let source = self else { return }
                 await source.relaySweep()
+                await source.boardSweep()
             }
         }
     }
@@ -347,6 +358,8 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         pairs[id]?.pingRequested = factory.pingOnOpen
         pairs[id]?.pingToken = nil
         relayRecoverSending(id)
+        boardRecoverSending(id)
+        boardMirrored[id] = nil
         let saved = runtime.stored.resolvedMembers
         for role in MemberRole.allCases {
             guard let old = runtime.members[role] else { continue }
@@ -410,6 +423,7 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         try await closePair(pairId)
         pairs[id] = nil
         order.removeAll { $0 == id }
+        boardMirrored[id] = nil
         if let dir = try? workDir(id) { try? FileManager.default.removeItem(at: dir) }
     }
 
@@ -665,6 +679,271 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         pairs[id]?.messages.append(PairMessage(source: toKind, from: fromKind.map { .agent($0) } ?? .unknown,
                                                to: .agent(toKind), text: text, date: date,
                                                fromRole: fromKind == nil ? nil : item.from?.rawValue, toRole: item.to.rawValue))
+    }
+
+    // MARK: - 共有の作業表（#59・#65）
+
+    /// board/ の1件（board.sh が置いた頼み）。題・中身は記録・警告の文に入れない
+    struct BoardRequest {
+        enum Op {
+            case add(title: String, text: String)
+            case take
+            case finish(Int)
+            case release(Int)
+        }
+        let url: URL
+        let from: MemberRole
+        let op: Op
+    }
+
+    /// 取れた作業を子に届ける文
+    static func boardTakeText(_ item: WorkBoard.Item) -> String {
+        """
+        [作業表から] #\(item.number) \(item.title)
+        \(item.text)
+
+        終わったら `bash ~/.claude/cmux/scripts/board.sh done \(item.number)`、やめるなら `bash ~/.claude/cmux/scripts/board.sh release \(item.number)` を実行する。
+        """
+    }
+
+    /// 待っている作業が無いときに届ける文
+    public static let boardEmptyText = "[作業表から] 待っている作業はありません。"
+
+    /// 見回り1回。表を開いている組に写し、組ごとに board/ の頼みを古い順に片づける。
+    /// take は頼んだ人が空いてから（取れた作業を送るため）。1回の見回りで1人の take は1つで、その人の後ろの頼みは追い越さない
+    func boardSweep() async {
+        guard let board else { return }
+        boardMirror(board)
+        for id in order {
+            guard let runtime = pairs[id], !runtime.closed else { continue }
+            var stopped: Set<MemberRole> = []
+            for request in boardScan(id) {
+                // take を待っているあいだに組を閉じた・外したときは、残りを次の見回りに回す
+                guard pairs[id]?.closed == false else { break }
+                guard !stopped.contains(request.from) else { continue }
+                if case .take = request.op {
+                    stopped.insert(request.from)
+                    await boardTake(id: id, request: request, board: board)
+                } else {
+                    boardApply(id: id, request: request, board: board)
+                }
+            }
+        }
+    }
+
+    /// 表を、開いている組の作業用の場所の board.json に写す（board.sh list が読む）。変わったときだけ書く
+    private func boardMirror(_ board: WorkBoard) {
+        guard let data = board.mirrorData() else { return }
+        for id in order where pairs[id]?.closed == false && boardMirrored[id] != data {
+            guard let dir = try? workDir(id) else { continue }
+            if (try? data.write(to: dir.appendingPathComponent("board.json"), options: .atomic)) != nil {
+                boardMirrored[id] = data
+            }
+        }
+    }
+
+    /// board/ を古い順に読む。形が違うものは board/failed/ に移して警告する（何度も試さない）
+    func boardScan(_ id: String) -> [BoardRequest] {
+        guard let dir = (try? workDir(id))?.appendingPathComponent("board") else { return [] }
+        let keys: [URLResourceKey] = [.isRegularFileKey, .fileSizeKey, .creationDateKey, .contentModificationDateKey]
+        guard let urls = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: keys) else { return [] }
+        var found: [(request: BoardRequest, second: Int, date: Date)] = []
+        for url in urls where url.pathExtension == "json" && !relayIgnored.contains(url.path) {
+            let values = try? url.resourceValues(forKeys: Set(keys))
+            guard values?.isRegularFile == true else { boardReject(id, url, "普通のファイルではない"); continue }
+            guard let size = values?.fileSize, size <= Self.relayMaxBytes else { boardReject(id, url, "大きすぎる"); continue }
+            guard let data = try? Data(contentsOf: url),
+                  let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+                boardReject(id, url, "JSON の形が違う"); continue
+            }
+            // 頼んだ人は役の名前（a・b）だけ（取った人を決めるため。種類の名前は受けない）
+            guard let fromName = dict["from"] as? String, let from = MemberRole(rawValue: fromName),
+                  pairs[id]?.members[from] != nil else {
+                boardReject(id, url, "頼んだ人が a・b でない"); continue
+            }
+            let op: BoardRequest.Op
+            switch dict["op"] as? String {
+            case "add":
+                guard let title = dict["title"] as? String, !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    boardReject(id, url, "題が無い"); continue
+                }
+                op = .add(title: title, text: dict["text"] as? String ?? "")
+            case "take":
+                op = .take
+            case "done", "release":
+                guard let number = dict["number"] as? Int, number > 0 else { boardReject(id, url, "番号が無い"); continue }
+                op = dict["op"] as? String == "done" ? .finish(number) : .release(number)
+            default:
+                boardReject(id, url, "頼みの種類が違う"); continue
+            }
+            let second = Int(url.lastPathComponent.prefix { $0.isNumber }) ?? Int.max
+            let date = values?.creationDate ?? values?.contentModificationDate ?? .distantFuture
+            found.append((BoardRequest(url: url, from: from, op: op), second, date))
+        }
+        return found.sorted {
+            ($0.second, $0.date, $0.request.url.lastPathComponent) < ($1.second, $1.date, $1.request.url.lastPathComponent)
+        }.map(\.request)
+    }
+
+    /// board/ の中の場所（failed・sending）を用意して返す
+    private func boardSubdir(_ id: String, _ name: String) -> URL? {
+        guard let dir = (try? workDir(id))?.appendingPathComponent("board/" + name) else { return nil }
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        return dir
+    }
+
+    /// board/failed/ に移す。移せたら true
+    private func boardMoveToFailed(_ id: String, _ url: URL) -> Bool {
+        guard let failed = boardSubdir(id, "failed") else { return false }
+        return (try? FileManager.default.moveItem(at: url, to: failed.appendingPathComponent(url.lastPathComponent))) != nil
+    }
+
+    /// 片づける前に board/sending/ に移す（片づけに失敗しても、同じ頼みを二度は片づけない）。移せなければ nil
+    private func boardMoveToSending(_ id: String, _ url: URL) -> URL? {
+        guard let sending = boardSubdir(id, "sending")?.appendingPathComponent(url.lastPathComponent),
+              (try? FileManager.default.moveItem(at: url, to: sending)) != nil else {
+            pairs[id]?.relayWarning = "ワークスペース「\(pairs[id]?.stored.name ?? "")」: 作業表の頼み（\(url.lastPathComponent)）を "
+                + "board/sending/ に移せなかったので、片づけずに board/ に残しています"
+            return nil
+        }
+        return sending
+    }
+
+    /// 形が違う頼みを board/failed/ に移し、警告する。移せなければ、アプリを閉じるまで見ない
+    private func boardReject(_ id: String, _ url: URL, _ reason: String) {
+        let name = url.lastPathComponent
+        let pairName = pairs[id]?.stored.name ?? ""
+        if boardMoveToFailed(id, url) {
+            pairs[id]?.relayWarning = "ワークスペース「\(pairName)」: 片づけられない作業表の頼み（\(name)・\(reason)）を board/failed/ に移しました"
+        } else {
+            relayIgnored.insert(url.path)
+            pairs[id]?.relayWarning = "ワークスペース「\(pairName)」: 片づけられない作業表の頼み（\(name)・\(reason)）を board/failed/ に移せませんでした。片づけずに残しています"
+        }
+    }
+
+    /// 開いたとき、board/sending/ に残っている頼みを片づける。片づいたか（take なら、届いたか）分からないので、
+    /// やり直さずに board/failed/ に移して警告する（取り次ぎの outbox/sending/ と同じ。取った作業は取ったままにする）
+    private func boardRecoverSending(_ id: String) {
+        guard let sending = (try? workDir(id))?.appendingPathComponent("board/sending"),
+              let urls = try? FileManager.default.contentsOfDirectory(at: sending, includingPropertiesForKeys: nil) else { return }
+        let pairName = pairs[id]?.stored.name ?? ""
+        for url in urls.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) where !relayInFlight.contains(url.path) {
+            let name = url.lastPathComponent
+            pairs[id]?.relayWarning = boardMoveToFailed(id, url)
+                ? "ワークスペース「\(pairName)」: 片づけている途中で止まった作業表の頼み（\(name)。片づいたか分かりません）を、やり直さずに board/failed/ に移しました"
+                : "ワークスペース「\(pairName)」: 片づけている途中で止まった作業表の頼み（\(name)。片づいたか分かりません）を board/failed/ に移せませんでした。やり直さずに board/sending/ に残しています"
+        }
+    }
+
+    private func boardOwner(_ id: String, _ role: MemberRole) -> WorkBoard.Owner {
+        WorkBoard.Owner(pair: id, role: role.rawValue, pairName: pairs[id]?.stored.name ?? "")
+    }
+
+    /// add・done・release。await を挟まない（片づけるあいだに組が変わらない）
+    private func boardApply(id: String, request: BoardRequest, board: WorkBoard) {
+        if case .take = request.op { return }
+        guard let sending = boardMoveToSending(id, request.url) else { return }
+        let name = request.url.lastPathComponent
+        let pairName = pairs[id]?.stored.name ?? ""
+        let owner = boardOwner(id, request.from)
+        let line: String
+        do {
+            switch request.op {
+            case .add(let title, let text):
+                let item = try board.add(title: title, text: text, by: owner)
+                line = "作業表に #\(item.number) を置きました"
+            case .finish(let number):
+                try board.finish(number, by: owner)
+                line = "作業表の #\(number) を終わりにしました"
+            case .release(let number):
+                try board.release(number, by: owner)
+                line = "作業表の #\(number) を表に戻しました"
+            case .take:
+                line = ""
+            }
+        } catch {
+            let reason = (error as? WorkBoard.Failure)?.description ?? "作業表を書けませんでした"
+            let moved = boardMoveToFailed(id, sending)
+            pairs[id]?.relayWarning = "ワークスペース「\(pairName)」: 作業表の頼み（\(name)）を片づけられませんでした（\(reason)）。やり直さずに "
+                + (moved ? "board/failed/ に移しました" : "board/sending/ に残しています")
+            return
+        }
+        addScreen(id, request.from, mark: "▤", line)
+        if (try? FileManager.default.removeItem(at: sending)) == nil {
+            pairs[id]?.relayWarning = "ワークスペース「\(pairName)」: 片づけた作業表の頼み（\(name)）を board/sending/ から消せませんでした（もう一度は片づけません）"
+        }
+    }
+
+    /// take。頼んだ人が空いていれば、表から1つ取り、その中身（無ければ、無いこと）を送って受け付けを待つ。
+    /// 空いていなければ、頼みを残して待つ（取り次ぎの relayDeliver と同じ決まり）
+    /// - 受け付けた: board/sending/ から消し、履歴に入れる
+    /// - 書けなかった（writeFailed・notRunning。届いていない）: 取った作業を表に戻し、頼みを board/ に戻して、次の見回りで試す
+    /// - 断られた（rejected。届いていない）: 取った作業を表に戻し、頼みを board/failed/ に移して警告する
+    /// - 返事が無い・ほかの失敗（届いたか分からない）: 取った作業は取ったままにし（配り直さない）、頼みを board/failed/ に移して警告する
+    private func boardTake(id: String, request: BoardRequest, board: WorkBoard) async {
+        let role = request.from
+        guard let member = pairs[id]?.members[role], let connection = member.connection, member.state == .connected,
+              member.status != .running, member.status != .waiting, member.pending.isEmpty else { return }
+        let generation = member.generation
+        let name = request.url.lastPathComponent
+        let pairName = pairs[id]?.stored.name ?? ""
+        // 空きを確かめてから送るまで、await を挟まない
+        guard let sending = boardMoveToSending(id, request.url) else { return }
+        relayInFlight.insert(sending.path)
+        defer { relayInFlight.remove(sending.path) }
+        let owner = boardOwner(id, role)
+        let item: WorkBoard.Item?
+        do { item = try board.take(by: owner) } catch {
+            let reason = (error as? WorkBoard.Failure)?.description ?? "作業表を書けませんでした"
+            let moved = boardMoveToFailed(id, sending)
+            pairs[id]?.relayWarning = "ワークスペース「\(pairName)」: 作業表の頼み（\(name)）を片づけられませんでした（\(reason)）。やり直さずに "
+                + (moved ? "board/failed/ に移しました" : "board/sending/ に残しています")
+            return
+        }
+        let text = item.map(Self.boardTakeText) ?? Self.boardEmptyText
+        let toKind = member.kind
+        let date = Date()
+        let before = markRunning(id: id, role: role, generation: generation)
+        let entry = addScreen(id, role, mark: "›", text, pending: true)
+        defer { settleScreen(id, role, entry: entry) }
+        let error = await Self.runConfirmed({ try connection.sendConfirmed(text) })
+        // 送っているあいだに組を外したときは、何もしない（消した作業用の場所を作り直さないため）。
+        // 取った作業は取ったままになる（届いたか分からない）
+        guard pairs[id] != nil else { return }
+        if let error {
+            switch error {
+            case .writeFailed, .notRunning:
+                restoreStatus(id: id, role: role, generation: generation, to: before)
+                removeScreen(id, role, entry: entry)
+                let released = item.map { (try? board.release($0.number, by: owner)) != nil } ?? true
+                if (try? FileManager.default.moveItem(at: sending, to: request.url)) == nil {
+                    pairs[id]?.relayWarning = "ワークスペース「\(pairName)」: 送れなかった作業表の頼み（\(name)）を board/ に戻せませんでした。board/sending/ に残しています"
+                } else if !released {
+                    pairs[id]?.relayWarning = "ワークスペース「\(pairName)」: 送れなかった作業（#\(item?.number ?? 0)）を表に戻せませんでした。取ったままになっています"
+                }
+            case .rejected:
+                restoreStatus(id: id, role: role, generation: generation, to: before)
+                removeScreen(id, role, entry: entry)
+                let released = item.map { (try? board.release($0.number, by: owner)) != nil } ?? true
+                let moved = boardMoveToFailed(id, sending)
+                pairs[id]?.relayWarning = "ワークスペース「\(pairName)」: 作業表から送る文（\(name)）を相手が受け付けませんでした。"
+                    + (released ? "" : "作業（#\(item?.number ?? 0)）は取ったままです。")
+                    + "やり直さずに " + (moved ? "board/failed/ に移しました" : "board/sending/ に残しています")
+            default:
+                let moved = boardMoveToFailed(id, sending)
+                pairs[id]?.relayWarning = "ワークスペース「\(pairName)」: 作業表から送る文（\(name)）に受け付けの返事がありませんでした（届いたか分かりません）。"
+                    + (item.map { "作業（#\($0.number)）は取ったままにし、" } ?? "")
+                    + "やり直さずに " + (moved ? "board/failed/ に移しました" : "board/sending/ に残しています")
+            }
+            return
+        }
+        if (try? FileManager.default.removeItem(at: sending)) == nil {
+            pairs[id]?.relayWarning = "ワークスペース「\(pairName)」: 片づけた作業表の頼み（\(name)）を board/sending/ から消せませんでした（もう一度は片づけません）"
+        }
+        // 送っているあいだに開き直したときは、履歴を書かない
+        guard pairs[id]?.members[role]?.generation == generation else { return }
+        pairs[id]?.messages.append(PairMessage(source: toKind, from: .unknown, to: .agent(toKind), text: text, date: date,
+                                               toRole: role.rawValue))
     }
 
     // MARK: - 画面の末尾（284番）

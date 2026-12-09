@@ -109,6 +109,8 @@ struct DashboardView: View {
     @State private var showingFeedback = false
     /// 残りの作業の一覧（#22）
     @State private var showingIssues = false
+    /// ワークスペースをまたぐ作業表（#66）
+    @State private var showingWorkBoard = false
     @State private var directReview: DirectSendReview?
     @State private var directSheet: DirectSheet?
     @State private var openedImage: ConversationImageSelection?
@@ -214,6 +216,15 @@ struct DashboardView: View {
                 }
                 .buttonStyle(DashboardButtonStyle(primary: false))
                 .help("このアプリのリポジトリの、開いている issue を親 → 子の形で見る")
+                Button {
+                    showingWorkBoard = true
+                } label: {
+                    Text("作業表")
+                        .font(.system(size: 14, weight: .semibold))
+                        .frame(minWidth: 62, minHeight: 36)
+                }
+                .buttonStyle(DashboardButtonStyle(primary: false))
+                .help("ワークスペースをまたいで分け合う作業を見る・置く")
                 ForEach(Feedback.Kind.allCases, id: \.self) { kind in
                     Button {
                         feedbackKind = kind
@@ -373,6 +384,9 @@ struct DashboardView: View {
         }
         .sheet(isPresented: $showingIssues) {
             IssueBoardSheet()
+        }
+        .sheet(isPresented: $showingWorkBoard) {
+            WorkBoardSheet()
         }
         .sheet(item: $directReview, onDismiss: focusComposer) { review in
             confirmationPanel(title: "この文章を送信しますか？", destination: "\(review.name) / \(review.recipient)",

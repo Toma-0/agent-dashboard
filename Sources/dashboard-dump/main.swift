@@ -2231,8 +2231,10 @@ if let index = CommandLine.arguments.firstIndex(of: "--relay-real-probe"), index
                                            "--permission-mode", "manual", "--model", "haiku",
                                            "--allowedTools", "Bash(bash ~/.claude/cmux/scripts/notify.sh:*)",
                                            "Bash(bash ~/.claude/cmux/scripts/set-task.sh:*)",
+                                           "Bash(bash ~/.claude/cmux/scripts/board.sh:*)",
                                            "Bash(bash \(NSHomeDirectory())/.claude/cmux/scripts/notify.sh:*)",
-                                           "Bash(bash \(NSHomeDirectory())/.claude/cmux/scripts/set-task.sh:*)"], environment: env)
+                                           "Bash(bash \(NSHomeDirectory())/.claude/cmux/scripts/set-task.sh:*)",
+                                           "Bash(bash \(NSHomeDirectory())/.claude/cmux/scripts/board.sh:*)"], environment: env)
         let log = attach(c)
         var requests: [String] = []
         do {
@@ -2318,8 +2320,10 @@ if let index = CommandLine.arguments.firstIndex(of: "--image-real-probe") {
                                                "--permission-mode", "manual", "--model", "haiku",
                                                "--allowedTools", "Bash(bash ~/.claude/cmux/scripts/notify.sh:*)",
                                                "Bash(bash ~/.claude/cmux/scripts/set-task.sh:*)",
+                                               "Bash(bash ~/.claude/cmux/scripts/board.sh:*)",
                                                "Bash(bash \(NSHomeDirectory())/.claude/cmux/scripts/notify.sh:*)",
-                                               "Bash(bash \(NSHomeDirectory())/.claude/cmux/scripts/set-task.sh:*)"], environment: $0) },
+                                               "Bash(bash \(NSHomeDirectory())/.claude/cmux/scripts/set-task.sh:*)",
+                                               "Bash(bash \(NSHomeDirectory())/.claude/cmux/scripts/board.sh:*)"], environment: $0) },
         codex: { CodexConnection(environment: $0) })
     let hub = PairHub(sources: [DirectSource(store: PairStore(url: storeDir.appendingPathComponent("direct-pairs.json")), factory: factory)])
     func pair(_ id: String) async -> PairState? { await hub.snapshot().pairs.first { $0.id == id } }
@@ -2429,6 +2433,13 @@ if let index = CommandLine.arguments.firstIndex(of: "--image-real-probe") {
     print("  作業フォルダが空か: \(yesNo(leftovers.isEmpty))")
     check(leftovers.isEmpty, "作業フォルダに何も残っていない")
     try? FileManager.default.removeItem(at: storeDir)
+    print(probeFailures.isEmpty ? "合格" : "不合格: \(probeFailures.count) 件")
+    exit(probeFailures.isEmpty ? 0 : 1)
+}
+
+// --board-mock-probe <mock-claude.py> <mock-codex.py>: 共有の作業表（#65）の試し（BoardProbe.swift）。一覧を出す前に分かれる
+if let index = CommandLine.arguments.firstIndex(of: "--board-mock-probe"), index + 2 < CommandLine.arguments.count {
+    await boardMockProbe(mockClaude: CommandLine.arguments[index + 1], mockCodex: CommandLine.arguments[index + 2])
     print(probeFailures.isEmpty ? "合格" : "不合格: \(probeFailures.count) 件")
     exit(probeFailures.isEmpty ? 0 : 1)
 }
