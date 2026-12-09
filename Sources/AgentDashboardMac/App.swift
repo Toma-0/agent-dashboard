@@ -614,8 +614,24 @@ struct DashboardView: View {
                 PaneCat(kind: kind, status: agent.status)
                 status(agent)
             }
+        } else if pair.isAmbiguous(kind) {
+            let members = pair.members.filter { $0.kind == kind }
+            HStack(spacing: 3) {
+                HStack(spacing: -14) {
+                    ForEach(members.prefix(4)) { member in
+                        PaneCat(kind: kind, status: member.status)
+                    }
+                }
+                if members.count > 4 {
+                    Text("+\(members.count - 4)")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(DashboardTheme.muted)
+                }
+            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("\(kindName(kind)) \(members.count)人")
         } else {
-            Text(pair.isAmbiguous(kind) ? "複数" : "—").foregroundStyle(DashboardTheme.muted)
+            Text("—").foregroundStyle(DashboardTheme.muted)
         }
     }
 
