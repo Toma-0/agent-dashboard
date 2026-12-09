@@ -28,6 +28,10 @@ public protocol AgentConnection: AnyObject {
     /// 知らせを足せる今の番の印。作業中で、答え待ちの要求が無いときだけ返す
     func noticeTurn() -> String?
     func stop()
+    /// stop() のあと、子のプロセスが終わるまで待つ（期限つき）。終わったら true（画面の外の処理から呼ぶ）
+    func waitUntilStopped() -> Bool
+    /// 子のプロセスがもう終わっている（または起動していない）か。待たずに答える
+    var isStopped: Bool { get }
 }
 
 extension AgentConnection {
@@ -40,6 +44,8 @@ extension AgentConnection {
     /// 知らせを番の途中に足せないつなぎの既定: 送らない
     public func sendNotice(_ text: String, turn: String) throws { throw ConnectionError.notRunning }
     public func noticeTurn() -> String? { nil }
+    public func waitUntilStopped() -> Bool { true }
+    public var isStopped: Bool { true }
 
     /// 今の番に知らせを足す（印を控えてすぐ送るとき）
     public func sendNotice(_ text: String) throws {

@@ -59,6 +59,8 @@ final class LineProcess: @unchecked Sendable {
     private var process: Process?
     private var stdin: FileHandle?
     private var exited = false
+    /// 子を起動している途中（run を呼んでから process に記録するまで）。この間は、まだ終わっていないとみなす（293番 必須）
+    private var launching = false
     private var outputClosed = false
     private var shuttingDown = false
     /// 止めるよう頼まれた。起動の途中で頼まれたときも、起動し終えたらすぐ止める
@@ -95,9 +97,18 @@ final class LineProcess: @unchecked Sendable {
             self?.queue.async { self?.processExited(status: status) }
         }
         // 起動する前に止めるよう頼まれていたら、起動しない
-        if queue.sync(execute: { stopRequested }) { throw ConnectionError.notRunning }
-        do { try process.run() } catch { throw ConnectionError.launchFailed }
+        // 止めるよう頼まれていないかの確かめと「起動している途中」の印は、同じ列の中で行う（取り消し・失敗・本当の終わりを分ける）
+        if queue.sync(execute: { () -> Bool in
+            if stopRequested { return true }
+            launching = true
+            return false
+        }) { throw ConnectionError.notRunning }
+        do { try process.run() } catch {
+            queue.sync { launching = false }
+            throw ConnectionError.launchFailed
+        }
         let stoppedWhileStarting: Bool = queue.sync {
+            launching = false
             self.process = process
             stdin = input.fileHandleForWriting
             accepting = !stopRequested
@@ -188,6 +199,20 @@ final class LineProcess: @unchecked Sendable {
             self.shutDown()
         }
     }
+
+    /// 子が終わる（または、起動していない・終わりにした）まで待つ。期限内に終われば true（queue の列の外から呼ぶ）。
+    /// 開き直すとき、前の子が会話を握ったまま新しい子が続きから開くと断られるため（251番）
+    func waitUntilGone(timeout: TimeInterval) -> Bool {
+        let end = Date().addingTimeInterval(timeout)
+        while true {
+            if queue.sync(execute: { (process == nil && !launching) || exited || finished }) { return true }
+            if Date() >= end { return false }
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+    }
+
+    /// 止めてから終わりを待つときの期限（入力を閉じる → 止める合図 → 強く止める、まで）
+    static var goneTimeout: TimeInterval { stopGrace + killGrace + 1 }
 
     /// つなぎを止める（知らない要求・同じ要求 ID・書き込めないなど）。終わりは、ふつうの終わりと同じ道を通る（queue の列の中で呼ぶ）
     func fail(_ reason: String) {

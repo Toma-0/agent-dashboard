@@ -95,6 +95,14 @@ elif sc == "notice-question":
     m = readline()
     emit(text("next=" + (m.get("type", "?") if m else "none"))); result()
     readline()
+elif sc == "slow-exit":
+    # 入力が閉じても2秒待ってから終わる。起動と終わりの時刻を MOCK_LOG に書く（251番: 開き直すとき前の子の終わりを待つ）
+    import os
+    def mark(w):
+        with open(os.environ["MOCK_LOG"], "a") as f: f.write(f"{w} {os.getpid()} {time.time():.3f}\n")
+    mark("start")
+    while readline() is not None: pass
+    time.sleep(2); mark("exit")
 elif sc == "notice-stale":
     # 予約した番が終わって次の番が始まったら、前の番あての知らせは書かれないこと（252番 必須1）
     readline(); init(); result()

@@ -278,6 +278,8 @@ public final class CodexConnection: AgentConnection, @unchecked Sendable {
     }
 
     public func stop() { proc.stop() }
+    public func waitUntilStopped() -> Bool { proc.waitUntilGone(timeout: LineProcess.goneTimeout) }
+    public var isStopped: Bool { proc.waitUntilGone(timeout: 0) }
 
     // MARK: - 会話を始めたときの照らし合わせ
 

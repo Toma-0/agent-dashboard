@@ -1086,7 +1086,7 @@ if CommandLine.arguments.contains("--hub-mock-probe"), let index = CommandLine.a
         let hub4 = PairHub(sources: [DirectSource(store: PairStore(url: brokenURL), factory: factory, workRoot: workRoot)])
         let snap4 = await hub4.snapshot()
         check(snap4.pairs.isEmpty && snap4.sourceErrors[.direct]?.contains("読めませんでした") == true, "読めないことを知らせる")
-        await expectHub("壊れた保存のまま作る", .failed("保存した組の一覧（direct-pairs.json）を読めませんでした。ファイルはそのままにして、保存を止めています")) {
+        await expectHub("壊れた保存のまま作る", .failed("保存したワークスペースの一覧（direct-pairs.json）を読めませんでした。ファイルはそのままにして、保存を止めています")) {
             _ = try await hub4.createDirectPair(name: "x", folder: folder)
         }
         check((try? String(contentsOf: brokenURL, encoding: .utf8)) == "{壊れている", "壊れたファイルは上書きしない")
@@ -1122,6 +1122,57 @@ if CommandLine.arguments.contains("--hub-mock-probe"), let index = CommandLine.a
     } catch {
         check(false, "直接の組: \(error)")
     }
+    print("== 直接の組: 開き直すときは、前の子が終わってから次の子を起動する（251番）")
+    do {
+        let markLog = base.appendingPathComponent("slow-exit.log")
+        let slowFactory = DirectSource.Factory(
+            claude: { env in
+                ClaudeConnection(executable: mockClaude, extraArgs: ["--scenario", "slow-exit"],
+                                 environment: env.merging(["MOCK_LOG": markLog.path]) { a, _ in a })
+            },
+            codex: { CodexConnection(executable: mockCodex, environment: $0) })
+        let slow = DirectSource(store: PairStore(url: base.appendingPathComponent("store6/direct-pairs.json")),
+                                factory: slowFactory, workRoot: base.appendingPathComponent("work6"))
+        let hub6 = PairHub(sources: [slow])
+        let pair6 = try await hub6.createDirectPair(name: "遅い終わり", folder: folder)
+        check(await until(15) { await member(hub6, .claude)?.connection == .connected }, "1回目につながった")
+        try await hub6.openDirectPair(pair6)
+        check(await until(20) {
+            ((try? String(contentsOf: markLog, encoding: .utf8)) ?? "").split(separator: "\n").count >= 3
+        }, "前の子の終わりと、次の子の起動が記録された")
+        check(await until(15) { await member(hub6, .claude)?.connection == .connected }, "2回目につながった")
+        let lines = ((try? String(contentsOf: markLog, encoding: .utf8)) ?? "").split(separator: "\n").map { $0.split(separator: " ") }
+        let order = lines.map { String($0[0]) }
+        check(order.prefix(3) == ["start", "exit", "start"], "起動 → 前の子の終わり → 次の子の起動の順（\(order)）")
+        if lines.count >= 3, let exitAt = Double(lines[1][2]), let startAt = Double(lines[2][2]) {
+            check(lines[0][1] == lines[1][1] && lines[1][1] != lines[2][1] && startAt >= exitAt,
+                  "終わったのは前の子で、次の子はそのあとに起動した")
+        }
+        // 続けて2回開き直す（0.1秒おき）。間のつなぎは起動前に止まるが、最初の子の終わりまで待つ（273番 必須）
+        try? FileManager.default.removeItem(at: markLog)
+        try await hub6.openDirectPair(pair6)
+        try? await Task.sleep(for: .milliseconds(100))
+        try await hub6.openDirectPair(pair6)
+        check(await until(25) {
+            ((try? String(contentsOf: markLog, encoding: .utf8)) ?? "").split(separator: "\n").count >= 2
+        }, "続けて開き直した: 前の子の終わりと、次の子の起動が記録された")
+        check(await until(15) { await member(hub6, .claude)?.connection == .connected }, "続けて開き直した: つながった")
+        try? await Task.sleep(for: .milliseconds(300))
+        let rows = ((try? String(contentsOf: markLog, encoding: .utf8)) ?? "").split(separator: "\n").map { $0.split(separator: " ") }
+        check(rows.map { String($0[0]) } == ["exit", "start"], "続けて開き直した: 前の子の終わり → 次の子の起動の順で、起動は1回（\(rows.map { String($0[0]) })）")
+        if rows.count == 2, let exitAt = Double(rows[0][2]), let startAt = Double(rows[1][2]) {
+            check(startAt >= exitAt, "続けて開き直した: 次の子は、前の子が終わったあとに起動した")
+        }
+        // 前の子の終わりを待っているあいだに閉じたら、あとから起動しない（280番）
+        try? FileManager.default.removeItem(at: markLog)
+        try await hub6.openDirectPair(pair6)
+        try? await Task.sleep(for: .milliseconds(100))
+        try await hub6.closeDirectPair(pair6)
+        try? await Task.sleep(for: .seconds(4))
+        let closedRows = ((try? String(contentsOf: markLog, encoding: .utf8)) ?? "").split(separator: "\n").map { String($0.split(separator: " ")[0]) }
+        check(closedRows == ["exit"], "待っているあいだに閉じた: 前の子は終わり、次の子は起動しない（\(closedRows)）")
+        try? await hub6.removeDirectPair(pair6)
+    } catch { check(false, "開き直しの待ち: \(error)") }
     // 後片づけ: この試しが起動したふりの子が残っていないか（親がこの試しのものだけ。210番）
     let gone = await until(25) {
         let p = Process()

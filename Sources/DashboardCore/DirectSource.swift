@@ -52,6 +52,9 @@ public actor DirectSource: ManagedPairSource {
         /// 届いた順
         var pending: [ConnectionRequest] = []
         var pendingDates: [String: Date] = [:]
+        /// 止めたが、まだ子が終わったと分かっていない前のつなぎ。開き直すたびに引き継ぎ、全部の終わりを待ってから起動する
+        /// （続けて開き直すと、間の起動前のつなぎはすぐ終わり扱いになり、最初の子の終わりを待たなくなるため。273番 必須）
+        var stopping: [AgentConnection] = []
     }
 
     private struct Runtime {
@@ -128,7 +131,7 @@ public actor DirectSource: ManagedPairSource {
                 order.append(stored.id)
             }
         } catch {
-            loadError = "保存した組の一覧（direct-pairs.json）を読めませんでした。ファイルはそのままにして、保存を止めています"
+            loadError = "保存したワークスペースの一覧（direct-pairs.json）を読めませんでした。ファイルはそのままにして、保存を止めています"
         }
         // 取り次ぎの見回り。強い参照は見回り1回のあいだだけ持つ（DirectSource が消えたら止まる）
         Task { [weak self] in
@@ -181,10 +184,10 @@ public actor DirectSource: ManagedPairSource {
 
     /// 組の作業用の場所。ID が UUID の形で、場所が作業用の親の直下にあるときだけ返す（189番 必須2）
     func workDir(_ id: String) throws -> URL {
-        guard PairStore.isValidId(id) else { throw PairHubError.failed("組の ID が正しくありません") }
+        guard PairStore.isValidId(id) else { throw PairHubError.failed("ワークスペースの ID が正しくありません") }
         let dir = workRoot.appendingPathComponent("direct-" + id)
         guard dir.deletingLastPathComponent().standardizedFileURL.path == workRoot.standardizedFileURL.path else {
-            throw PairHubError.failed("組の ID が正しくありません")
+            throw PairHubError.failed("ワークスペースの ID が正しくありません")
         }
         return dir
     }
@@ -247,11 +250,14 @@ public actor DirectSource: ManagedPairSource {
         pairs[id]?.relayWarning = nil
         relayRecoverSending(id)
         for kind in [AgentKind.claude, .codex] {
-            runtime.members[kind]?.connection?.stop()
+            let previous = runtime.members[kind]?.connection
+            previous?.stop()
+            let stopping = ((runtime.members[kind]?.stopping ?? []) + (previous.map { [$0] } ?? [])).filter { !$0.isStopped }
             let environment = [Self.pairIdEnvironment: "direct-" + id, Self.dirEnvironment: dir.path,
                                Self.agentEnvironment: kind.rawValue]
             let connection = kind == .claude ? factory.claude(environment) : factory.codex(environment)
             var member = Member()
+            member.stopping = stopping
             member.connection = connection
             member.generation = connection.generation
             member.conversation = kind == .claude ? runtime.stored.claudeSession : runtime.stored.codexThread
@@ -265,9 +271,15 @@ public actor DirectSource: ManagedPairSource {
                 }
             }
             let resume = member.conversation
-            // 起動は時間がかかる（Codex は会話の用意を待つ）ので、画面の外の処理で行う
+            // 起動は時間がかかる（Codex は会話の用意を待つ）ので、画面の外の処理で行う。
+            // 前のつなぎの子が終わるのを待ってから起動する（会話を握ったままだと、続きから開けない。251番）
             Task.detached { [weak self] in
                 do {
+                    if !stopping.allSatisfy({ $0.waitUntilStopped() }) {
+                        await self?.markFailed(id: id, kind: kind, generation: generation, reason: "前のつなぎが終わりません")
+                        connection.stop()
+                        return
+                    }
                     try connection.start(folder: folder, resume: resume)
                     await self?.markConnected(id: id, kind: kind, generation: generation)
                 } catch {
@@ -450,8 +462,8 @@ public actor DirectSource: ManagedPairSource {
         for url in urls.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) where !relayInFlight.contains(url.path) {
             let name = url.lastPathComponent
             pairs[id]?.relayWarning = relayMoveToFailed(id, url)
-                ? "組「\(pairName)」: 送っている途中で止まった文（\(name)。届いたか分かりません）を、送り直さずに outbox/failed/ に移しました"
-                : "組「\(pairName)」: 送っている途中で止まった文（\(name)。届いたか分かりません）を outbox/failed/ に移せませんでした。送り直さずに outbox/sending/ に残しています"
+                ? "ワークスペース「\(pairName)」: 送っている途中で止まった文（\(name)。届いたか分かりません）を、送り直さずに outbox/failed/ に移しました"
+                : "ワークスペース「\(pairName)」: 送っている途中で止まった文（\(name)。届いたか分かりません）を outbox/failed/ に移せませんでした。送り直さずに outbox/sending/ に残しています"
         }
     }
 
@@ -460,10 +472,10 @@ public actor DirectSource: ManagedPairSource {
         let name = url.lastPathComponent
         let pairName = pairs[id]?.stored.name ?? ""
         if relayMoveToFailed(id, url) {
-            pairs[id]?.relayWarning = "組「\(pairName)」: 取り次げない文（\(name)・\(reason)）を outbox/failed/ に移しました"
+            pairs[id]?.relayWarning = "ワークスペース「\(pairName)」: 取り次げない文（\(name)・\(reason)）を outbox/failed/ に移しました"
         } else {
             relayIgnored.insert(url.path)
-            pairs[id]?.relayWarning = "組「\(pairName)」: 取り次げない文（\(name)・\(reason)）を outbox/failed/ に移せませんでした。送らずに残しています"
+            pairs[id]?.relayWarning = "ワークスペース「\(pairName)」: 取り次げない文（\(name)・\(reason)）を outbox/failed/ に移せませんでした。送らずに残しています"
         }
     }
 
@@ -484,7 +496,7 @@ public actor DirectSource: ManagedPairSource {
         let sending = sendingDir.appendingPathComponent(name)
         do { try FileManager.default.moveItem(at: item.url, to: sending) } catch {
             // 移せなければ送らない。outbox に残し、次の見回りでまた試す
-            pairs[id]?.relayWarning = "組「\(pairName)」: 取り次ぐ文（\(name)）を outbox/sending/ に移せなかったので、送らずに outbox に残しています"
+            pairs[id]?.relayWarning = "ワークスペース「\(pairName)」: 取り次ぐ文（\(name)）を outbox/sending/ に移せなかったので、送らずに outbox に残しています"
             return
         }
         relayInFlight.insert(sending.path)
@@ -510,23 +522,23 @@ public actor DirectSource: ManagedPairSource {
                 restoreStatus(id: id, kind: item.to, generation: generation, to: before)
                 // 届いていない。outbox に戻して、次の見回りで試す。戻せなければ sending/ に残る（開いたときに failed/ へ）
                 if (try? FileManager.default.moveItem(at: sending, to: item.url)) == nil {
-                    pairs[id]?.relayWarning = "組「\(pairName)」: 送れなかった文（\(name)）を outbox に戻せませんでした。outbox/sending/ に残しています"
+                    pairs[id]?.relayWarning = "ワークスペース「\(pairName)」: 送れなかった文（\(name)）を outbox に戻せませんでした。outbox/sending/ に残しています"
                 }
             case .rejected:
                 restoreStatus(id: id, kind: item.to, generation: generation, to: before)
                 let moved = relayMoveToFailed(id, sending)
-                pairs[id]?.relayWarning = "組「\(pairName)」: 取り次ぐ文（\(name)）を相手が受け付けませんでした。送り直さずに "
+                pairs[id]?.relayWarning = "ワークスペース「\(pairName)」: 取り次ぐ文（\(name)）を相手が受け付けませんでした。送り直さずに "
                     + (moved ? "outbox/failed/ に移しました" : "outbox/sending/ に残しています")
             default:
                 // 届いたかもしれないので、running のままにする（作業中かもしれない相方に送らないため。状態は子からの知らせで直る）
                 let moved = relayMoveToFailed(id, sending)
-                pairs[id]?.relayWarning = "組「\(pairName)」: 取り次ぐ文（\(name)）に受け付けの返事がありませんでした（届いたか分かりません）。送り直さずに "
+                pairs[id]?.relayWarning = "ワークスペース「\(pairName)」: 取り次ぐ文（\(name)）に受け付けの返事がありませんでした（届いたか分かりません）。送り直さずに "
                     + (moved ? "outbox/failed/ に移しました" : "outbox/sending/ に残しています")
             }
             return
         }
         if (try? FileManager.default.removeItem(at: sending)) == nil {
-            pairs[id]?.relayWarning = "組「\(pairName)」: 送った文（\(name)）を outbox/sending/ から消せませんでした（もう一度は送りません）"
+            pairs[id]?.relayWarning = "ワークスペース「\(pairName)」: 送った文（\(name)）を outbox/sending/ から消せませんでした（もう一度は送りません）"
         }
         // 送っているあいだに開き直した・外したときは、状態と履歴を書かない
         guard pairs[id]?.members[item.to]?.generation == generation else { return }

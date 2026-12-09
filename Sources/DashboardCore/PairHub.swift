@@ -189,8 +189,8 @@ public enum PairHubError: Error, Equatable, CustomStringConvertible {
         case .staleRequest: return "その要求にはもう答えられません。"
         case .changedStatus: return "宛先の状態が変わりました。送信内容をもう一度確認してください。"
         case .changedQuestion: return "宛先の質問・確認画面が変わりました。送信内容をもう一度確認してください。"
-        case .notSupported: return "この組ではできない操作です。"
-        case .notFound: return "組が見つかりません。"
+        case .notSupported: return "このワークスペースではできない操作です。"
+        case .notFound: return "ワークスペースが見つかりません。"
         case .invalidAnswer: return "答えの形が質問と合いません。"
         case .failed(let text): return text
         }

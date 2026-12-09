@@ -80,6 +80,8 @@ public struct InputRequest: Identifiable, Equatable, Sendable {
     public let origin: Origin
     public let questions: [Question]
     public let date: Date?
+    /// 質問している端末（Agent.id と同じ surfaceRef）。同じ種類が複数いるとき、どの端末の質問かを見分ける
+    public var surfaceRef: String? = nil
 
     /// 選んで答える質問か（そうでなければ文章で答える）
     public var isChoice: Bool { questions.contains { !$0.options.isEmpty } }
@@ -219,12 +221,13 @@ public enum Pairs {
     static func request(pairId: String, agent: Agent) -> InputRequest? {
         if agent.kind == .claude, let path = agent.historyPath, let pending = pendingClaudeQuestion(path: path) {
             return InputRequest(id: "claude-record:" + pending.id, pairId: pairId, agent: agent.kind,
-                                origin: .claudeRecord, questions: pending.questions, date: pending.date)
+                                origin: .claudeRecord, questions: pending.questions, date: pending.date,
+                                surfaceRef: agent.surfaceRef)
         }
         if agent.sections.isDialog {
             let question = screenDialogQuestion(agent.sections.input)
             return InputRequest(id: screenId(agent.kind, question), pairId: pairId, agent: agent.kind,
-                                origin: .screenDialog, questions: [question], date: nil)
+                                origin: .screenDialog, questions: [question], date: nil, surfaceRef: agent.surfaceRef)
         }
         if agent.waitingReason == .question {
             let lastAssistant = agent.historyPath.flatMap { path in
@@ -233,7 +236,8 @@ public enum Pairs {
             let text = lastAssistant?.text ?? agent.sections.chat.joined(separator: "\n")
             let question = InputRequest.Question(header: nil, text: text, options: [], multiSelect: false)
             return InputRequest(id: screenId(agent.kind, question), pairId: pairId, agent: agent.kind,
-                                origin: .textQuestion, questions: [question], date: parseDate(lastAssistant?.timestamp))
+                                origin: .textQuestion, questions: [question], date: parseDate(lastAssistant?.timestamp),
+                                surfaceRef: agent.surfaceRef)
         }
         return nil
     }
@@ -319,7 +323,7 @@ public enum PairActions {
             case .requestNotAnswerableHere: return "この質問は、選んだ答えを文で送る形では答えられません"
             case .answerShapeMismatch: return "答えの数が質問の数と合いません"
             case .questionStillOpen: return "質問の画面が閉じなかったので、答えを送りませんでした"
-            case .pairNotFound: return "組が見つかりません"
+            case .pairNotFound: return "ワークスペースが見つかりません"
             case .agentNotFound: return "宛先のエージェントが見つかりません"
             case .agentAmbiguous: return "同じ種類のエージェントが2人以上いて、宛先を決められません"
             case .requestNoLongerPending: return "その質問はもう答えを待っていません"
@@ -330,15 +334,18 @@ public enum PairActions {
 
     /// 文章を送る。replyTo を渡したときは、その質問が今も待っていて、文章で答えるものであることを確かめる。
     /// 強制送信（force）は使わない（文章の質問は、ふつうの送信で答える）。
-    public static func send(text: String, pairId: String, agent kind: AgentKind, replyTo requestId: String?) throws {
-        let (agent, request) = try resolve(pairId: pairId, kind: kind, requestId: requestId)
+    /// pane（端末の surfaceRef）を渡したときは、その端末だけに送る（同じ種類が複数いても送れる）。nil なら種類で1人に決める
+    public static func send(text: String, pairId: String, agent kind: AgentKind, replyTo requestId: String?,
+                            pane: String? = nil) throws {
+        let (agent, request) = try resolve(pairId: pairId, kind: kind, requestId: requestId, pane: pane)
         if let request, request.isChoice { throw Failure.requestNeedsChoice }
         try Actions.sendMessage(to: agent, text: text, force: false)
     }
 
     /// キーを送る（選択肢の画面の操作など）。選択肢の画面が開いているときだけ force を使う（今の決まりと同じ）。
-    public static func sendKey(_ key: String, pairId: String, agent kind: AgentKind, replyTo requestId: String?) throws {
-        let (agent, _) = try resolve(pairId: pairId, kind: kind, requestId: requestId)
+    public static func sendKey(_ key: String, pairId: String, agent kind: AgentKind, replyTo requestId: String?,
+                               pane: String? = nil) throws {
+        let (agent, _) = try resolve(pairId: pairId, kind: kind, requestId: requestId, pane: pane)
         try Actions.sendKey(to: agent, key: key, force: agent.sections.isDialog)
     }
 
@@ -346,8 +353,9 @@ public enum PairActions {
     /// 画面の中でカーソルを動かさず、Esc で質問を閉じてから、選んだ答えを文にしてふつうに送る。
     /// answers は質問ごとの答え（選んだ選択肢の名前、または自分で書いた文。複数選べる質問は複数）。
     /// Esc のあとに質問が閉じたことを確かめられないときは、文を送らずに止める。
-    public static func answer(_ answers: [[String]], pairId: String, agent kind: AgentKind, replyTo requestId: String) throws {
-        let (agent, found) = try resolve(pairId: pairId, kind: kind, requestId: requestId)
+    public static func answer(_ answers: [[String]], pairId: String, agent kind: AgentKind, replyTo requestId: String,
+                              pane: String? = nil) throws {
+        let (agent, found) = try resolve(pairId: pairId, kind: kind, requestId: requestId, pane: pane)
         guard let request = found, request.origin == .claudeRecord else { throw Failure.requestNotAnswerableHere }
         let cleaned = answers.map { $0.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty } }
         guard cleaned.count == request.questions.count, !cleaned.contains(where: \.isEmpty) else {
@@ -355,8 +363,9 @@ public enum PairActions {
         }
         try Actions.sendKey(to: agent, key: "escape", force: true)
         Thread.sleep(forTimeInterval: 1.0)
+        // Esc のあとの読み直しも、答えた端末に固める（同じ種類の別の端末に送らない）
         guard let pair = Pairs.group(try Collector.collect(onlyWorkspace: pairId)).first(where: { $0.id == pairId }),
-              let after = pair.agent(kind), !after.sections.isDialog,
+              let after = try? member(pair, kind, pane: pane), sameTerminal(agent, after), !after.sections.isDialog,
               Pairs.pendingClaudeQuestion(path: after.historyPath ?? "")?.id != requestId.replacingOccurrences(of: "claude-record:", with: "")
         else {
             throw Failure.questionStillOpen
@@ -384,8 +393,8 @@ public enum PairActions {
     /// 見出しは選択肢の40行上まで探す（ScreenSections.parseCodex）ので、それが入る広さにする
     static let wideReadLines = 48
 
-    static func resolve(pairId: String, kind: AgentKind, requestId: String?) throws -> (Agent, InputRequest?) {
-        try resolve(pairId: pairId, kind: kind, requestId: requestId,
+    static func resolve(pairId: String, kind: AgentKind, requestId: String?, pane: String? = nil) throws -> (Agent, InputRequest?) {
+        try resolve(pairId: pairId, kind: kind, requestId: requestId, pane: pane,
                     collect: { try Collector.collect(onlyWorkspace: pairId) },
                     readScreen: { Collector.readScreen(surfaceRef: $0, lines: $1) },
                     pause: { Thread.sleep(forTimeInterval: requestReadPause) })
@@ -394,7 +403,7 @@ public enum PairActions {
     /// 集め直し・画面の読み・待ちを差し替えられる形（試しで本物の cmux を使わないため）。
     /// 返信先の質問が見えないときだけ、間をあけて読み直す。どの回でも同じ ID が見えなければ断る。
     /// 別の ID の質問が見えたら、読み直さずにすぐ断る（別の質問に答えないため）。
-    static func resolve(pairId: String, kind: AgentKind, requestId: String?,
+    static func resolve(pairId: String, kind: AgentKind, requestId: String?, pane: String? = nil,
                         collect: () throws -> [Agent], readScreen: (String, Int) -> [String]?,
                         pause: () -> Void) throws -> (Agent, InputRequest?) {
         var pinned: Agent?
@@ -403,8 +412,7 @@ public enum PairActions {
             guard let pair = Pairs.group(try collect()).first(where: { $0.id == pairId }) else {
                 throw Failure.pairNotFound
             }
-            if pair.isAmbiguous(kind) { throw Failure.agentAmbiguous }
-            guard let agent = pair.agent(kind) else { throw Failure.agentNotFound }
+            let agent = try member(pair, kind, pane: pane)
             // 読み直しのあいだは、1回目に見つけた端末に固める。別の端末に入れ替わっていたら答えない（258番 Codex 指摘1）
             if let pinned, !sameTerminal(pinned, agent) { throw Failure.agentNotFound }
             pinned = pinned ?? agent
@@ -425,6 +433,20 @@ public enum PairActions {
             if request != nil { throw Failure.requestNoLongerPending }
         }
         throw Failure.requestNoLongerPending
+    }
+
+    /// 相手の端末を決める。pane があれば、その surfaceRef で種類も同じ端末（無ければ agentNotFound）。
+    /// 無ければ種類で1人に決める（同じ種類が2人以上なら agentAmbiguous）
+    static func member(_ pair: Pair, _ kind: AgentKind, pane: String?) throws -> Agent {
+        if let pane {
+            guard let found = pair.members.first(where: { $0.kind == kind && $0.surfaceRef == pane }) else {
+                throw Failure.agentNotFound
+            }
+            return found
+        }
+        if pair.isAmbiguous(kind) { throw Failure.agentAmbiguous }
+        guard let agent = pair.agent(kind) else { throw Failure.agentNotFound }
+        return agent
     }
 
     /// 画面の確認の質問で、質問の文が空白だけ（選択肢だけから ID が作られた）か
