@@ -7,9 +7,10 @@ struct PaneTerminal: NSViewRepresentable {
     let kind: AgentKind
     let muted: Bool
     var followsBottom = true
+    var wrapsLines = false
     let select: () -> Void
 
-    func makeCoordinator() -> Coordinator { Coordinator(followsBottom: followsBottom) }
+    func makeCoordinator() -> Coordinator { Coordinator(followsBottom: followsBottom, wrapsLines: wrapsLines) }
 
     func makeNSView(context: Context) -> NSScrollView {
         Self.makeScroll(coordinator: context.coordinator)
@@ -19,7 +20,7 @@ struct PaneTerminal: NSViewRepresentable {
         let scroll = NSScrollView()
         scroll.drawsBackground = false
         scroll.hasVerticalScroller = true
-        scroll.hasHorizontalScroller = true
+        scroll.hasHorizontalScroller = !coordinator.wrapsLines
         scroll.autohidesScrollers = true
         scroll.scrollerStyle = .legacy
         scroll.scrollerKnobStyle = .light
@@ -32,11 +33,12 @@ struct PaneTerminal: NSViewRepresentable {
         text.textContainerInset = coordinator.followsBottom
             ? PreviewTypography.inset
             : NSSize(width: PreviewTypography.inset.width, height: 2)
-        text.isHorizontallyResizable = true
+        text.isHorizontallyResizable = !coordinator.wrapsLines
+        if coordinator.wrapsLines { text.autoresizingMask = [.width] }
         text.isVerticallyResizable = true
         text.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
-        text.textContainer?.widthTracksTextView = false
-        text.textContainer?.containerSize = NSSize(width: CGFloat.greatestFiniteMagnitude,
+        text.textContainer?.widthTracksTextView = coordinator.wrapsLines
+        text.textContainer?.containerSize = NSSize(width: coordinator.wrapsLines ? scroll.contentSize.width : CGFloat.greatestFiniteMagnitude,
                                                    height: CGFloat.greatestFiniteMagnitude)
         text.setAccessibilityLabel("画面の末尾")
         scroll.documentView = text
@@ -76,7 +78,10 @@ struct PaneTerminal: NSViewRepresentable {
         private var applying = false
         let followsBottom: Bool
 
-        init(followsBottom: Bool = true) {
+        let wrapsLines: Bool
+
+        init(followsBottom: Bool = true, wrapsLines: Bool = false) {
+            self.wrapsLines = wrapsLines
             self.followsBottom = followsBottom
         }
 
@@ -111,12 +116,12 @@ struct PaneTerminal: NSViewRepresentable {
             guard !followsBottom || shown == nil || text.bounds.maxY - visible.maxY <= 2 else { return }
             applying = true
             defer { applying = false }
-            text.textStorage?.setAttributedString(PreviewTypography.text(latest.lines, kind: latest.kind, muted: latest.muted))
+            text.textStorage?.setAttributedString(PreviewTypography.text(latest.lines, kind: latest.kind, muted: latest.muted, wrapsLines: wrapsLines))
             if let layout = text.layoutManager, let container = text.textContainer {
                 layout.ensureLayout(for: container)
                 let used = layout.usedRect(for: container)
                 text.setFrameSize(NSSize(
-                    width: max(scroll.contentSize.width, ceil(used.maxX) + 2 * text.textContainerInset.width),
+                    width: wrapsLines ? scroll.contentSize.width : max(scroll.contentSize.width, ceil(used.maxX) + 2 * text.textContainerInset.width),
                     height: max(scroll.contentSize.height, ceil(used.maxY) + 2 * text.textContainerInset.height)
                 ))
             }

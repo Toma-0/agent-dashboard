@@ -113,7 +113,7 @@ struct DirectPanePreview<Controls: View>: View {
         return PanePreview(kind: member.target.agent, status: member.status, selected: selected,
                            titleDetail: member.task ?? "", watched: false, ctx: member.contextPercent,
                            fiveHour: member.fiveHour, sevenDay: member.sevenDay, progress: member.progress,
-                           chat: rows, sections: sections, select: select, controls: controls)
+                           chat: rows, wrapsChat: true, sections: sections, select: select, controls: controls)
             .task(id: member.target) {
                 while !Task.isCancelled {
                     let next: [String]
@@ -136,6 +136,7 @@ private struct PanePreview<Controls: View>: View {
     let ctx, fiveHour, sevenDay: Double?
     let progress: TaskProgress?
     let chat: [String]
+    var wrapsChat = false
     let sections: ScreenSections
     let select: () -> Void
     @ViewBuilder let controls: () -> Controls
@@ -213,7 +214,7 @@ private struct PanePreview<Controls: View>: View {
                 let height = geometry.size.height
                 VStack(alignment: .leading, spacing: 0) {
                     HStack(spacing: 0) {
-                        PaneTerminal(lines: chat, kind: kind, muted: watched, select: select)
+                        PaneTerminal(lines: chat, kind: kind, muted: watched, wrapsLines: wrapsChat, select: select)
                             .frame(maxHeight: .infinity)
                             .accessibilityLabel("\(kindName(kind)) のチャット")
                         if kind != .watcher {
@@ -630,11 +631,11 @@ enum PreviewTypography {
         }?.1
     }
 
-    static func text(_ lines: [String], kind: AgentKind, muted: Bool) -> NSAttributedString {
+    static func text(_ lines: [String], kind: AgentKind, muted: Bool, wrapsLines: Bool = false) -> NSAttributedString {
         let result = NSMutableAttributedString()
         let paragraph = NSMutableParagraphStyle()
         paragraph.minimumLineHeight = lineHeight
-        paragraph.lineBreakMode = .byClipping
+        paragraph.lineBreakMode = wrapsLines ? .byWordWrapping : .byClipping
         let bold = NSFont.monospacedSystemFont(ofSize: 12, weight: .semibold)
         for (index, line) in lines.enumerated() {
             let tone = tone(for: line, kind: kind)
