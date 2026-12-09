@@ -2503,6 +2503,13 @@ if let index = CommandLine.arguments.firstIndex(of: "--board-mock-probe"), index
     exit(probeFailures.isEmpty ? 0 : 1)
 }
 
+// --role-presets-probe: 役の型（RolePresets）の読み取りの試し（RolePresetsProbe.swift）。一覧を出す前に分かれる
+if CommandLine.arguments.contains("--role-presets-probe") {
+    rolePresetsProbe()
+    print(probeFailures.isEmpty ? "合格" : "不合格: \(probeFailures.count) 件")
+    exit(probeFailures.isEmpty ? 0 : 1)
+}
+
 // 試し用: 一覧を文字で出す（画面の末尾や履歴の本文は出さない）
 func pct(_ v: Double?) -> String { v.map { String(format: "%.0f%%", $0) } ?? "-" }
 do {
