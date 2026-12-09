@@ -39,35 +39,58 @@ struct WorkspacePreview: View {
                         .background(DashboardTheme.paper, in: RoundedRectangle(cornerRadius: 14))
                         .overlay(RoundedRectangle(cornerRadius: 13).strokeBorder(panelBorder))
                 } else {
-                    PaneColumns(count: agents.count, size: geometry.size) { width in
-                        ForEach(agents) { agent in
-                            let refreshed = preview(agent)
-                            let sections = refreshed ?? agent.sections
-                            let name = agents.filter { $0.kind == agent.kind }.count > 1
-                                ? paneLabel(agent) : (agent.surfaceTitle.isEmpty ? agent.surfaceRef : agent.surfaceTitle)
-                            let notes = watchNotes(agent)
-                            PanePreview(kind: agent.kind, status: agent.status, selected: agent.id == selection,
-                                        titleDetail: notes.isEmpty ? name : "\(notes) / \(name)",
-                                        watched: agent.kind == .watcher || agent.watchedBy != nil || agent.monitors > 0,
-                                        ctx: agent.ctx, fiveHour: agent.fiveHour, sevenDay: agent.sevenDay,
-                                        progress: agent.taskProgress,
-                                        chat: sections == .empty ? PreviewTypography.lines(for: agent, refreshed: refreshed == nil ? nil : []) : sections.chat,
-                                        sections: sections, select: { select(agent.id) }) {
-                                MemberHistoryButton(kind: agent.kind, path: agent.historyPath)
-                            }
-                            .id(PaneIdentity(agent))
-                            .frame(width: width, height: geometry.size.height)
-                        }
-                    }
+                    paneGrid(in: geometry.size)
                 }
-            }
-            .onGeometryChange(for: Int.self) { geometry in
-                PreviewTypography.requestedLines(for: geometry.size.height)
-            } action: { lines in
-                updateLineCount(lines)
             }
         }
         .frame(minHeight: 112, maxHeight: .infinity)
+    }
+
+    private func paneGrid(in size: CGSize) -> some View {
+        let spacing: CGFloat = 8
+        let minimumCardWidth: CGFloat = 380
+        let columns = max(1, min(agents.count, Int((size.width + spacing) / (minimumCardWidth + spacing))))
+        let rows = (agents.count + columns - 1) / columns
+        let rowHeight = rows <= 1 ? size.height : max(240, (size.height - CGFloat(rows - 1) * spacing) / CGFloat(rows))
+        let tracks = Array(repeating: GridItem(.flexible(minimum: 0), spacing: spacing), count: columns)
+
+        return ScrollViewReader { scroll in
+            ScrollView(.vertical) {
+                LazyVGrid(columns: tracks, spacing: spacing) {
+                    ForEach(agents) { agent in
+                        pane(for: agent)
+                            .frame(minWidth: 0, maxWidth: .infinity)
+                            .frame(height: rowHeight)
+                            .id(PaneIdentity(agent))
+                    }
+                }
+            }
+            .onChange(of: selection, initial: true) {
+                if let agent = agents.first(where: { $0.id == selection }) {
+                    scroll.scrollTo(PaneIdentity(agent))
+                }
+            }
+        }
+        .onChange(of: PreviewTypography.requestedLines(for: rowHeight), initial: true) { _, lines in
+            updateLineCount(lines)
+        }
+    }
+
+    private func pane(for agent: Agent) -> some View {
+        let refreshed = preview(agent)
+        let sections = refreshed ?? agent.sections
+        let name = agents.filter { $0.kind == agent.kind }.count > 1
+            ? paneLabel(agent) : (agent.surfaceTitle.isEmpty ? agent.surfaceRef : agent.surfaceTitle)
+        let notes = watchNotes(agent)
+        return PanePreview(kind: agent.kind, status: agent.status, selected: agent.id == selection,
+                           titleDetail: notes.isEmpty ? name : "\(notes) / \(name)",
+                           watched: agent.kind == .watcher || agent.watchedBy != nil || agent.monitors > 0,
+                           ctx: agent.ctx, fiveHour: agent.fiveHour, sevenDay: agent.sevenDay,
+                           progress: agent.taskProgress,
+                           chat: sections == .empty ? PreviewTypography.lines(for: agent, refreshed: refreshed == nil ? nil : []) : sections.chat,
+                           sections: sections, select: { select(agent.id) }) {
+            MemberHistoryButton(kind: agent.kind, path: agent.historyPath)
+        }
     }
 }
 
