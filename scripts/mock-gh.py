@@ -1,5 +1,5 @@
 #!/usr/bin/env -S python3 -I
-"""gh のふりをする試し用（--feedback-mock-probe）。本物の GitHub は呼ばない。
+"""gh のふりをする試し用（--feedback-mock-probe・--issues-mock-probe）。本物の GitHub は呼ばない。
 場面は環境変数 MOCK_GH_SCENARIO、記録の場所は MOCK_GH_LOG（1行1つの JSON。引数と、読んだ標準入力）。"""
 import json, os, sys, time
 
@@ -33,6 +33,28 @@ if args[:1] == ["api"]:
         print("not json")
     else:
         print(json.dumps({"number": 7, "html_url": "https://github.com/" + repo + "/issues/7"}))
+    sys.exit(0)
+
+if args[:2] in (["issue", "list"], ["issue", "view"]):
+    # 残りの作業の issue（--issues-mock-probe、#21）。作り物の2件（親1と子2）
+    log({"args": args})
+    if sc in ("auth-fail", "issues-fail"):
+        print("HTTP 502", file=sys.stderr)
+        sys.exit(1)
+    if sc == "issues-garbage":
+        print("not json")
+        sys.exit(0)
+    def item(n, parent=None, children=()):
+        return {"number": n, "title": "t%d" % n, "state": "OPEN", "url": "https://github.com/o/r/issues/%d" % n,
+                "labels": [{"name": "enhancement"}], "body": "- [x] #2 中身" if children else "",
+                "parent": parent, "subIssues": {"nodes": list(children), "totalCount": len(children)},
+                "subIssuesSummary": {"completed": 0, "total": len(children), "percentCompleted": 0}}
+    ref = lambda n: {"number": n, "title": "t%d" % n, "state": "OPEN", "url": "https://github.com/o/r/issues/%d" % n}
+    issues = [item(1, children=[ref(2)]), item(2, parent=ref(1))]
+    if args[1] == "list":
+        print(json.dumps(issues, ensure_ascii=False))
+    else:
+        print(json.dumps(next(i for i in issues if i["number"] == int(args[2])), ensure_ascii=False))
     sys.exit(0)
 
 log({"args": args, "unexpected": True})

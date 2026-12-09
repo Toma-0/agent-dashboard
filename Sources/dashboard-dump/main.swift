@@ -2241,6 +2241,155 @@ if CommandLine.arguments.contains("--sections") {
     }
 }
 
+// --issues-parse-probe: 残りの作業の issue（IssueBoard、#21）の読み取りの試し。gh も GitHub も使わない（作り物の JSON）
+if CommandLine.arguments.contains("--issues-parse-probe") {
+    func parseList(_ text: String) -> Result<[IssueBoard.Issue], IssueBoard.Failure> {
+        do { return .success(try IssueBoard.parse(listJSON: Data(text.utf8))) }
+        catch let f as IssueBoard.Failure { return .failure(f) }
+        catch { return .failure(.failed(exitCode: -99)) }
+    }
+    func node(_ n: Int, _ state: String = "OPEN") -> String { #"{"number":\#(n),"title":"t\#(n)","state":"\#(state)","url":"https://github.com/o/r/issues/\#(n)"}"# }
+    func item(_ n: Int, state: String = "OPEN", parent: String = "null", children: [String] = [], total: Int? = nil,
+              completed: Int = 0, body: String = "", labels: String = #"[{"name":"enhancement","color":"a2eeef"}]"#) -> String {
+        let bodyJSON = String(decoding: try! JSONSerialization.data(withJSONObject: [body]), as: UTF8.self).dropFirst().dropLast()
+        return #"{"number":\#(n),"title":"t\#(n)","state":"\#(state)","labels":\#(labels),"url":"https://github.com/o/r/issues/\#(n)","body":\#(bodyJSON),"parent":\#(parent),"subIssues":{"nodes":[\#(children.joined(separator: ","))],"totalCount":\#(total ?? children.count)},"subIssuesSummary":{"completed":\#(completed),"total":\#(total ?? children.count),"percentCompleted":0}}"#
+    }
+
+    print("== 一覧・親と子")
+    let list = "[" + [
+        item(1, children: [node(2), node(3, "CLOSED")], completed: 1, body: "## 作業\n- [x] #2 中身\n- [ ] #3 画面"),
+        item(2, parent: node(1)),
+        item(5, parent: node(4)),
+        item(6, children: [node(7)], total: 3, labels: "[]"),
+    ].joined(separator: ",") + "]"
+    if case .success(let issues) = parseList(list) {
+        let board = IssueBoard.Board(issues: issues, limit: 4)
+        check(issues.map(\.number) == [1, 2, 5, 6], "gh の順のまま4件")
+        check(board.roots.map(\.number) == [1, 5, 6], "頭: 親が無いもの（1・6）と、親が一覧に無い子（5）。一覧にいる子（2）は入らない")
+        let p = board.issue(1)
+        check(p?.subIssues == [IssueBoard.Ref(number: 2, title: "t2", state: .open), IssueBoard.Ref(number: 3, title: "t3", state: .closed)],
+              "子は GitHub の順で、閉じた子（一覧に居ない3）も番号・題・状態で読める")
+        check(p?.subIssuesTotal == 2 && p?.subIssuesCompleted == 1 && p?.subIssuesTruncated == false, "子の数・閉じた数。欠けていない")
+        check(board.issue(2)?.parent == IssueBoard.Ref(number: 1, title: "t1", state: .open), "子から親が分かる")
+        check(p?.labels == ["enhancement"] && board.issue(6)?.labels == [], "札は名前だけ")
+        check(p?.url == URL(string: "https://github.com/o/r/issues/1"), "場所")
+        check(board.issue(6)?.subIssuesTruncated == true, "子の数より届いた子が少ない → 欠けている")
+        check(board.mayBeTruncated && !IssueBoard.Board(issues: issues, limit: 5).mayBeTruncated, "件数が読む数と同じ → 続きがあるかもしれない")
+        check(p?.tasks == [IssueBoard.TaskLine(checked: true, issueNumber: 2, text: "中身"), IssueBoard.TaskLine(checked: false, issueNumber: 3, text: "画面")],
+              "本文の - [x]・- [ ] の行と、頭の #番号")
+    } else { check(false, "一覧を読めた") }
+
+    print("== 本文の行")
+    let body = "前置き\r\n- [ ] #21 中身: 読む（agent1）\r\n  * [X] 字下げと大きな X\r\n+ [ ]\r\n- [x] #12abc 番号のように見えるだけ\r\n```\n- [x] #9 囲みの中\n```\n- [y] 違う印\n-[ ] 空白なし\n- [x]#5 くっついている\n- ふつうの行"
+    let lines = IssueBoard.taskLines(body)
+    check(lines == [IssueBoard.TaskLine(checked: false, issueNumber: 21, text: "中身: 読む（agent1）"),
+                    IssueBoard.TaskLine(checked: true, issueNumber: nil, text: "字下げと大きな X"),
+                    IssueBoard.TaskLine(checked: false, issueNumber: nil, text: ""),
+                    IssueBoard.TaskLine(checked: true, issueNumber: nil, text: "#12abc 番号のように見えるだけ")],
+          "CRLF・字下げ・[X]・* と +・空の行を読み、囲みの中・違う印・空白なし・くっついた形・ふつうの行は読まない")
+    check(IssueBoard.taskLines("").isEmpty, "本文が空 → 行なし")
+    let fenced = "````md\n```\n- [x] #99 見本\n```\n````\n- [ ] #21 本物\n~~~\n- [x] #98 見本\n~~~~\n- [ ] #22 本物\n```\n- [x] #97 閉じない囲み"
+    check(IssueBoard.taskLines(fenced).map(\.issueNumber) == [21, 22],
+          "囲みは開いた記号と長さで閉じる（4つの中の3つの行では閉じない・~ の囲み・閉じない囲みは最後まで）（317番 必須2）")
+
+    print("== 頭から、どの課題にもちょうど1回届く（317番 必須1）")
+    func reach(_ board: IssueBoard.Board) -> [Int] {
+        var seen: [Int] = []
+        func walk(_ issue: IssueBoard.Issue) {
+            seen.append(issue.number)
+            for child in issue.subIssues { if let c = board.issue(child.number) { walk(c) } }
+        }
+        board.roots.forEach(walk)
+        return seen.sorted()
+    }
+    let partial = "[" + [item(1, children: [node(2)], total: 2), item(2, parent: node(1)), item(3, parent: node(1), children: [node(4)]),
+                         item(4, parent: node(3)), item(5, parent: node(9))].joined(separator: ",") + "]"
+    if case .success(let issues) = parseList(partial) {
+        let board = IssueBoard.Board(issues: issues, limit: 200)
+        check(board.roots.map(\.number) == [1, 3, 5], "親の子の一覧に入っていない子（3）と、親が一覧に無い子（5）は頭に出る")
+        check(reach(board) == [1, 2, 3, 4, 5], "頭から子をたどると、5件すべてにちょうど1回届く（3 の下の 4 も）")
+    } else { check(false, "欠けた子の一覧を読めた") }
+
+    print("== 1件")
+    let one = (try? IssueBoard.parse(issueJSON: Data(item(21, parent: node(20)).utf8)))
+    check(one?.number == 21 && one?.parent?.number == 20 && one?.subIssues == [], "view の返事（1件）を読める")
+
+    print("== 形が違うものは unreadable")
+    check(parseList("not json") == .failure(.unreadable), "JSON でない")
+    check(parseList(item(1)) == .failure(.unreadable), "一覧なのに配列でない")
+    check(parseList(#"[{"number":1,"state":"OPEN"}]"#) == .failure(.unreadable), "題が無い")
+    check(parseList(#"[{"number":1,"title":"t","state":"MERGED"}]"#) == .failure(.unreadable), "知らない状態")
+    check(parseList(#"[{"number":0,"title":"t","state":"OPEN"}]"#) == .failure(.unreadable), "番号が0")
+    check(parseList("[" + item(2, parent: #"{"number":1}"#) + "]") == .failure(.unreadable), "親の形が違う")
+    check(parseList("[" + item(1, children: [#"{"number":"x"}"#]) + "]") == .failure(.unreadable), "子の形が違う")
+    check(parseList(#"[{"number":1,"title":"t","state":"OPEN","subIssues":{"totalCount":1}}]"#) == .failure(.unreadable), "子の nodes が無い")
+    check(parseList(#"[{"number":1,"title":"t","state":"OPEN"}]"#).map(\.count) == .success(1), "親・子・札・本文が無いだけなら読める")
+
+    print("== gh が無いときは呼ばない")
+    do { _ = try IssueBoard.list(gh: nil); check(false, "gh が無い → ghNotFound") }
+    catch let f as IssueBoard.Failure { check(f == .ghNotFound, "gh が無い → ghNotFound") }
+    catch { check(false, "gh が無い → ghNotFound") }
+    for f: IssueBoard.Failure in [.ghNotFound, .notLoggedIn, .timedOut, .failed(exitCode: 1), .unreadable] {
+        check(!f.description.isEmpty, "画面に出せる文がある: \(f.description.prefix(14))…")
+    }
+    print(probeFailures.isEmpty ? "合格" : "不合格: \(probeFailures.count) 件")
+    exit(probeFailures.isEmpty ? 0 : 1)
+}
+
+// --issues-mock-probe <ふりの gh（scripts/mock-gh.py）>: 残りの作業の issue（IssueBoard、#21）を、ふりの gh で読む試し。本物の GitHub は呼ばない
+// ふりの gh は引数（gh:）で渡す（LineProcess.find は決まった場所を PATH より先に探すので、PATH の差し替えでは選ばれない）
+if let index = CommandLine.arguments.firstIndex(of: "--issues-mock-probe"), index + 1 < CommandLine.arguments.count {
+    let gh = CommandLine.arguments[index + 1]
+    let logURL = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("issues-mock-\(UUID().uuidString.prefix(8)).jsonl")
+    setenv("MOCK_GH_LOG", logURL.path, 1)
+    func calls() -> [[String]] {
+        ((try? String(contentsOf: logURL, encoding: .utf8)) ?? "").split(separator: "\n").compactMap {
+            ((try? JSONSerialization.jsonObject(with: Data($0.utf8))) as? [String: Any])?["args"] as? [String]
+        }
+    }
+    func list(_ scenario: String, state: IssueBoard.Filter = .open, limit: Int = IssueBoard.defaultLimit) -> Result<IssueBoard.Board, IssueBoard.Failure> {
+        try? FileManager.default.removeItem(at: logURL)
+        setenv("MOCK_GH_SCENARIO", scenario, 1)
+        do { return .success(try IssueBoard.list(state: state, limit: limit, gh: gh)) }
+        catch let f as IssueBoard.Failure { return .failure(f) }
+        catch { return .failure(.failed(exitCode: -99)) }
+    }
+    let fields = "number,title,state,labels,body,url,parent,subIssues,subIssuesSummary"
+    let repo = "github.com/\(IssueBoard.repository)"
+
+    print("== 読む")
+    if case .success(let board) = list("ok") {
+        check(board.issues.map(\.number) == [1, 2] && board.roots.map(\.number) == [1], "2件を読み、頭は親（1）だけ")
+        check(board.issue(1)?.subIssues.map(\.number) == [2] && board.issue(2)?.parent?.number == 1, "親と子が分かる")
+        check(board.issue(1)?.tasks == [IssueBoard.TaskLine(checked: true, issueNumber: 2, text: "中身")], "本文のチェックの行")
+    } else { check(false, "ふりの gh で一覧を読めた") }
+    check(calls() == [["issue", "list", "--repo", repo, "--state", "open", "--limit", "200", "--json", fields]],
+          "gh を1回だけ、決まった引数で呼ぶ（--repo は github.com つき、--limit は必ず指定）")
+    _ = list("ok", state: .all, limit: 5)
+    check(calls() == [["issue", "list", "--repo", repo, "--state", "all", "--limit", "5", "--json", fields]], "状態と読む数を渡せる")
+    try? FileManager.default.removeItem(at: logURL)
+    setenv("MOCK_GH_SCENARIO", "ok", 1)
+    let one = try? IssueBoard.view(2, gh: gh)
+    check(one?.number == 2 && one?.parent?.number == 1, "1件を読む")
+    check(calls() == [["issue", "view", "2", "--repo", repo, "--json", fields]], "view の引数")
+
+    print("== 読めないとき")
+    check(list("auth-fail") == .failure(.notLoggedIn), "ログインしていない → notLoggedIn")
+    check(calls().map { Array($0.prefix(2)) } == [["issue", "list"], ["auth", "status"]], "読むのに失敗したあとで、ログインを確かめる")
+    check(list("issues-fail") == .failure(.failed(exitCode: 1)), "ログインしているのに失敗 → failed（終了コードだけ）")
+    check(list("issues-garbage") == .failure(.unreadable), "返事が JSON でない → unreadable")
+    let missing = FileManager.default.temporaryDirectory.appendingPathComponent("no-such-gh-\(UUID().uuidString.prefix(8))").path
+    do { _ = try IssueBoard.list(gh: missing); check(false, "gh を起動できない → ghNotFound") }
+    catch let f as IssueBoard.Failure { check(f == .ghNotFound, "gh を起動できない → ghNotFound（ログインしていない、とは言わない）") }
+    catch { check(false, "gh を起動できない → ghNotFound") }
+    for f: IssueBoard.Failure in [.notLoggedIn, .failed(exitCode: 1), .unreadable] {
+        check(!f.description.contains("HTTP 502"), "失敗の文に gh の出力を入れない: \(f.description.prefix(14))…")
+    }
+    try? FileManager.default.removeItem(at: logURL)
+    print(probeFailures.isEmpty ? "合格" : "不合格: \(probeFailures.count) 件")
+    exit(probeFailures.isEmpty ? 0 : 1)
+}
+
 // 試し用: --pairs で、組の数・顔ぶれ・会話の数・待っている質問の ID を出す（本文は出さない）
 if CommandLine.arguments.contains("--pairs") {
     let pairs = Pairs.group((try? Collector.collect()) ?? [])
