@@ -142,17 +142,134 @@ private struct LocalImagePreview<Content: View>: View {
         .task(id: path) {
             let url = URL(fileURLWithPath: path)
             let limit = maxPixels
-            let image = await Task.detached(priority: .utility) { () -> CGImage? in
-                guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
-                return CGImageSourceCreateThumbnailAtIndex(source, 0, [
-                    kCGImageSourceCreateThumbnailFromImageAlways: true,
-                    kCGImageSourceCreateThumbnailWithTransform: true,
-                    kCGImageSourceThumbnailMaxPixelSize: limit
-                ] as CFDictionary)
-            }.value
+            let image = await Task.detached(priority: .utility) { thumbnail(at: url, limit: limit) }.value
             guard !Task.isCancelled else { return }
             bitmap = image
             loadedPath = path
+        }
+    }
+}
+
+private func thumbnail(at url: URL, limit: Int) -> CGImage? {
+    guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+    return CGImageSourceCreateThumbnailAtIndex(source, 0, [
+        kCGImageSourceCreateThumbnailFromImageAlways: true,
+        kCGImageSourceCreateThumbnailWithTransform: true,
+        kCGImageSourceThumbnailMaxPixelSize: limit
+    ] as CFDictionary)
+}
+
+struct ConversationTranscript: NSViewRepresentable {
+    let messages: [PairMessage]
+    let participant: (PairMessage.Participant) -> String
+    let openImage: ((PairImage) -> Void)?
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scroll = NSTextView.scrollableTextView()
+        scroll.drawsBackground = false
+        scroll.autohidesScrollers = true
+        let text = scroll.documentView as! NSTextView
+        text.isEditable = false
+        text.isSelectable = true
+        text.drawsBackground = false
+        text.textContainerInset = .zero
+        text.textContainer?.lineFragmentPadding = 0
+        text.delegate = context.coordinator
+        text.setAccessibilityLabel("会話の本文")
+        return scroll
+    }
+
+    func updateNSView(_ scroll: NSScrollView, context: Context) {
+        guard let text = scroll.documentView as? NSTextView else { return }
+        context.coordinator.receive(self, in: text)
+    }
+
+    @MainActor final class Coordinator: NSObject, NSTextViewDelegate {
+        private var transcript: ConversationTranscript?
+        private var needsDisplay = false
+        private var thumbnails: [String: NSImage] = [:]
+        private var imagePaths: Set<String> = []
+        private var loading: Task<Void, Never>?
+        private var links: [URL: PairImage] = [:]
+
+        func receive(_ next: ConversationTranscript, in text: NSTextView) {
+            let changed = transcript?.messages != next.messages
+            transcript = next
+            guard changed else { return }
+            needsDisplay = true
+            display(in: text)
+            let paths = Set(next.messages.flatMap(\.images).map(\.path))
+            guard paths != imagePaths else { return }
+            imagePaths = paths
+            loading?.cancel()
+            thumbnails = thumbnails.filter { paths.contains($0.key) }
+            let missing = paths.subtracting(thumbnails.keys)
+            loading = Task { [weak self, weak text] in
+                for path in missing {
+                    let bitmap = await Task.detached(priority: .utility) {
+                        thumbnail(at: URL(fileURLWithPath: path), limit: 560)
+                    }.value
+                    guard !Task.isCancelled, let self, let text else { return }
+                    guard let bitmap else { continue }
+                    let scale = min(1, 280 / CGFloat(bitmap.width), 180 / CGFloat(bitmap.height))
+                    thumbnails[path] = NSImage(cgImage: bitmap, size: NSSize(width: CGFloat(bitmap.width) * scale,
+                                                                            height: CGFloat(bitmap.height) * scale))
+                    needsDisplay = true
+                    display(in: text)
+                }
+            }
+        }
+
+        func textViewDidChangeSelection(_ notification: Notification) {
+            if let text = notification.object as? NSTextView { display(in: text) }
+        }
+
+        private func display(in text: NSTextView) {
+            guard needsDisplay, text.selectedRange().length == 0, let transcript else { return }
+            needsDisplay = false
+            let atBottom = text.visibleRect.maxY >= text.bounds.maxY - 2
+            let output = NSMutableAttributedString()
+            let body: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: NSFont.systemFontSize),
+                                                       .foregroundColor: NSColor(DashboardTheme.ink)]
+            let metadata: [NSAttributedString.Key: Any] = [.font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular),
+                                                           .foregroundColor: NSColor(DashboardTheme.sky)]
+            links.removeAll()
+            for (index, message) in transcript.messages.enumerated() {
+                if index > 0 { output.append(NSAttributedString(string: "\n\n", attributes: body)) }
+                let time = message.date?.formatted(date: .omitted, time: .shortened) ?? "時刻不明"
+                let sender = transcript.participant(message.from), recipient = transcript.participant(message.to)
+                output.append(NSAttributedString(string: "\(time)  \(sender) → \(recipient)\n", attributes: metadata))
+                output.append(NSAttributedString(string: message.text, attributes: body))
+                for image in message.images {
+                    guard transcript.openImage != nil, let url = URL(string: "dashboard-image://preview/\(links.count)") else { continue }
+                    links[url] = image
+                    output.append(NSAttributedString(string: "\n", attributes: body))
+                    if let bitmap = thumbnails[image.path] {
+                        let attachment = NSTextAttachment()
+                        attachment.attachmentCell = NSTextAttachmentCell(imageCell: bitmap)
+                        let preview = NSMutableAttributedString(attachment: attachment)
+                        preview.addAttribute(.link, value: url, range: NSRange(location: 0, length: preview.length))
+                        output.append(preview)
+                        output.append(NSAttributedString(string: "\n", attributes: body))
+                    }
+                    var linkStyle = metadata
+                    linkStyle[.link] = url
+                    output.append(NSAttributedString(string: "画像を拡大・送信", attributes: linkStyle))
+                    if let caption = image.caption, !caption.isEmpty {
+                        output.append(NSAttributedString(string: "  " + caption, attributes: body))
+                    }
+                }
+            }
+            text.textStorage?.setAttributedString(output)
+            if atBottom { text.scrollRangeToVisible(NSRange(location: output.length, length: 0)) }
+        }
+
+        func textView(_ textView: NSTextView, clickedOnLink link: Any, at charIndex: Int) -> Bool {
+            guard let url = link as? URL, let image = links[url] else { return false }
+            transcript?.openImage?(image)
+            return true
         }
     }
 }

@@ -27,7 +27,7 @@ struct PaneTerminal: NSViewRepresentable {
 
         let text = PaneTextView(frame: .zero)
         text.isEditable = false
-        text.isSelectable = false
+        text.isSelectable = true
         text.drawsBackground = false
         text.textContainerInset = coordinator.followsBottom
             ? PreviewTypography.inset
@@ -51,9 +51,15 @@ struct PaneTerminal: NSViewRepresentable {
 
     final class PaneTextView: NSTextView {
         var select: (() -> Void)?
+        var finishedSelecting: (() -> Void)?
+        private(set) var trackingSelection = false
 
         override func mouseDown(with event: NSEvent) {
-            select?()
+            trackingSelection = true
+            super.mouseDown(with: event)
+            trackingSelection = false
+            if selectedRange().length == 0 { select?() }
+            finishedSelecting?()
         }
     }
 
@@ -76,6 +82,11 @@ struct PaneTerminal: NSViewRepresentable {
 
         func attach(_ scroll: NSScrollView) {
             self.scroll = scroll
+            if let text = scroll.documentView as? PaneTextView {
+                text.finishedSelecting = { [weak self] in self?.applyLatest() }
+                NotificationCenter.default.addObserver(self, selector: #selector(boundsChanged),
+                                                       name: NSTextView.didChangeSelectionNotification, object: text)
+            }
             NotificationCenter.default.addObserver(self, selector: #selector(boundsChanged),
                                                    name: NSView.boundsDidChangeNotification, object: scroll.contentView)
         }
@@ -93,6 +104,7 @@ struct PaneTerminal: NSViewRepresentable {
 
         private func applyLatest() {
             guard !applying, let scroll, let text = scroll.documentView as? PaneTextView,
+                  !text.trackingSelection, text.selectedRange().length == 0,
                   let latest, latest != shown else { return }
             let visible = scroll.documentVisibleRect
             // An old snapshot remains readable while newer output is arriving.

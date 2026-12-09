@@ -572,30 +572,10 @@ struct DashboardView: View {
         VStack(alignment: .leading, spacing: 6) {
             Text(kindName(kind)).font(.subheadline.weight(.semibold))
                 .accessibilityAddTraits(.isHeader)
-            ScrollViewReader { scroll in
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 9) {
-                        if messages.isEmpty {
-                            Text(emptyText).foregroundStyle(DashboardTheme.muted)
-                        } else {
-                            ForEach(messages.indices, id: \.self) { index in
-                                let message = messages[index]
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text("\(message.date?.formatted(date: .omitted, time: .shortened) ?? "時刻不明")  \(participant(message.from)) → \(participant(message.to))")
-                                        .font(.caption.monospacedDigit()).foregroundStyle(DashboardTheme.sky)
-                                    Text(verbatim: message.text).textSelection(.enabled)
-                                    if let openImage {
-                                        ConversationImages(images: message.images, open: openImage)
-                                    }
-                                }
-                            }
-                        }
-                        Color.clear.frame(height: 1).id(kind)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .onChange(of: messages.last, initial: true) { _, _ in scroll.scrollTo(kind, anchor: .bottom) }
-                .onChange(of: messages.count) { _, _ in scroll.scrollTo(kind, anchor: .bottom) }
+            if messages.isEmpty {
+                Text(emptyText).foregroundStyle(DashboardTheme.muted)
+            } else {
+                ConversationTranscript(messages: messages, participant: participant, openImage: openImage)
             }
         }
         .padding(12)
