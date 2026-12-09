@@ -31,6 +31,36 @@ struct DashboardView: View {
             }
         }
     }
+    private enum WorkspaceToClose {
+        case cmux(Pair)
+        case direct(PairState)
+
+        var canClose: Bool {
+            switch self {
+            case .cmux(let pair): pair.members.first?.workspaceId.flatMap(UUID.init(uuidString:)) != nil
+            case .direct: true
+            }
+        }
+
+        var title: String {
+            switch self {
+            case .cmux(let pair):
+                return pair.name.isEmpty ? pair.id : "\(pair.name)（\(pair.members.first?.workspaceRef ?? pair.id)）"
+            case .direct(let pair): return pair.name
+            }
+        }
+
+        var consequence: String {
+            switch self {
+            case .cmux: "このワークスペースのすべての端末を閉じます。そこで動いている Claude や Codex も終了します。"
+            case .direct: "この組の Claude と Codex の接続を終了します。組は一覧に残り、後から開き直せます。"
+            }
+        }
+    }
+
+    @State private var workspaceToClose: WorkspaceToClose?
+    @State private var closingWorkspace = false
+    @State private var closeError: String?
     private struct DirectSendReview: Identifiable {
         let id = UUID()
         let name: String
@@ -81,7 +111,7 @@ struct DashboardView: View {
     @State private var successGlow = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    var body: some View {
+    private var dashboardContent: some View {
         GeometryReader { geometry in
             VStack(alignment: .leading, spacing: 12) {
                 pairList.frame(height: min(28 + CGFloat(max(3, pairs.count + direct.pairs.count)) * 23,
@@ -111,11 +141,32 @@ struct DashboardView: View {
             .padding(.horizontal, 20)
             .padding(.vertical, 14)
         }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            HStack(spacing: 14) {
+                if let closeError {
+                    Text(closeError).foregroundStyle(DashboardTheme.warning)
+                }
+                Spacer()
+                ForEach(Feedback.Kind.allCases, id: \.self) { kind in
+                    Button(kind == .problem ? "問題報告" : "要望") {
+                        feedbackKind = kind
+                        showingFeedback = true
+                    }.buttonStyle(.borderless)
+                }
+            }
+            .font(.caption)
+            .padding(.horizontal, 20)
+            .padding(.bottom, 7)
+        }
         .background {
             LinearGradient(colors: [DashboardTheme.terminalHeader, DashboardTheme.canvas],
                            startPoint: .topTrailing, endPoint: .bottomLeading)
                 .ignoresSafeArea()
         }
+    }
+
+    var body: some View {
+        dashboardContent
         .disabled(activeQuestion != nil || activeDirectQuestion != nil)
         .accessibilityHidden(activeQuestion != nil || activeDirectQuestion != nil)
         .overlay {
@@ -227,6 +278,15 @@ struct DashboardView: View {
         .onChange(of: model.sending) { _, sending in
             if !sending { focusComposer() }
         }
+        .alert("「\(workspaceToClose?.title ?? "")」を閉じますか？",
+               isPresented: Binding(get: { workspaceToClose != nil },
+                                    set: { if !$0 { workspaceToClose = nil } }),
+               presenting: workspaceToClose) { target in
+            Button("取消", role: .cancel) {}
+            Button("閉じる", role: .destructive) { Task { await closeWorkspace(target) } }
+        } message: { target in
+            Text(target.consequence)
+        }
         .sheet(isPresented: $showingFeedback) {
             FeedbackForm(kind: feedbackKind)
         }
@@ -281,12 +341,6 @@ struct DashboardView: View {
                     .help("直接の組を作る")
                     .accessibilityLabel("直接の組を作る")
                 Spacer()
-                ForEach(Feedback.Kind.allCases, id: \.self) { kind in
-                    Button(kind == .problem ? "問題報告" : "要望") {
-                        feedbackKind = kind
-                        showingFeedback = true
-                    }.buttonStyle(.borderless)
-                }
             } claude: {
                 Text("Claude")
             } codex: {
@@ -396,6 +450,10 @@ struct DashboardView: View {
                 Spacer()
                 PairManagementMenu(pair: pair) { action in manage(action, pair) }
                     .fixedSize()
+                if pair.capabilities.contains(.manage),
+                   pair.members.contains(where: { $0.connection == .connected || $0.connection == .connecting }) {
+                    closeButton(.direct(pair))
+                }
             }
             HStack(alignment: .top, spacing: 10) {
                 ForEach(pair.members, id: \.target.agent) { member in
@@ -432,11 +490,46 @@ struct DashboardView: View {
         }
     }
 
+    private func closeButton(_ target: WorkspaceToClose) -> some View {
+        Button {
+            closeError = nil
+            workspaceToClose = target
+        } label: {
+            Image(systemName: "xmark").frame(width: 20, height: 20)
+        }
+        .buttonStyle(.borderless)
+        .accessibilityLabel("「\(target.title)」を閉じる")
+        .help(target.canClose ? "ワークスペースを閉じる" : "ワークスペースの識別番号を確認できません")
+        .disabled(!target.canClose || closingWorkspace || model.sending || model.sendingKeys || direct.sending ||
+                  model.composing || direct.composing || answerComposing)
+    }
+
+    @MainActor private func closeWorkspace(_ target: WorkspaceToClose) async {
+        guard !closingWorkspace else { return }
+        closingWorkspace = true
+        defer { closingWorkspace = false }
+        do {
+            switch target {
+            case .cmux(let pair):
+                try await model.closeWorkspace(pair)
+                if pairID == pair.id { selectPair(pairs.first { $0.id != pair.id }) }
+                drafts[pair.id] = nil
+                recordDrafts = recordDrafts.filter { $0.key.pairID != pair.id }
+                recordReview = recordReview.filter { $0.key.pairID != pair.id }
+                chosenOptions[pair.id] = nil
+            case .direct(let pair):
+                try await direct.close(pair.id)
+            }
+        } catch {
+            let reason = (error as? CmuxError)?.description ?? (error as? PairHubError)?.description
+            closeError = "「\(target.title)」を閉じられませんでした。" + (reason ?? "")
+        }
+    }
+
     private func manage(_ action: PairManagementAction, _ pair: PairState) {
         switch action {
         case .rename: directSheet = .rename(pair)
         case .open: direct.run { try await direct.open(pair.id) }
-        case .close: direct.run { try await direct.close(pair.id) }
         case .remove: direct.run { try await direct.remove(pair.id) }
         }
     }
@@ -519,6 +612,7 @@ struct DashboardView: View {
                 Spacer()
                 Button("画面の末尾") { showingScreen = true }
                     .buttonStyle(DashboardButtonStyle(primary: false))
+                closeButton(.cmux(pair))
             }
             if pair.hasRepeatedKind {
                 GeometryReader { geometry in
@@ -579,9 +673,12 @@ struct DashboardView: View {
 
     private var screenPreview: some View {
         VStack(spacing: 4) {
-            Button("会話に戻る") { showingScreen = false }
-                .buttonStyle(DashboardButtonStyle(primary: false))
-                .frame(maxWidth: .infinity, alignment: .trailing)
+            HStack {
+                Spacer()
+                Button("会話に戻る") { showingScreen = false }
+                    .buttonStyle(DashboardButtonStyle(primary: false))
+                if let pair { closeButton(.cmux(pair)) }
+            }
             WorkspacePreview(title: pair?.name, agents: pair?.members ?? [], selection: model.selection,
                              preview: model.preview(for:)) { id in
                 guard !model.sending, !model.composing, let pair,
@@ -600,7 +697,7 @@ struct DashboardView: View {
     }
 
     private func showNextQuestion() {
-        guard openQuestion == nil, model.confirmation == nil, directReview == nil, !direct.composing, !direct.sending, !model.composing,
+        guard workspaceToClose == nil, !closingWorkspace, openQuestion == nil, model.confirmation == nil, directReview == nil, !direct.composing, !direct.sending, !model.composing,
               !answerComposing, !model.sending, !model.sendingKeys else { return }
         guard openDirectQuestion == nil else { return }
         if let next = direct.pending.first(where: { request in

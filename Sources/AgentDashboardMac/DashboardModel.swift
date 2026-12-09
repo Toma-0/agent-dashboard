@@ -231,6 +231,16 @@ final class DashboardModel: ObservableObject {
         return projectMarks[Self.workspaceKey(agent)] ?? ""
     }
 
+    func closeWorkspace(_ pair: Pair) async throws {
+        guard !sending, !sendingKeys, collectionError == nil,
+              let current = Pairs.group(agents).first(where: { $0.id == pair.id }),
+              let id = current.members.first?.workspaceId, id == pair.id else {
+            throw PairHubError.staleTarget
+        }
+        try await Task.detached(priority: .userInitiated) { try Actions.closeWorkspace(id) }.value
+        await refresh()
+    }
+
     func poll(showQuestions: Bool = true) async {
         while !Task.isCancelled {
             await refresh(showQuestions: showQuestions)

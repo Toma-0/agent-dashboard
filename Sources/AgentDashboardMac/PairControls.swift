@@ -56,7 +56,7 @@ struct PairNameSheet: View {
     }
 }
 
-enum PairManagementAction { case open, close, remove, rename }
+enum PairManagementAction { case open, remove, rename }
 
 struct PairManagementMenu: View {
     let pair: PairState
@@ -70,7 +70,6 @@ struct PairManagementMenu: View {
                 let active = pair.members.contains { $0.connection == .connected || $0.connection == .connecting }
                 if active {
                     Button("つなぎ直す…") { confirmation = .open }
-                    Button("接続を閉じる…") { confirmation = .close }
                 } else {
                     Button("開く") { perform(.open) }
                 }
@@ -78,17 +77,13 @@ struct PairManagementMenu: View {
             }
             .alert("「\(pair.name)」\(prompt)", isPresented: Binding(get: { confirmation != nil }, set: { if !$0 { confirmation = nil } }), presenting: confirmation) { action in
                 Button("取消", role: .cancel) {}
-                Button(action == .remove ? "一覧から外す" : action == .open ? "つなぎ直す" : "閉じる", role: .destructive) { perform(action) }
+                Button(action == .remove ? "一覧から外す" : "つなぎ直す", role: .destructive) { perform(action) }
             } message: { _ in Text("組の接続を終了します。会話の記録は残ります。") }
         }
     }
 
     private var prompt: String {
-        switch confirmation {
-        case .remove: "を一覧から外しますか？"
-        case .open: "をつなぎ直しますか？"
-        default: "の接続を閉じますか？"
-        }
+        confirmation == .remove ? "を一覧から外しますか？" : "をつなぎ直しますか？"
     }
 }
 
