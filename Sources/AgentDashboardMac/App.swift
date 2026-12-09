@@ -53,7 +53,7 @@ struct DashboardView: View {
         var consequence: String {
             switch self {
             case .cmux: "このワークスペースのすべての端末を閉じます。そこで動いている Claude や Codex も終了します。"
-            case .direct: "この組の Claude と Codex の接続を終了します。組は一覧に残り、後から開き直せます。"
+            case .direct: "このワークスペースの Claude と Codex の接続を終了します。ワークスペースは一覧に残り、後から開き直せます。"
             }
         }
     }
@@ -359,8 +359,8 @@ struct DashboardView: View {
                 Text("ワークスペース")
                 Button { directSheet = .create } label: { Image(systemName: "plus") }
                     .buttonStyle(.plain)
-                    .help("直接の組を作る")
-                    .accessibilityLabel("直接の組を作る")
+                    .help("ワークスペースを作成する")
+                    .accessibilityLabel("ワークスペースを作成する")
                 Spacer()
             } claude: {
                 Text("Claude")

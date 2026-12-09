@@ -20,8 +20,8 @@ struct PairNameSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text(pair == nil ? "直接の組を作る" : "組の名前を変更").font(.headline)
-            TextField("組の名前", text: $name)
+            Text(pair == nil ? "ワークスペースを作成する" : "ワークスペースの名前を変更").font(.headline)
+            TextField("ワークスペースの名前", text: $name)
             if pair == nil {
                 HStack {
                     Button("フォルダを選ぶ") {
@@ -65,7 +65,7 @@ struct PairManagementMenu: View {
 
     var body: some View {
         if pair.capabilities.contains(.manage) {
-            Menu("組の管理") {
+            Menu("ワークスペース設定") {
                 Button("名前を変更") { perform(.rename) }
                 let active = pair.members.contains { $0.connection == .connected || $0.connection == .connecting }
                 if active {
@@ -78,7 +78,7 @@ struct PairManagementMenu: View {
             .alert("「\(pair.name)」\(prompt)", isPresented: Binding(get: { confirmation != nil }, set: { if !$0 { confirmation = nil } }), presenting: confirmation) { action in
                 Button("取消", role: .cancel) {}
                 Button(action == .remove ? "一覧から外す" : "つなぎ直す", role: .destructive) { perform(action) }
-            } message: { _ in Text("組の接続を終了します。会話の記録は残ります。") }
+            } message: { _ in Text("ワークスペースの接続を終了します。会話の記録は残ります。") }
         }
     }
 

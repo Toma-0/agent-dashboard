@@ -106,7 +106,7 @@ struct ConversationImageSheet: View {
             defer { sendingTo = nil }
             guard model.selectedPairID == selection.pairID else {
                 failed = true
-                feedback = "選択中の組が変わりました"
+                feedback = "選択中のワークスペースが変わりました"
                 return
             }
             let sent = await model.sendImages([selection.image.path], text: message, to: kind)
