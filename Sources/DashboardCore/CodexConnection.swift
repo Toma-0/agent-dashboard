@@ -71,6 +71,9 @@ public final class CodexConnection: AgentConnection, @unchecked Sendable {
     /// 照らし合わせて確かめた作業場所（実体のパス）
     private var threadCwd: String?
     private var currentTurnId: String?
+    /// 今の会話が作業中（activeFlags の無い active）と確かめられたか。許可待ち・待機中・異常・知らない状態では外し、
+    /// 知らせを足さない（252番 必須1・254番 必須）
+    private var turnRunning = false
 
     /// sandbox: "read-only" / "workspace-write"。approvalPolicy: "untrusted" / "on-request" / "never"（160番）
     /// developerInstructions: 会話を始める・続きから開くときに渡す指示文（直接の組の相方への送り方など）
@@ -255,6 +258,25 @@ public final class CodexConnection: AgentConnection, @unchecked Sendable {
         _ = try request("turn/interrupt", ["threadId": threadId, "turnId": turnId]) { _ in }
     }
 
+    /// 作業中の番に知らせを足す（turn/steer。expectedTurnId が今の番と違えば Codex が断るので、終わった番には入らない）。
+    /// 番が増えないことは本物で確かめた（2026-12-09、0.174.0）。答えは待たず、断られても何もしない
+    /// 予約したときの番（turn）と、今の番・待っていないこと・答え待ちの要求が無いことを、書く直前にも確かめる（252番 必須1）
+    public func sendNotice(_ text: String, turn: String) throws {
+        let ok: () -> Bool = { [self] in
+            proc.accepting && threadId != nil && currentTurnId == turn && turnRunning && pending.isEmpty
+        }
+        let thread: String = try proc.queue.sync {
+            guard ok(), let id = self.threadId else { throw ConnectionError.notRunning }
+            return id
+        }
+        _ = try request("turn/steer", ["threadId": thread, "expectedTurnId": turn, "input": [["type": "text", "text": text]]],
+                        failOnTimeout: false, valid: ok) { _ in }
+    }
+
+    public func noticeTurn() -> String? {
+        proc.queue.sync { proc.accepting && threadId != nil && turnRunning && pending.isEmpty ? currentTurnId : nil }
+    }
+
     public func stop() { proc.stop() }
 
     // MARK: - 会話を始めたときの照らし合わせ
@@ -296,13 +318,14 @@ public final class CodexConnection: AgentConnection, @unchecked Sendable {
     /// 呼び出しを送る。返事は done に（queue の列の中で）渡す。期限までに返事が無ければ done に失敗を渡し、
     /// failOnTimeout ならつなぎも止める
     private func request(_ method: String, _ params: [String: Any], failOnTimeout: Bool = true,
+                         valid: @escaping () -> Bool = { true },
                          done: @escaping (Result<[String: Any], ConnectionError>) -> Void) throws -> Int {
         let id: Int = proc.queue.sync {
             nextCallId += 1
             calls[nextCallId] = done
             return nextCallId
         }
-        do { try proc.write(["id": id, "method": method, "params": params]) } catch {
+        do { try proc.write(["id": id, "method": method, "params": params], valid: valid) } catch {
             proc.queue.sync { _ = calls.removeValue(forKey: id) }
             throw error
         }
@@ -408,16 +431,21 @@ public final class CodexConnection: AgentConnection, @unchecked Sendable {
     private func handleNotification(_ method: String, _ params: [String: Any]) {
         switch method {
         case "thread/status/changed":
+            // 今の会話の状態だけ反映する（別の会話の idle で、今の会話が待機中になったとみなさない。248番 必須2）
+            guard isCurrentThread(params) else { break }
             let status = params["status"] as? [String: Any] ?? [:]
+            let flags = status["activeFlags"] as? [String] ?? []
+            turnRunning = status["type"] as? String == "active" && flags.isEmpty
             switch status["type"] as? String {
             case "active":
-                let flags = status["activeFlags"] as? [String] ?? []
                 continuation.yield(.status(flags.isEmpty ? .running : .waiting))
-            case "idle": continuation.yield(.status(.idle))
+            case "idle":
+                continuation.yield(.status(.idle))
             case "systemError": continuation.yield(.status(.unknown))
             default: break
             }
         case "turn/started":
+            guard isCurrentThread(params) else { break }
             currentTurnId = (params["turn"] as? [String: Any])?["id"] as? String
         case "item/completed":
             let item = params["item"] as? [String: Any] ?? [:]
@@ -440,8 +468,10 @@ public final class CodexConnection: AgentConnection, @unchecked Sendable {
                 }
             }
         case "turn/completed":
+            // 今の会話の番の終わりだけ。別の番の終わりで、今の番の ID を消さない（248番 必須2）
+            guard isCurrentThread(params) else { break }
             let turn = params["turn"] as? [String: Any] ?? [:]
-            currentTurnId = nil
+            if currentTurnId == nil || turn["id"] as? String == currentTurnId { currentTurnId = nil }
             continuation.yield(.turnFinished(isError: turn["status"] as? String == "failed"))
         case "serverRequest/resolved":
             // 答え途中なら印だけ付ける（まだ書き始めていなければ書かない。片づけは答えた側で）。それ以外は相手が取り消した

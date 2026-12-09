@@ -84,7 +84,14 @@ public actor DirectSource: ManagedPairSource {
         - 相方に送ったあと、返事を同じ番の中で待ち続けない（sleep で待つなど）。自分の番を終えれば、相方の返事は新しい入力として届く。
         - やっている作業の一言: `bash ~/.claude/cmux/scripts/set-task.sh \(kind.rawValue) "<一言>" [済んだ数/全体]`
         - この2つの台本は、ほかの命令（`; echo` や `&&` など）をつなげずに、単独で実行する。つなげると許可を求める画面が出る。終了コードは道具の結果で分かる。
+        - 「[状況]」で始まる文は、アプリからのお知らせ（例: 相方が待機中になった）。返事も notify.sh も要らない。必要なら作業の進め方に生かす。
         """
+    }
+
+    /// 1人が作業を終えて待機中になったときに、作業中のほかの人へ送る知らせ（ユーザーさんの頼み:
+    /// 「同じワークスペースのうち一つでも待機中になったらそれを他の作業している子たちにも伝える」）
+    public static func idleNotice(of kind: AgentKind) -> String {
+        "[状況] 相方の \(kind == .claude ? "Claude" : "Codex") が待機中になりました（作業を終えて空いています）。返事は要りません。"
     }
 
     public static let pairIdEnvironment = "AGENT_DASHBOARD_PAIR_ID"
@@ -605,6 +612,7 @@ public actor DirectSource: ManagedPairSource {
     /// 知らせを組の様子に入れる。世代が違う（つなぎ直した前の）知らせは捨てる
     private func apply(id: String, kind: AgentKind, generation: Int, event: ConnectionEvent) {
         guard var member = pairs[id]?.members[kind], member.generation == generation else { return }
+        var becameIdle = false
         switch event {
         case .started(let sessionId, let version, _):
             member.conversation = sessionId
@@ -619,6 +627,7 @@ public actor DirectSource: ManagedPairSource {
                 saveWarning = "会話の ID を保存できませんでした（アプリを閉じたあと、今回の会話を再開できないかもしれません）"
             }
         case .status(let status):
+            becameIdle = member.status == .running && status == .idle
             member.status = status
         case .message(let message):
             pairs[id]?.messages.append(PairMessage(source: kind, from: .agent(kind), to: .user, text: message.text,
@@ -650,5 +659,18 @@ public actor DirectSource: ManagedPairSource {
             }
         }
         pairs[id]?.members[kind] = member
+        if becameIdle { noticeIdle(id: id, kind: kind) }
+    }
+
+    /// 作業中 → 待機中に変わった1回につき、そのとき作業中のほかの人にだけ知らせる。
+    /// 待機中の人には送らない（新しい番を始めてしまい、知らせが行き来するため）。届けられなければ捨てる（送り直さない）
+    private func noticeIdle(id: String, kind: AgentKind) {
+        guard let runtime = pairs[id], !runtime.closed else { return }
+        let text = Self.idleNotice(of: kind)
+        for (other, member) in runtime.members where other != kind && member.status == .running && member.pending.isEmpty {
+            // 受け手の番は、予約するこの時点で控える。送るまでに番が変わったら捨てる（252番 必須1）
+            guard let connection = member.connection, let turn = connection.noticeTurn() else { continue }
+            Task.detached(priority: .utility) { try? connection.sendNotice(text, turn: turn) }
+        }
     }
 }

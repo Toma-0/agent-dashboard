@@ -21,6 +21,12 @@ public protocol AgentConnection: AnyObject {
     /// 「実行してよいか」に答える
     func decide(requestId: String, generation: Int, allow: Bool) throws
     func interrupt() throws
+    /// 作業中の番に、状況の知らせ（例: 相方が待機中になった）を足す。番を増やさず、状態（作業中）も履歴も変えない。
+    /// 作業中の番が無いときは notRunning で、何も送らない（知らせは捨ててよいもの。送り直さない）
+    /// 受け手の番は、知らせを予約したときに noticeTurn() で控え、書く直前にも同じ番か確かめる（252番 必須1）
+    func sendNotice(_ text: String, turn: String) throws
+    /// 知らせを足せる今の番の印。作業中で、答え待ちの要求が無いときだけ返す
+    func noticeTurn() -> String?
     func stop()
 }
 
@@ -29,6 +35,16 @@ extension AgentConnection {
     public func send(_ text: String, images: [URL]) throws {
         guard images.isEmpty else { throw ConnectionError.unreadableImage }
         try send(text)
+    }
+
+    /// 知らせを番の途中に足せないつなぎの既定: 送らない
+    public func sendNotice(_ text: String, turn: String) throws { throw ConnectionError.notRunning }
+    public func noticeTurn() -> String? { nil }
+
+    /// 今の番に知らせを足す（印を控えてすぐ送るとき）
+    public func sendNotice(_ text: String) throws {
+        guard let turn = noticeTurn() else { throw ConnectionError.notRunning }
+        try sendNotice(text, turn: turn)
     }
 
     /// 受け付けの返事が無いつなぎの既定。書けたら受け付けたとみなす（Claude は stream-json に受け付けの返事が無い）

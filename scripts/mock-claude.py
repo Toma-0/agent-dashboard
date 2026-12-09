@@ -82,6 +82,26 @@ elif sc == "burst":
         (emit_split if i % 10 == 0 else emit)(text(f"あいう漢字-{i}"))
     th.join(); result()
     readline()
+elif sc == "notice":
+    # 状況の知らせ: 1つ目を受けたあと、答えの終わりの前に届いた2つ目の行を、同じ番の中で発言にする
+    readline(); init()
+    m = readline()
+    emit(text("notice:" + (m["message"]["content"] if m else "none"))); result()
+    readline()
+elif sc == "notice-question":
+    # 質問待ちのあいだに知らせが書かれないこと: 許可の確認を出し、次に届いた行の種類を発言にする（248番 必須1）
+    readline(); init()
+    request("q1", "Bash", {"command": "ls", "description": "d"})
+    m = readline()
+    emit(text("next=" + (m.get("type", "?") if m else "none"))); result()
+    readline()
+elif sc == "notice-stale":
+    # 予約した番が終わって次の番が始まったら、前の番あての知らせは書かれないこと（252番 必須1）
+    readline(); init(); result()
+    readline()
+    m = readline()
+    emit(text("next=" + (m["message"]["content"] if m and m.get("type") == "user" else (m or {}).get("type", "none")))); result()
+    readline()
 elif sc == "ratelimit":
     # 使用量の知らせ: 本物の形（unifiedWindows に 0〜1）と、前の形（utilization を直接）
     readline(); init()

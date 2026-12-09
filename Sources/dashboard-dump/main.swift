@@ -120,6 +120,51 @@ if let index = CommandLine.arguments.firstIndex(of: "--claude-mock-probe"), inde
         await stopAndWait(c, log, "burst")
     } catch { check(false, "burst: \(error)") }
 
+    print("== notice: 状況の知らせは、作業中の番にだけ足す。同じ番の中で読まれ、作業中の知らせ・答えの終わりは1回のまま")
+    do {
+        let (c, log) = make("notice")
+        try c.start(folder: folder, resume: nil)
+        expectThrow("番が無いときの知らせ", .notRunning) { try c.sendNotice("[状況] 早すぎる") }
+        try c.send("go")
+        try c.sendNotice("[状況] テスト")
+        check(await log.wait(from: 0, timeout: 15, isTurnEnd) != nil, "答えの終わりが来た")
+        check(log.texts(from: 0) == ["notice:[状況] テスト"], "知らせは同じ番の中で読まれた（2つ目の行は「番が無いとき」の知らせではない）")
+        check(log.names(from: 0).filter { $0 == "status(running)" }.count == 1, "作業中の知らせは1回（知らせは作業中にしない）")
+        check(log.names(from: 0).filter { $0.hasPrefix("turnFinished") }.count == 1, "答えの終わりは1回")
+        expectThrow("番が終わったあとの知らせ", .notRunning) { try c.sendNotice("[状況] 遅すぎる") }
+        await stopAndWait(c, log, "notice")
+    } catch { check(false, "notice: \(error)") }
+
+    print("== notice-question: 質問・許可の答え待ちのあいだは、知らせを書かない（248番 必須1）")
+    do {
+        let (c, log) = make("notice-question")
+        try c.start(folder: folder, resume: nil)
+        try c.send("go")
+        if case .request(let r)? = await log.wait(from: 0, timeout: 10, isRequest) {
+            expectThrow("答え待ちのあいだの知らせ", .notRunning) { try c.sendNotice("[状況] 質問中") }
+            try c.decide(requestId: r.id, generation: r.generation, allow: false)
+        } else { check(false, "確認が来なかった") }
+        check(await log.wait(from: 0, timeout: 15, isTurnEnd) != nil, "答えの終わりが来た")
+        check(log.texts(from: 0) == ["next=control_response"], "相手に届いた次の行は答え（知らせは書いていない）")
+        await stopAndWait(c, log, "notice-question")
+    } catch { check(false, "notice-question: \(error)") }
+
+    print("== notice-stale: 予約した番が終わり次の番が始まったら、前の番あての知らせは書かない（252番 必須1）")
+    do {
+        let (c, log) = make("notice-stale")
+        try c.start(folder: folder, resume: nil)
+        try c.send("A")
+        let turnA = c.noticeTurn()
+        check(turnA != nil, "番 A の印を控えた")
+        check(await log.wait(from: 0, timeout: 15, isTurnEnd) != nil, "番 A の終わりが来た")
+        try c.send("B")
+        if let turnA { expectThrow("番 B が始まったあとの、番 A あての知らせ", .notRunning) { try c.sendNotice("[状況] 古い", turn: turnA) } }
+        try c.sendNotice("[状況] 新しい")
+        try? await Task.sleep(for: .milliseconds(500))
+        check(log.texts(from: 0) == ["next=[状況] 新しい"], "相手に届いた次の行は、番 B あての知らせ（\(log.texts(from: 0))）")
+        await stopAndWait(c, log, "notice-stale")
+    } catch { check(false, "notice-stale: \(error)") }
+
     print("== ratelimit: 使用量の知らせ。unifiedWindows の 0〜1 を % にする。無い形は utilization のまま")
     do {
         let (c, log) = make("ratelimit")
@@ -804,6 +849,23 @@ if CommandLine.arguments.contains("--hub-mock-probe"), let index = CommandLine.a
         check(await relayed(hub2, pairId).contains { $0.from == .unknown && $0.text == "[相方から] while-running" },
               "送り主が分からないと [相方から]・unknown")
 
+        // 待機中の知らせ: Claude が作業中 → 待機中になったら、作業中の Codex にだけ1回知らせる。待機中の相手には送らない
+        let notice = DirectSource.idleNotice(of: .claude)
+        func steerCount() async -> Int { await codexCount(hub2, pairId, "steer:" + notice) }
+        let steer0 = await steerCount()
+        try await hub2.send("slow", to: await member(hub2, .codex)!.target)
+        check(await until(5) { await member(hub2, .codex)?.status == .running }, "知らせ: Codex が作業中")
+        try await hub2.send("notice-ping", to: await member(hub2, .claude)!.target)
+        check(await until(10) { await steerCount() == steer0 + 1 }, "Claude が待機中になり、作業中の Codex に知らせが1回届いた")
+        check(await until(10) { await member(hub2, .codex)?.status == .idle }, "知らせ: Codex の作業が終わった")
+        try await hub2.send("notice-ping2", to: await member(hub2, .claude)!.target)
+        try? await Task.sleep(for: .seconds(2))
+        let steerAfter = await steerCount()
+        let codexAfter = await member(hub2, .codex)?.status
+        check(steerAfter == steer0 + 1 && codexAfter == .idle, "2人とも待機中のときは知らせない（Codex は番を始めていない）")
+        let noticeInHistory = await hub2.history(pairId: pairId).contains { $0.text.hasPrefix("[状況]") }
+        check(!noticeInHistory, "知らせの文そのものは履歴に入れない")
+
         // 4: 同じ宛先の2件は、古い順に1件ずつ（同じ秒は作った時刻の順）
         pongs0 = await codexCount(hub2, pairId, "pong")
         let before4 = await relayed(hub2, pairId).count
@@ -1480,6 +1542,90 @@ if let index = CommandLine.arguments.firstIndex(of: "--codex-mock-probe"), index
         catch { check(true, "起動は失敗した（\(error)、\(String(format: "%.0f", Date().timeIntervalSince(begin)))秒）") }
         check(await log.wait(from: 0, timeout: 20, isEnded) != nil, "終わりの知らせが来た")
     } catch { check(false, "no-handshake: \(error)") }
+
+    print("== steer: 状況の知らせは、作業中の番にだけ turn/steer で足す（今の番の ID を添える）。番は増えない")
+    do {
+        let (c, log, folder) = make("steer")
+        try c.start(folder: folder, resume: nil)
+        expectThrow("番が無いときの知らせ", .notRunning) { try c.sendNotice("[状況] 早すぎる") }
+        try c.send("go")
+        // 番の ID は turn/start の返事で決まるので、決まるまで試す
+        var delivered = false
+        let end = Date().addingTimeInterval(5)
+        while !delivered, Date() < end {
+            do { try c.sendNotice("[状況] テスト"); delivered = true } catch { try? await Task.sleep(for: .milliseconds(50)) }
+        }
+        check(delivered, "番の ID が決まったら送れた")
+        check(await log.wait(from: 0, timeout: 15, isTurnEnd) != nil, "答えの終わりが来た")
+        check(log.texts(from: 0) == ["steer:[状況] テスト expected=U1"], "turn/steer に今の番の ID（U1）を添えた")
+        // 作業中は、送る前の1回と、ふりの Codex が番を始めたときの status("active") の1回で、ふだんの番と同じ2回（知らせでは増えない）
+        check(runningCount(log) == 2 && log.names(from: 0).filter { $0.hasPrefix("turnFinished") }.count == 1,
+              "作業中はふだんの番と同じ2回、答えの終わりは1回（\(runningCount(log)) 回）")
+        expectThrow("番が終わったあとの知らせ", .notRunning) { try c.sendNotice("[状況] 遅すぎる") }
+    } catch { check(false, "steer: \(error)") }
+
+    print("== notice-stale: 予約した番 U1 が終わり U2 が始まったあと、同じ番で許可待ちになったあとは、知らせを書かない（252番 必須1）")
+    do {
+        let (c, log, folder) = make("notice-stale")
+        try c.start(folder: folder, resume: nil)
+        try c.send("A")
+        var turnA: String?
+        let end = Date().addingTimeInterval(5)
+        while turnA == nil, Date() < end { turnA = c.noticeTurn(); if turnA == nil { try? await Task.sleep(for: .milliseconds(20)) } }
+        check(turnA == "U1", "番 U1 の印を控えた（\(turnA ?? "nil")）")
+        check(await log.wait(from: 0, timeout: 15, isTurnEnd) != nil, "番 U1 の終わりが来た")
+        let markB = log.count
+        try c.send("B")
+        var turnB: String?
+        let end2 = Date().addingTimeInterval(5)
+        while turnB == nil, Date() < end2 { turnB = c.noticeTurn(); if turnB == nil { try? await Task.sleep(for: .milliseconds(20)) } }
+        check(turnB == "U2", "番 U2 が始まった（\(turnB ?? "nil")）")
+        if let turnA { expectThrow("U2 が始まったあとの、U1 あての知らせ", .notRunning) { try c.sendNotice("[状況] 古い", turn: turnA) } }
+        if case .request(let r)? = await log.wait(from: 0, timeout: 10, isRequest) {
+            try? await Task.sleep(for: .milliseconds(200))
+            check(c.noticeTurn() == nil, "許可待ちのあいだは印を返さない")
+            expectThrow("許可待ちのあいだの、U2 あての知らせ", .notRunning) { try c.sendNotice("[状況] 待ち中", turn: "U2") }
+            try c.decide(requestId: r.id, generation: r.generation, allow: false)
+        } else { check(false, "許可の確認が来なかった") }
+        check(await log.wait(from: markB, timeout: 15, isTurnEnd) != nil, "番 U2 の終わりが来た")
+        check(log.texts(from: 0) == ["first=none second=response"], "相手に届いたのは許可への答えだけ（\(log.texts(from: 0))）")
+    } catch { check(false, "notice-stale: \(error)") }
+
+    for scenario in ["notice-after-idle", "notice-after-error"] {
+        print("== \(scenario): 番 U1 の印を控えたあと、同じ会話の idle・systemError が先に来たら、番の終わりの前でも知らせを書かない（254番 必須）")
+        do {
+            let (c, log, folder) = make(scenario)
+            try c.start(folder: folder, resume: nil)
+            try c.send("go")
+            var turn: String?
+            let end = Date().addingTimeInterval(5)
+            while turn == nil, Date() < end { turn = c.noticeTurn(); if turn == nil { try? await Task.sleep(for: .milliseconds(20)) } }
+            check(turn == "U1", "番 U1 の印を控えた（\(turn ?? "nil")）")
+            let changed = await log.wait(from: 0, timeout: 5) { e in
+                if case .status(let s) = e { return s == .idle || s == .unknown }; return false
+            }
+            check(changed != nil, "idle・systemError を受け取った")
+            check(c.noticeTurn() == nil, "そのあとは印を返さない")
+            if let turn { expectThrow("控えた U1 あての知らせ", .notRunning) { try c.sendNotice("[状況] 遅い", turn: turn) } }
+            check(await log.wait(from: 0, timeout: 15, isTurnEnd) != nil, "番の終わりが来た")
+            check(log.texts(from: 0) == ["got=none"], "相手には何も届いていない（\(log.texts(from: 0))）")
+        } catch { check(false, "\(scenario): \(error)") }
+    }
+
+    print("== other-thread-status: 別の会話の idle・番の始まり・終わりで、今の会話の状態と番の ID を変えない（248番 必須2）")
+    do {
+        let (c, log, folder) = make("other-thread-status")
+        try c.start(folder: folder, resume: nil)
+        try c.send("go")
+        try? await Task.sleep(for: .milliseconds(500))
+        check(!log.names(from: 0).contains("status(idle)"), "別の会話の idle では待機中にしない")
+        check(!log.names(from: 0).contains { $0.hasPrefix("turnFinished") }, "別の会話の番の終わりでは答えの終わりにしない")
+        do { try c.sendNotice("[状況] x"); check(true, "今の番の ID は残っている（知らせを送れた）") }
+        catch { check(false, "今の番の ID が消えた（\(error)）") }
+        check(await log.wait(from: 0, timeout: 15, isTurnEnd) != nil, "今の会話の答えの終わりが来た")
+        check(log.texts(from: 0) == ["steer-expected=U1"], "知らせは今の番（U1）に送った（\(log.texts(from: 0))）")
+        check(log.names(from: 0).filter { $0 == "status(idle)" }.count == 1, "待機中は、今の会話の idle の1回だけ")
+    } catch { check(false, "other-thread-status: \(error)") }
 
     print("== instructions: 起動時の指示文（developerInstructions）を、始めるときも続きから開くときも渡す。無ければ渡さない")
     let claudeRule = DirectSource.partnerInstructions(for: .claude), codexRule = DirectSource.partnerInstructions(for: .codex)

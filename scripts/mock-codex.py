@@ -240,8 +240,15 @@ elif sc == "pair":
             r = read(60)
             message("decision=" + (decision(r) if r else "none"))
         elif "slow" in text:
-            # 3秒作業中のまま（取り次ぎが、作業中には送らないことを試す。190番）
-            time.sleep(3)
+            # 3秒作業中のまま（取り次ぎが、作業中には送らないことを試す。190番）。
+            # そのあいだに状況の知らせ（turn/steer）が来たら、受け付けて発言にする（待機中の知らせの試し）
+            end = time.time() + 3
+            while time.time() < end:
+                r = read(max(0.05, end - time.time()))
+                if r is None: sys.exit(0)
+                if r.get("method") == "turn/steer":
+                    reply(r, {"turnId": "U1"})
+                    message("steer:" + r["params"]["input"][0]["text"])
             message("slow-done")
         else:
             message("pong")
@@ -282,6 +289,54 @@ elif sc == "turn-bare-busy":
     emit({"id": m["id"]})
     time.sleep(1.5)
     message("late"); turn_done(); status("idle")
+    read(30)
+elif sc == "notice-stale":
+    # 予約した番（U1）が終わって次の番（U2）が始まったあと、また同じ番で許可待ちになったあとは、知らせを書かないこと（252番 必須1）
+    handshake(); turn_start(); read(1); turn_done(); status("idle")
+    m = read(30)
+    reply(m, {"turn": {"id": "U2"}})
+    note("turn/started", {"threadId": "T1", "turn": {"id": "U2"}})
+    status("active")
+    r = read(3)
+    first = "none" if r == {} else (r.get("method") or "?")
+    approval(7, turnId="U2")
+    status("active", ["waitingOnApproval"])
+    r = read(10)
+    second = "none" if r == {} else (r.get("method") or ("response" if "result" in r else "?"))
+    status("active")
+    message(f"first={first} second={second}")
+    note("turn/completed", {"threadId": "T1", "turn": {"id": "U2", "status": "completed"}}); status("idle")
+    read(30)
+elif sc in ("notice-after-idle", "notice-after-error"):
+    # 同じ会話の idle・systemError を受けたあと、turn/completed の前でも、知らせを書かないこと（254番 必須）
+    handshake(); turn_start()
+    read(1)
+    status("idle" if sc == "notice-after-idle" else "systemError")
+    r = read(3)
+    message("got=" + ("none" if r == {} else (r.get("method") or "?")))
+    turn_done()
+    read(30)
+elif sc == "other-thread-status":
+    # 別の会話の idle・番の終わりで、今の会話の状態と番の ID を変えないこと（248番 必須2）
+    handshake(); turn_start()
+    note("thread/status/changed", {"threadId": "T2", "status": {"type": "idle"}})
+    note("turn/completed", {"threadId": "T2", "turn": {"id": "U9", "status": "completed"}})
+    note("turn/started", {"threadId": "T2", "turn": {"id": "U9"}})
+    r = read(5)
+    if r and r.get("method") == "turn/steer":
+        reply(r, {"turnId": "U1"})
+        message(f"steer-expected={r['params'].get('expectedTurnId')}")
+    turn_done(); status("idle")
+    read(30)
+elif sc == "steer":
+    # 状況の知らせ: 作業中の番に turn/steer が来たら、今の番の ID と照らし合わせて受け付け、発言にする
+    handshake(); turn_start()
+    r = read(30)
+    if r and r.get("method") == "turn/steer":
+        p = r["params"]
+        reply(r, {"turnId": "U1"})
+        message(f"steer:{p['input'][0]['text']} expected={p.get('expectedTurnId')}")
+    turn_done(); status("idle")
     read(30)
 elif sc == "instructions":
     handshake()

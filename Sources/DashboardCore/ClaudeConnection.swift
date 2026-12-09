@@ -40,6 +40,10 @@ public final class ClaudeConnection: AgentConnection, @unchecked Sendable {
 
     // ここから下は proc.queue の列の中でだけ触る
     private var started = false
+    /// 送ってから答えの終わり（result）までの間か（状況の知らせを、作業中の番にだけ足すため）
+    private var turnActive = false
+    /// 送るたびに増える番の通し番号（知らせを予約した番と、書く直前の番を照らし合わせる。248番 必須1）
+    private var turnSeq = 0
     private var pending: [String: Pending] = [:]
     private var seenRequestIds: Set<String> = []
 
@@ -78,8 +82,24 @@ public final class ClaudeConnection: AgentConnection, @unchecked Sendable {
             guard proc.accepting else { throw ConnectionError.notRunning }
             // 書く前に流す（相手がすぐ答えても、running が idle の後に来ないように）
             continuation.yield(.status(.running))
+            turnActive = true
+            turnSeq += 1
         }
         try proc.write(["type": "user", "message": ["role": "user", "content": text], "parent_tool_use_id": NSNull()])
+    }
+
+    /// 作業中の番に知らせを足す。番の途中に書いた user の行は、その番の中で読まれ、答えの終わりは1回のままだった
+    /// （2026-12-09、2.1.339・haiku で本物を確かめた）。答えの終わりと行き違うと、新しい番になることがある
+    /// 答え待ちの要求（質問・許可）があるときは書かない。書く直前にも、同じ番で・要求が無いままかを確かめ、変わっていたら捨てる（248番 必須1）
+    public func sendNotice(_ text: String, turn: String) throws {
+        let ok: () -> Bool = { [self] in proc.accepting && turnActive && pending.isEmpty && String(turnSeq) == turn }
+        guard proc.queue.sync(execute: ok) else { throw ConnectionError.notRunning }
+        try proc.write(["type": "user", "message": ["role": "user", "content": text], "parent_tool_use_id": NSNull()],
+                       valid: ok)
+    }
+
+    public func noticeTurn() -> String? {
+        proc.queue.sync { proc.accepting && turnActive && pending.isEmpty ? String(turnSeq) : nil }
     }
 
     /// 文と画像を送る。content を「文の塊・画像の塊（base64）」の並びにする（195番。本物の haiku で png を確かめた）
@@ -93,6 +113,8 @@ public final class ClaudeConnection: AgentConnection, @unchecked Sendable {
         try proc.queue.sync {
             guard proc.accepting else { throw ConnectionError.notRunning }
             continuation.yield(.status(.running))
+            turnActive = true
+            turnSeq += 1
         }
         try proc.write(["type": "user", "message": ["role": "user", "content": content], "parent_tool_use_id": NSNull()])
     }
@@ -208,6 +230,7 @@ public final class ClaudeConnection: AgentConnection, @unchecked Sendable {
                                                           contextPercent: nil)))
             }
         case "result":
+            turnActive = false
             continuation.yield(.turnFinished(isError: json["is_error"] as? Bool ?? false))
             continuation.yield(.status(pending.isEmpty ? .idle : .waiting))
         default:
