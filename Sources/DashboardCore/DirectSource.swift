@@ -632,7 +632,7 @@ public actor DirectSource: ManagedPairSource {
             member.pendingDates[requestId] = nil
         case .usage(let usage):
             if let percent = usage.contextPercent { member.contextPercent = percent }
-            // Claude の utilization の単位（0〜1 か %）はまだ確かめていない。届いた値のまま入れる
+            // 使用率は % で届く（Claude は ClaudeConnection で unifiedWindows の 0〜1 を 100 倍、Codex は usedPercent）
             switch usage.window {
             case "five_hour": member.fiveHour = usage.utilization ?? member.fiveHour
             case "seven_day": member.sevenDay = usage.utilization ?? member.sevenDay

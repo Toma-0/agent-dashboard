@@ -120,6 +120,21 @@ if let index = CommandLine.arguments.firstIndex(of: "--claude-mock-probe"), inde
         await stopAndWait(c, log, "burst")
     } catch { check(false, "burst: \(error)") }
 
+    print("== ratelimit: 使用量の知らせ。unifiedWindows の 0〜1 を % にする。無い形は utilization のまま")
+    do {
+        let (c, log) = make("ratelimit")
+        try c.start(folder: folder, resume: nil)
+        try c.send("go")
+        check(await log.wait(from: 0, timeout: 15, isTurnEnd) != nil, "答えの終わりが来た")
+        let u = log.all.compactMap { if case .usage(let u) = $0 { return u } else { return nil } }
+        func near(_ a: Double?, _ b: Double) -> Bool { a.map { abs($0 - b) < 0.001 } ?? false }
+        check(u.count == 3, "窓2つ＋前の形1つ（\(u.count) 件）")
+        check(u.contains { $0.window == "five_hour" && near($0.utilization, 14) && $0.status == "allowed" }, "5時間: 0.14 → 14%")
+        check(u.contains { $0.window == "seven_day" && near($0.utilization, 31) }, "7日: 0.31 → 31%")
+        check(u.contains { $0.window == "seven_day" && near($0.utilization, 80) && $0.status == "allowed_warning" }, "前の形は utilization のまま")
+        await stopAndWait(c, log, "ratelimit")
+    } catch { check(false, "ratelimit: \(error)") }
+
     print("== result-then-exit: 最後の発言と答えの終わりを出して、すぐ終わる")
     do {
         let (c, log) = make("result-then-exit")

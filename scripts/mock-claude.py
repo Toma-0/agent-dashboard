@@ -82,6 +82,14 @@ elif sc == "burst":
         (emit_split if i % 10 == 0 else emit)(text(f"あいう漢字-{i}"))
     th.join(); result()
     readline()
+elif sc == "ratelimit":
+    # 使用量の知らせ: 本物の形（unifiedWindows に 0〜1）と、前の形（utilization を直接）
+    readline(); init()
+    emit({"type": "rate_limit_event", "rate_limit_info": {"status": "allowed", "rateLimitType": "five_hour",
+          "unifiedWindows": {"five_hour": {"utilization": 0.14, "status": "allowed"}, "seven_day": {"utilization": 0.31, "status": "allowed"}}}})
+    emit({"type": "rate_limit_event", "rate_limit_info": {"status": "allowed_warning", "rateLimitType": "seven_day", "utilization": 80}})
+    emit(text("ok")); result()
+    readline()
 elif sc == "result-then-exit":
     readline(); init(); emit(text("最後の発言")); result()
     sys.exit(0)
