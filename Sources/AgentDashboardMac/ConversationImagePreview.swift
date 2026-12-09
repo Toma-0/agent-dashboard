@@ -49,7 +49,8 @@ struct ConversationImageSheet: View {
     @ObservedObject var model: DirectModel
     @Environment(\.dismiss) private var dismiss
     @State private var message = ""
-    @State private var sendingTo: AgentKind?
+    /// 送っている相手の名前（役で送る。#27）
+    @State private var sendingTo: String?
     @State private var feedback: String?
     @State private var failed = false
 
@@ -76,14 +77,19 @@ struct ConversationImageSheet: View {
                 .textFieldStyle(.roundedBorder)
                 .disabled(sendingTo != nil)
             HStack {
-                ForEach([AgentKind.claude, .codex], id: \.self) { kind in
-                    Button("この画像を \(kindName(kind)) に渡す") { send(to: kind) }
-                        .buttonStyle(DashboardButtonStyle(primary: true))
-                        .disabled(!canSend(to: kind))
+                // 組の人ごと（役 a・b の順）。同じ種類が2人なら「Claude（a）」のように出す
+                if let pair = model.selectedPair, pair.id == selection.pairID {
+                    ForEach(pair.members, id: \.target) { member in
+                        let role = member.target.role ?? ""
+                        let name = pair.displayName(member.target)
+                        Button("この画像を \(name) に渡す") { send(to: role, name: name) }
+                            .buttonStyle(DashboardButtonStyle(primary: true))
+                            .disabled(!canSend(to: role))
+                    }
                 }
             }
             if let sendingTo {
-                Text("\(kindName(sendingTo)) に送信中…").font(.caption)
+                Text("\(sendingTo) に送信中…").font(.caption)
             } else if let feedback {
                 Label(feedback, systemImage: failed ? "exclamationmark.circle" : "checkmark.circle")
                     .font(.caption).foregroundStyle(failed ? DashboardTheme.warning : DashboardTheme.mint)
@@ -94,14 +100,14 @@ struct ConversationImageSheet: View {
         .background(DashboardTheme.paper)
     }
 
-    private func canSend(to kind: AgentKind) -> Bool {
-        guard model.selectedPairID == selection.pairID, let member = model.member(kind) else { return false }
+    private func canSend(to role: String) -> Bool {
+        guard model.selectedPairID == selection.pairID, !role.isEmpty, let member = model.member(role) else { return false }
         return sendingTo == nil && !model.sending && member.connection == .connected && member.pending.isEmpty
     }
 
-    private func send(to kind: AgentKind) {
-        guard canSend(to: kind) else { return }
-        sendingTo = kind
+    private func send(to role: String, name: String) {
+        guard canSend(to: role) else { return }
+        sendingTo = name
         Task { @MainActor in
             defer { sendingTo = nil }
             guard model.selectedPairID == selection.pairID else {
@@ -109,10 +115,10 @@ struct ConversationImageSheet: View {
                 feedback = "選択中のワークスペースが変わりました"
                 return
             }
-            let sent = await model.sendImages([selection.image.path], text: message, to: kind)
+            let sent = await model.sendImages([selection.image.path], text: message, to: role)
             failed = !sent
             if sent {
-                feedback = "\(kindName(kind)) に画像を渡しました"
+                feedback = "\(name) に画像を渡しました"
             } else if model.failed, let reason = model.feedback {
                 feedback = reason
             } else {

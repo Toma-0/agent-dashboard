@@ -40,6 +40,15 @@ public struct PairMessage: Equatable, Sendable {
     public let date: Date?
     /// 画像（195番。直接の組だけ。cmux の履歴は空）
     public var images: [PairImage] = []
+    /// 直接の組の役の名前 a・b（#27。同じ種類が2人いても見分けるため）。cmux の履歴と、送り主が分からないときは nil
+    public var fromRole: String? = nil
+    public var toRole: String? = nil
+
+    /// この人（宛先）にかかわる会話か。役の名前があれば役で、無ければ種類で見る（#27）
+    public func involves(_ target: TargetKey) -> Bool {
+        if let role = target.role, fromRole != nil || toRole != nil { return fromRole == role || toRole == role }
+        return source == target.agent || from == .agent(target.agent) || to == .agent(target.agent)
+    }
 }
 
 /// 会話の中の画像

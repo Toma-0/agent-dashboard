@@ -1412,6 +1412,14 @@ if CommandLine.arguments.contains("--hub-mock-probe"), let index = CommandLine.a
             check(await until(10) { ((try? await same.readScreen(b, lines: 50)) ?? []).contains("› [Claude（a） から] same-kind") },
                   "a から b に役の名前で取り次ぎ、頭に [Claude（a） から] が付いた")
         } else { check(false, "b が見つからない") }
+        // 履歴にも役の名前が残り、役で見分けられる（#27。画面の人ごとの履歴・画像はこれで絞り込む）
+        // 履歴は、画面の行より後（受け付けを待ってから）に入るので、入るまで待つ
+        _ = await until(10) { await same.history(pairId: pair7).contains { $0.text.hasSuffix("same-kind") } }
+        let relayed7 = await same.history(pairId: pair7).first { $0.text.hasSuffix("same-kind") }
+        let targets7 = (await state7()?.members ?? []).map(\.target)
+        check(relayed7?.fromRole == "a" && relayed7?.toRole == "b"
+              && targets7.map { relayed7?.involves($0) == true } == [true, true],
+              "取り次ぎの履歴は from a・to b で、a と b のどちらの人の会話にも入る（\(relayed7?.fromRole ?? "-")→\(relayed7?.toRole ?? "-")）")
         check(await until(10) {
             FileManager.default.fileExists(atPath: outbox7.appendingPathComponent("failed/\(now7)-ambiguous.json").path)
         }, "種類の名前（claude）の宛先は、同じ種類が2人だと送らずに failed/ に移す")
@@ -1421,6 +1429,21 @@ if CommandLine.arguments.contains("--hub-mock-probe"), let index = CommandLine.a
         }, "会話の ID は役（b）のところに保存された")
         try? await same.removePair(pair7)
     } catch { check(false, "同じ種類の2人: \(error)") }
+    print("== 直接の組: 作るときに組み合わせを選ぶ（#27）")
+    do {
+        check(PairCombination.allCases.map { "\($0.a.rawValue)+\($0.b.rawValue)" } == ["claude+codex", "claude+claude", "codex+codex"],
+              "組み合わせは Claude＋Codex・Claude＋Claude・Codex＋Codex の3つ")
+        let storeURL8 = base.appendingPathComponent("store8/direct-pairs.json")
+        let hub8 = PairHub(sources: [DirectSource(store: PairStore(url: storeURL8), factory: factory,
+                                                  workRoot: base.appendingPathComponent("work8"))])
+        let pair8 = try await hub8.createDirectPair(name: "Codex 2人", folder: folder, combination: .codexCodex)
+        let members8 = await hub8.snapshot().pairs.first { $0.id == pair8 }?.members ?? []
+        check(members8.map(\.target.role) == ["a", "b"] && members8.map(\.target.agent) == [.codex, .codex],
+              "窓口から Codex＋Codex を作れた（\(members8.map { "\($0.target.role ?? "-"):\($0.target.agent.rawValue)" })）")
+        check((try? PairStore(url: storeURL8).load())?.first?.members?.map(\.kind) == ["codex", "codex"],
+              "保存も役ごとの種類（codex・codex）")
+        try? await hub8.removeDirectPair(pair8)
+    } catch { check(false, "組み合わせを選ぶ: \(error)") }
     // 後片づけ: この試しが起動したふりの子が残っていないか（親がこの試しのものだけ。210番）
     let gone = await until(25) {
         let p = Process()

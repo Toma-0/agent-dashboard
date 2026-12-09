@@ -227,9 +227,27 @@ public protocol TerminalPairSource: ScreenPairSource {
     func sendKey(_ key: String, to target: TargetKey, replyTo: RequestKey?, check: SendCheck?) async throws
 }
 
+/// 直接の組の組み合わせ（#27。Gemini は外した: #24 のコメント 2026-12-09）
+public enum PairCombination: String, CaseIterable, Sendable {
+    case claudeCodex, claudeClaude, codexCodex
+
+    /// 役 a の種類
+    public var a: AgentKind { self == .codexCodex ? .codex : .claude }
+    /// 役 b の種類
+    public var b: AgentKind { self == .claudeClaude ? .claude : .codex }
+    /// 画面に出す名前
+    public var label: String {
+        switch self {
+        case .claudeCodex: return "Claude ＋ Codex"
+        case .claudeClaude: return "Claude ＋ Claude"
+        case .codexCodex: return "Codex ＋ Codex"
+        }
+    }
+}
+
 /// 直接の組を管理できる持ち主
 public protocol ManagedPairSource: PairSource {
-    func createPair(name: String, folder: URL) async throws -> String
+    func createPair(name: String, folder: URL, a: AgentKind, b: AgentKind) async throws -> String
     func openPair(_ pairId: String) async throws
     func closePair(_ pairId: String) async throws
     func removePair(_ pairId: String) async throws
@@ -311,8 +329,9 @@ public actor PairHub {
 
     // MARK: - 直接の組だけ
 
-    public func createDirectPair(name: String, folder: URL) async throws -> String {
-        try await managed().createPair(name: name, folder: folder)
+    /// 作る。組み合わせを省くと Claude ＋ Codex（#27）
+    public func createDirectPair(name: String, folder: URL, combination: PairCombination = .claudeCodex) async throws -> String {
+        try await managed().createPair(name: name, folder: folder, a: combination.a, b: combination.b)
     }
 
     /// 保存した会話で、つなぎ直す

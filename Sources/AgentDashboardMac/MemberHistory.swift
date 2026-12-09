@@ -6,6 +6,12 @@ struct MemberHistoryButton: View {
     var panes: [Agent] = []
     var path: String?
     var messages: [PairMessage]? = nil
+    /// 直接の組の人（役で絞り込む。#27）
+    var target: TargetKey? = nil
+    /// 名前（同じ種類が2人なら「Claude（a）」）。nil なら種類の名前
+    var title: String? = nil
+    /// 同じ種類が2人いる組か（話した人の名前に役を添える）
+    var sameKind = false
     @EnvironmentObject private var direct: DirectModel
     @State private var history: PaneHistory?
 
@@ -15,23 +21,24 @@ struct MemberHistoryButton: View {
                 Menu("History") {
                     ForEach(panes) { pane in
                         Button("\(pane.surfaceTitle) · \(pane.surfaceRef)") {
-                            history = PaneHistory(kind: kind, path: pane.historyPath, messages: nil, pairID: nil)
+                            history = PaneHistory(kind: kind, title: kindName(kind), path: pane.historyPath, messages: nil, pairID: nil)
                         }
                     }
                 }.fixedSize()
             } else {
                 Button("History") {
-                    let memberMessages = messages?.filter {
-                        $0.source == kind || $0.from == .agent(kind) || $0.to == .agent(kind)
+                    let memberMessages = messages?.filter { message in
+                        target.map { message.involves($0) }
+                            ?? (message.source == kind || message.from == .agent(kind) || message.to == .agent(kind))
                     }
-                    history = PaneHistory(kind: kind, path: path, messages: memberMessages,
-                                          pairID: memberMessages == nil ? nil : direct.selectedPairID)
+                    history = PaneHistory(kind: kind, title: title ?? kindName(kind), path: path, messages: memberMessages,
+                                          pairID: memberMessages == nil ? nil : direct.selectedPairID, sameKind: sameKind)
                 }
             }
         }
         .buttonStyle(.borderless)
         .foregroundStyle(DashboardTheme.sky)
-        .accessibilityLabel("\(kindName(kind)) の履歴")
+        .accessibilityLabel("\(title ?? kindName(kind)) の履歴")
         .sheet(item: $history) { PaneHistoryView(history: $0) }
     }
 }
@@ -39,9 +46,11 @@ struct MemberHistoryButton: View {
 private struct PaneHistory: Identifiable {
     let id = UUID()
     let kind: AgentKind
+    let title: String
     let path: String?
     let messages: [PairMessage]?
     let pairID: String?
+    var sameKind = false
 }
 
 private struct PaneHistoryView: View {
@@ -70,7 +79,7 @@ private struct PaneHistoryView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text("\(kindName(history.kind)) の履歴").font(.headline)
+                Text("\(history.title) の履歴").font(.headline)
                 Spacer()
                 Button("閉じる") { dismiss() }.keyboardShortcut(.cancelAction)
             }
@@ -134,7 +143,7 @@ private struct PaneHistoryView: View {
         .task(id: maxBytes) {
             if let messages = history.messages {
                 items = messages.map {
-                    Entry(speaker: participant($0.from) + " → " + participant($0.to), date: $0.date,
+                    Entry(speaker: participant($0.from, role: $0.fromRole) + " → " + participant($0.to, role: $0.toRole), date: $0.date,
                           text: $0.text, images: $0.images)
                 }
                 loading = false
@@ -156,11 +165,11 @@ private struct PaneHistoryView: View {
         }
     }
 
-    private func participant(_ person: PairMessage.Participant) -> String {
+    private func participant(_ person: PairMessage.Participant, role: String?) -> String {
         switch person {
         case .user: "あなた"
         case .unknown: "送信元不明"
-        case .agent(let kind): kindName(kind)
+        case .agent(let kind): history.sameKind ? role.map { "\(kindName(kind))（\($0)）" } ?? kindName(kind) : kindName(kind)
         }
     }
 }

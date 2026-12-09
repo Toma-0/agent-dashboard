@@ -101,6 +101,8 @@ struct DashboardView: View {
         let id = UUID()
         let name: String
         let target: TargetKey
+        /// 宛先の人の名前（同じ種類が2人なら「Claude（a）」。#27）
+        let recipient: String
         let text: String
     }
     @State private var feedbackKind: Feedback.Kind = .problem
@@ -243,7 +245,7 @@ struct DashboardView: View {
             if let request = activeDirectQuestion, let pair = direct.selectedPair {
                 ZStack {
                     DashboardTheme.canvas.opacity(0.68).ignoresSafeArea()
-                    questionFrame(pair.name, kind: request.key.target.agent) {
+                    questionFrame(pair.name, recipient: pair.displayName(request.key.target)) {
                         DirectRequestView(request: request, answer: direct.answer, decide: direct.decide) {
                             dismissedDirectQuestions.insert(request.key)
                             openDirectQuestion = nil
@@ -287,13 +289,13 @@ struct DashboardView: View {
         .sheet(item: $directSheet) { sheet in
             switch sheet {
             case .create:
-                PairNameSheet { name, folder in
+                PairNameSheet { name, folder, combination in
                     guard let folder else { throw PairHubError.failed("フォルダを選んでください") }
-                    try await direct.create(name: name, folder: folder)
+                    try await direct.create(name: name, folder: folder, combination: combination)
                     selectDirect(direct.selectedPairID)
                 }
             case .rename(let pair):
-                PairNameSheet(pair: pair) { name, _ in try await direct.rename(pair.id, name: name) }
+                PairNameSheet(pair: pair) { name, _, _ in try await direct.rename(pair.id, name: name) }
             }
         }
         .task { await direct.poll() }
@@ -373,7 +375,7 @@ struct DashboardView: View {
             IssueBoardSheet()
         }
         .sheet(item: $directReview, onDismiss: focusComposer) { review in
-            confirmationPanel(title: "この文章を送信しますか？", destination: "\(review.name) / \(kindName(review.target.agent))",
+            confirmationPanel(title: "この文章を送信しますか？", destination: "\(review.name) / \(review.recipient)",
                               text: review.text, cancel: { directReview = nil }) {
                 guard directReview?.id == review.id else { return }
                 directReview = nil
@@ -505,7 +507,15 @@ struct DashboardView: View {
     }
 
     @ViewBuilder private func directStatus(_ pair: PairState, _ kind: AgentKind) -> some View {
-        if let member = pair.members.first(where: { $0.target.agent == kind }) {
+        let members = pair.members.filter { $0.target.agent == kind }
+        if members.count > 1 {
+            // 同じ種類が2人（#27）: cmux の組と同じく、猫を重ねて人数を出す
+            HStack(spacing: -14) {
+                ForEach(members, id: \.target) { member in PaneCat(kind: kind, status: member.status) }
+            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("\(kindName(kind)) \(members.count)人")
+        } else if let member = members.first {
             HStack(spacing: 4) {
                 PaneCat(kind: kind, status: member.status)
                 switch member.connection {
@@ -540,13 +550,15 @@ struct DashboardView: View {
             }
             GeometryReader { geometry in
                 PaneColumns(count: pair.members.count, size: geometry.size) { width in
-                    ForEach(conversationOrder.compactMap { kind in pair.members.first { $0.target.agent == kind } },
+                    // 種類の並び（左右の入れ替え）に従い、同じ種類の中は役 a・b の順（#27）
+                    ForEach(conversationOrder.flatMap { kind in pair.members.filter { $0.target.agent == kind } },
                             id: \.target) { member in
-                        let kind = member.target.agent
-                        DirectPanePreview(member: member, hub: direct.hub, selected: direct.selectedAgent == kind,
-                                          draft: direct.draft, select: {
-                            guard !direct.composing, !direct.sending else { return }
-                            direct.selectedAgent = kind
+                        let role = member.target.role ?? ""
+                        let name = pair.displayName(member.target)
+                        DirectPanePreview(member: member, hub: direct.hub, selected: direct.selectedRole == role,
+                                          draft: direct.draft, title: name, select: {
+                            guard !direct.composing, !direct.sending, !role.isEmpty else { return }
+                            direct.selectedRole = role
                             focusRequest += 1
                         }) {
                             HStack(spacing: 6) {
@@ -554,19 +566,20 @@ struct DashboardView: View {
                                 case .failed, .disconnected:
                                     Button("つなぎ直す", action: direct.reconnect)
                                 case .connected where member.status == .running:
-                                    Button("停止") { direct.interrupt(kind) }
-                                        .accessibilityLabel("\(kindName(kind)) の作業を止める")
+                                    Button("停止") { direct.interrupt(role) }
+                                        .accessibilityLabel("\(name) の作業を止める")
                                 default: EmptyView()
                                 }
                                 if let image = direct.messages.last(where: {
-                                    ($0.from == .agent(kind) || $0.to == .agent(kind)) && !$0.images.isEmpty
+                                    $0.involves(member.target) && !$0.images.isEmpty
                                 })?.images.last {
                                     Button { openedImage = ConversationImageSelection(image: image, pairID: pair.id) } label: {
                                         Image(systemName: "photo")
                                     }
-                                    .accessibilityLabel("\(kindName(kind)) の最新の画像を拡大・送信")
+                                    .accessibilityLabel("\(name) の最新の画像を拡大・送信")
                                 }
-                                MemberHistoryButton(kind: kind, messages: direct.messages)
+                                MemberHistoryButton(kind: member.target.agent, messages: direct.messages, target: member.target,
+                                                    title: name, sameKind: pair.hasRepeatedDirectKind)
                             }
                             .buttonStyle(.borderless)
                         }
@@ -580,9 +593,9 @@ struct DashboardView: View {
             }
             if !direct.pending.isEmpty && !direct.composing {
                 pendingBar(pair.name) {
-                    ForEach([AgentKind.claude, .codex], id: \.self) { kind in
-                        if let request = direct.pending.first(where: { $0.key.target.agent == kind }) {
-                            requestButton(kind: kind) { openDirectQuestion = request.key }
+                    ForEach(pair.members, id: \.target) { member in
+                        if let request = direct.pending.first(where: { $0.key.target == member.target }) {
+                            requestButton(pair.displayName(member.target)) { openDirectQuestion = request.key }
                         }
                     }
                 }
@@ -801,7 +814,8 @@ struct DashboardView: View {
         guard openDirectQuestion == nil else { return }
         if let next = direct.pending.first(where: { request in
             !dismissedDirectQuestions.contains(request.key) &&
-                direct.pending.first(where: { $0.key.target.agent == request.key.target.agent })?.key == request.key
+                direct.pending.first(where: { $0.key.target.agent == request.key.target.agent
+                    && $0.key.target.role == request.key.target.role })?.key == request.key
         }) {
             openDirectQuestion = next.key
             return
@@ -826,7 +840,7 @@ struct DashboardView: View {
     private func pendingQuestions(_ pair: Pair) -> some View {
         pendingBar(pair.name) {
             ForEach(pending) { request in
-                requestButton(kind: request.agent) {
+                requestButton(kindName(request.agent)) {
                     model.clearFeedback()
                     openQuestion = QuestionKey(request)
                 }.disabled(model.sending || model.confirmation != nil || model.composing)
@@ -842,23 +856,23 @@ struct DashboardView: View {
         }.padding(12).dashboardSurface()
     }
 
-    private func requestButton(kind: AgentKind, action: @escaping () -> Void) -> some View {
-        Button("\(kindName(kind)) の質問を開く", action: action).buttonStyle(DashboardButtonStyle(primary: false))
+    private func requestButton(_ name: String, action: @escaping () -> Void) -> some View {
+        Button("\(name) の質問を開く", action: action).buttonStyle(DashboardButtonStyle(primary: false))
     }
 
-    private func questionFrame<Content: View>(_ name: String, kind: AgentKind,
+    private func questionFrame<Content: View>(_ name: String, recipient: String,
                                              @ViewBuilder content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             Label("質問への回答", systemImage: "bubble.left").font(.title3.bold())
                 .foregroundStyle(DashboardTheme.sky).accessibilityAddTraits(.isHeader)
-            Text("返信先 · \(name) / \(kindName(kind))").foregroundStyle(DashboardTheme.muted)
+            Text("返信先 · \(name) / \(recipient)").foregroundStyle(DashboardTheme.muted)
             content()
         }
         .padding(20).frame(width: 550).dashboardSurface().accessibilityElement(children: .contain)
     }
 
     private func questionWindow(_ reply: InputRequest, pair: Pair) -> some View {
-        questionFrame(pair.name, kind: reply.agent) {
+        questionFrame(pair.name, recipient: kindName(reply.agent)) {
             if expiredQuestion != nil && !answerComposing {
                 Text("この質問には、もう回答できません。端末側で回答されたか、質問の内容が変わりました。")
                     .foregroundStyle(DashboardTheme.warning)
@@ -1066,7 +1080,7 @@ struct DashboardView: View {
     private var composer: some View {
         let directPair = direct.selectedPair
         let isDirect = directPair != nil
-        let member = direct.member(direct.selectedAgent)
+        let member = direct.member(direct.selectedRole)
         let target = model.target.flatMap { pane in pair?.members.contains(where: { $0.id == pane.id }) == true ? pane : nil }
         let draft = isDirect ? $direct.draft : $model.draft
         let composing = isDirect ? $direct.composing : $model.composing
@@ -1081,8 +1095,9 @@ struct DashboardView: View {
             if isDirect {
                 guard direct.canSend, !direct.composing, directReview == nil,
                       !direct.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                      let selected = direct.selectedPair, let recipient = direct.member(direct.selectedAgent) else { return }
-                directReview = DirectSendReview(name: selected.name, target: recipient.target, text: direct.draft)
+                      let selected = direct.selectedPair, let recipient = direct.member(direct.selectedRole) else { return }
+                directReview = DirectSendReview(name: selected.name, target: recipient.target,
+                                                recipient: selected.displayName(recipient.target), text: direct.draft)
             } else if terminalReady {
                 model.requestSend()
             }
@@ -1090,9 +1105,9 @@ struct DashboardView: View {
         return VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 7) {
                 if let name = directPair?.name ?? target.map(workspaceName),
-                   let kind = isDirect ? member?.target.agent : target?.kind {
-                    let pane = pair?.hasRepeatedKind == true ? target.map { " / " + paneLabel($0) } ?? "" : ""
-                    Label("\(name) / \(kindName(kind))\(pane)", systemImage: "paperplane")
+                   let recipient = isDirect ? member.flatMap({ m in directPair?.displayName(m.target) }) : target.map({ kindName($0.kind) }) {
+                    let pane = !isDirect && pair?.hasRepeatedKind == true ? target.map { " / " + paneLabel($0) } ?? "" : ""
+                    Label("\(name) / \(recipient)\(pane)", systemImage: "paperplane")
                         .font(.subheadline.weight(.semibold)).foregroundStyle(accent).lineLimit(1)
                 } else {
                     Text("送信先を選んでください").foregroundStyle(.secondary)

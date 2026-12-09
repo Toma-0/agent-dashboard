@@ -5,14 +5,16 @@ import SwiftUI
 /// 作成時はフォルダを選ぶ。名前変更時は対象の組を開いた時点で固定する。
 struct PairNameSheet: View {
     let pair: PairState?
-    let save: (String, URL?) async throws -> Void
+    /// 名前・フォルダ・組み合わせ（フォルダと組み合わせは作るときだけ使う。#27）
+    let save: (String, URL?, PairCombination) async throws -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var name: String
     @State private var folder: URL?
+    @State private var combination: PairCombination = .claudeCodex
     @State private var busy = false
     @State private var error: String?
 
-    init(pair: PairState? = nil, save: @escaping (String, URL?) async throws -> Void) {
+    init(pair: PairState? = nil, save: @escaping (String, URL?, PairCombination) async throws -> Void) {
         self.pair = pair
         self.save = save
         _name = State(initialValue: pair?.name ?? "")
@@ -35,6 +37,9 @@ struct PairNameSheet: View {
                     }
                     Text(folder?.path ?? "未選択").lineLimit(2).truncationMode(.middle)
                 }
+                Picker("組み合わせ", selection: $combination) {
+                    ForEach(PairCombination.allCases, id: \.self) { Text($0.label).tag($0) }
+                }
             }
             if let error { Text(error).foregroundStyle(DashboardTheme.pink) }
             HStack {
@@ -44,7 +49,7 @@ struct PairNameSheet: View {
                     busy = true
                     Task {
                         defer { busy = false }
-                        do { try await save(name.trimmingCharacters(in: .whitespacesAndNewlines), folder); dismiss() }
+                        do { try await save(name.trimmingCharacters(in: .whitespacesAndNewlines), folder, combination); dismiss() }
                         catch { self.error = (error as? PairHubError)?.description ?? "保存できませんでした。" }
                     }
                 }

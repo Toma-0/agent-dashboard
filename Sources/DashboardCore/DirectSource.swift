@@ -452,7 +452,8 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         }
         // 送れてから履歴に入れる（182番 任意2）
         pairs[id]?.messages.append(PairMessage(source: target.agent, from: .user, to: .agent(target.agent), text: text, date: date,
-                                               images: attachments.map { PairImage(path: $0, caption: nil) }))
+                                               images: attachments.map { PairImage(path: $0, caption: nil) },
+                                               toRole: role.rawValue))
     }
 
     public func answer(_ key: RequestKey, answers: [String: [String]]) async throws {
@@ -662,7 +663,8 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         // 送っているあいだに開き直した・外したときは、状態と履歴を書かない
         guard pairs[id]?.members[item.to]?.generation == generation else { return }
         pairs[id]?.messages.append(PairMessage(source: toKind, from: fromKind.map { .agent($0) } ?? .unknown,
-                                               to: .agent(toKind), text: text, date: date))
+                                               to: .agent(toKind), text: text, date: date,
+                                               fromRole: fromKind == nil ? nil : item.from?.rawValue, toRole: item.to.rawValue))
     }
 
     // MARK: - 画面の末尾（284番）
@@ -948,7 +950,8 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         case .message(let message):
             pairs[id]?.messages.append(PairMessage(source: kind, from: .agent(kind), to: .user, text: message.text,
                                                    date: message.date ?? Date(),
-                                                   images: message.images.map { PairImage(path: $0.path, caption: $0.prompt) }))
+                                                   images: message.images.map { PairImage(path: $0.path, caption: $0.prompt) },
+                                                   fromRole: role.rawValue))
             addScreen(id, role, mark: kind == .claude ? "⏺" : "•", Self.withImages(message.text, count: message.images.count))
         case .tool(let tool):
             // Claude は「Bash(命令)」、Codex は「Ran 命令」の形（それぞれの端末の見た目に寄せる）

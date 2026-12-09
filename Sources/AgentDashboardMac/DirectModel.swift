@@ -13,7 +13,8 @@ final class DirectModel: ObservableObject {
     /// 選んでいる組の履歴（開いているあいだの分）
     @Published private(set) var messages: [PairMessage] = []
     @Published var selectedPairID: String?
-    @Published var selectedAgent: AgentKind = .claude
+    /// 選んでいる人の役の名前（a・b）。同じ種類が2人いても見分けられるよう、種類ではなく役で持つ（#27）
+    @Published var selectedRole = "a"
     @Published var draft = ""
     @Published var composing = false
     @Published private(set) var sending = false
@@ -31,8 +32,8 @@ final class DirectModel: ObservableObject {
 
     var selectedPair: PairState? { pairs.first { $0.id == selectedPairID } }
 
-    func member(_ kind: AgentKind, in pair: PairState? = nil) -> MemberState? {
-        (pair ?? selectedPair)?.members.first { $0.target.agent == kind }
+    func member(_ role: String, in pair: PairState? = nil) -> MemberState? {
+        (pair ?? selectedPair)?.members.first { $0.target.role == role }
     }
 
     /// 選んでいる組の、古い順の要求（2人分）
@@ -42,7 +43,7 @@ final class DirectModel: ObservableObject {
 
     /// 選んでいる人に、今送れるか
     var canSend: Bool {
-        guard !sending, let member = member(selectedAgent) else { return false }
+        guard !sending, let member = member(selectedRole) else { return false }
         return member.connection == .connected && member.pending.isEmpty
     }
 
@@ -99,8 +100,8 @@ final class DirectModel: ObservableObject {
     // MARK: - 組の管理（PairNameSheet・PairManagementMenu から呼ぶ）
 
     /// 作る。作った組を選ぶ
-    func create(name: String, folder: URL) async throws {
-        let id = try await hub.createDirectPair(name: name, folder: folder)
+    func create(name: String, folder: URL, combination: PairCombination) async throws {
+        let id = try await hub.createDirectPair(name: name, folder: folder, combination: combination)
         await refresh()
         select(id)
     }
@@ -141,9 +142,9 @@ final class DirectModel: ObservableObject {
     // MARK: - 送る・答える
 
     /// 操作した時点の相手（組・人・宛先）を控え、最新の様子と比べて同じで、つながっていて要求が無いときだけ使う（193番 必須1）
-    private func confirmedTarget(pairId: String, kind: AgentKind, seen: TargetKey) async -> TargetKey? {
+    private func confirmedTarget(pairId: String, role: String, seen: TargetKey) async -> TargetKey? {
         await refresh()
-        guard let latest = member(kind, in: pairs.first { $0.id == pairId }), latest.target == seen,
+        guard let latest = member(role, in: pairs.first { $0.id == pairId }), latest.target == seen,
               latest.connection == .connected, latest.pending.isEmpty else { return nil }
         return seen
     }
@@ -152,13 +153,13 @@ final class DirectModel: ObservableObject {
     @discardableResult
     func send(_ text: String, to seen: TargetKey) async -> Bool {
         let pairId = seen.pairId
-        guard !sending, Self.filled(text), selectedPairID == pairId, selectedAgent == seen.agent else {
+        guard !sending, Self.filled(text), selectedPairID == pairId, let role = seen.role, selectedRole == role else {
             return false
         }
         sending = true
         clearFeedback()
         defer { sending = false }
-        guard let target = await confirmedTarget(pairId: pairId, kind: seen.agent, seen: seen) else {
+        guard let target = await confirmedTarget(pairId: pairId, role: role, seen: seen) else {
             show(PairHubError.staleTarget)
             return false
         }
@@ -180,15 +181,15 @@ final class DirectModel: ObservableObject {
         }
     }
 
-    /// 画像を、選んでいる組の kind の人に送る（会話の画像を相方に渡すときなど。195番）。下書きは触らない。
+    /// 画像を、選んでいる組の role（a・b）の人に送る（会話の画像を相方に渡すときなど。195番）。下書きは触らない。
     /// text が空白だけなら「画像を送ります。」を添える
     @discardableResult
-    func sendImages(_ paths: [String], text: String, to kind: AgentKind) async -> Bool {
-        guard !sending, !paths.isEmpty, let pairId = selectedPairID, let seen = member(kind)?.target else { return false }
+    func sendImages(_ paths: [String], text: String, to role: String) async -> Bool {
+        guard !sending, !paths.isEmpty, let pairId = selectedPairID, let seen = member(role)?.target else { return false }
         sending = true
         clearFeedback()
         defer { sending = false }
-        guard let target = await confirmedTarget(pairId: pairId, kind: kind, seen: seen) else {
+        guard let target = await confirmedTarget(pairId: pairId, role: role, seen: seen) else {
             show(PairHubError.staleTarget)
             return false
         }
@@ -219,11 +220,11 @@ final class DirectModel: ObservableObject {
     }
 
     /// 作業を止める。宛先は押した時点の相手に固定し、最新でも同じつなぎのときだけ止める（193番 必須1）
-    func interrupt(_ kind: AgentKind) {
-        guard let pairId = selectedPairID, let seen = member(kind)?.target else { return }
+    func interrupt(_ role: String) {
+        guard let pairId = selectedPairID, let seen = member(role)?.target else { return }
         run { [self] in
             await refresh()
-            guard let latest = member(kind, in: pairs.first { $0.id == pairId }), latest.target == seen,
+            guard let latest = member(role, in: pairs.first { $0.id == pairId }), latest.target == seen,
                   latest.connection == .connected else { throw PairHubError.staleTarget }
             try await hub.interrupt(seen)
         }
@@ -242,5 +243,20 @@ final class DirectModel: ObservableObject {
         } else {
             feedback = "送信できませんでした"
         }
+    }
+}
+
+extension PairState {
+    /// 画面に出す人の名前。同じ種類が2人いるときだけ「Claude（a）」のように役の名前を添える（#27。取り次ぎの名札と同じ形）
+    func displayName(_ target: TargetKey) -> String {
+        guard let role = target.role, members.filter({ $0.target.agent == target.agent }).count > 1 else {
+            return kindName(target.agent)
+        }
+        return "\(kindName(target.agent))（\(role)）"
+    }
+
+    /// 同じ種類が2人以上いるか
+    var hasRepeatedDirectKind: Bool {
+        Set(members.map(\.target.agent)).count < members.count
     }
 }

@@ -125,6 +125,8 @@ struct DirectPanePreview<Controls: View>: View {
     let hub: PairHub
     let selected: Bool
     let draft: String
+    /// 見出しの名前（同じ種類が2人なら「Claude（a）」。#27）。nil なら種類の名前
+    var title: String? = nil
     let select: () -> Void
     @ViewBuilder let controls: () -> Controls
     @State private var rows: [String] = []
@@ -133,7 +135,7 @@ struct DirectPanePreview<Controls: View>: View {
         var sections = ScreenSections.empty
         let prompt = member.target.agent == .claude ? "❯" : "›"
         sections.input = (prompt + " " + (selected ? draft : "")).components(separatedBy: "\n")
-        return PanePreview(kind: member.target.agent, status: member.status, selected: selected,
+        return PanePreview(kind: member.target.agent, title: title, status: member.status, selected: selected,
                            titleDetail: member.task ?? "", watched: false, ctx: member.contextPercent,
                            fiveHour: member.fiveHour, sevenDay: member.sevenDay, progress: member.progress,
                            chat: rows, wrapsChat: true, sections: sections, select: select, controls: controls)
@@ -152,6 +154,8 @@ struct DirectPanePreview<Controls: View>: View {
 
 private struct PanePreview<Controls: View>: View {
     let kind: AgentKind
+    /// 見出しの名前。nil なら種類の名前
+    var title: String? = nil
     let status: AgentStatus
     let selected: Bool
     let titleDetail: String
@@ -186,7 +190,7 @@ private struct PanePreview<Controls: View>: View {
                         if kind != .watcher {
                             PaneCat(kind: kind, status: status)
                         }
-                        Text(kindName(kind)).fontWeight(.semibold).foregroundStyle(DashboardTheme.terminalInk)
+                        Text(title ?? kindName(kind)).fontWeight(.semibold).foregroundStyle(DashboardTheme.terminalInk)
                         if selected {
                             Text("選択中").fontWeight(.semibold).foregroundStyle(DashboardTheme.sky)
                         }
@@ -202,7 +206,7 @@ private struct PanePreview<Controls: View>: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel(titleDetail.isEmpty ? "\(kindName(kind)) の画面を選ぶ" : "\(kindName(kind)) / \(titleDetail) の画面を選ぶ")
+                .accessibilityLabel(titleDetail.isEmpty ? "\(title ?? kindName(kind)) の画面を選ぶ" : "\(title ?? kindName(kind)) / \(titleDetail) の画面を選ぶ")
                 .accessibilityValue(frameState.label)
                 .help(titleDetail)
                 if kind != .watcher {
@@ -239,7 +243,7 @@ private struct PanePreview<Controls: View>: View {
                     HStack(spacing: 0) {
                         PaneTerminal(lines: chat, kind: kind, muted: watched, wrapsLines: wrapsChat, select: select)
                             .frame(maxHeight: .infinity)
-                            .accessibilityLabel("\(kindName(kind)) のチャット")
+                            .accessibilityLabel("\(title ?? kindName(kind)) のチャット")
                         if kind != .watcher {
                             VStack(spacing: 4) {
                                 if let progress = progress {
