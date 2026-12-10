@@ -89,3 +89,7 @@ swift build
 
 - Finder から開いたとき、Claude・Codex が中で使う道具（git など）が見つかるか（PATH が短い）
 - 別の Mac での公証なしの開き方
+
+## ライセンス
+
+MIT（[LICENSE](LICENSE)）
