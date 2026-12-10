@@ -72,6 +72,18 @@ func accountsMockProbe(mockClaude: String, mockCodex: String) async {
     check(!turbo("Bash", "cat /Users/someone/.claude-personal/settings.json"), "ターボでも .claude-… の中を cat させない")
     check(turbo("Read", "/Users/someone/work/.claude-plugin/plugin.json"), ".claude-plugin は今までどおり（読める）")
 
+    print("== Codex の起動の指定: node_repl を切る指定は、設定にあるときだけ")
+    let emptyHome = base.appendingPathComponent("codex-empty")
+    let configuredHome = base.appendingPathComponent("codex-configured")
+    try? fm.createDirectory(at: emptyHome, withIntermediateDirectories: true)
+    try? fm.createDirectory(at: configuredHome, withIntermediateDirectories: true)
+    try? "[mcp_servers.node_repl]\ncommand = \"node_repl\"\n".write(to: configuredHome.appendingPathComponent("config.toml"), atomically: true, encoding: .utf8)
+    check(DirectSource.liveCodexArgs(environment: ["CODEX_HOME": emptyHome.path]) == ["--disable", "plugins"],
+          "config.toml が無いアカウントには node_repl を切る指定を足さない（足すと Codex が起動を断る）")
+    check(DirectSource.liveCodexArgs(environment: ["CODEX_HOME": configuredHome.path])
+          == ["-c", "mcp_servers.node_repl.enabled=false", "--disable", "plugins"],
+          "config.toml に node_repl があるアカウントには足す")
+
     print("== 登録の保存")
     let accounts = AccountStore(url: base.appendingPathComponent("store/accounts.json"))
     check((try? accounts.load()) == [], "無いときは空")

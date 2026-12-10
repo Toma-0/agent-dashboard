@@ -18,7 +18,7 @@ struct AccountsSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("アカウント").font(.headline)
-            Text("いつもの（~/.claude・~/.codex）のほかに使うアカウントを、設定フォルダで分けて登録します。ワークスペースを作るときに選べます。あとから変えられません。")
+            Text(verbatim: "いつもの（~/.claude・~/.codex）のほかに使うアカウントを、設定フォルダで分けて登録します。ワークスペースを作るときに選べます。あとから変えられません。")
                 .font(.caption).foregroundStyle(DashboardTheme.muted)
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {

@@ -65,7 +65,7 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
                                     model: DirectSource.model(environment: childEnv),
                                     developerInstructions: DirectSource.launchInstructions(environment: childEnv, kind: .codex),
                                     environment: childEnv,
-                                    extraArgs: mockCodex == nil ? DirectSource.liveCodexArgs : [])
+                                    extraArgs: mockCodex == nil ? DirectSource.liveCodexArgs(environment: childEnv) : [])
                 })
             // ふりは ping・pong の頼みを知らないので、本物のときだけ
             factory.pingOnOpen = mockClaude == nil && mockCodex == nil
@@ -343,7 +343,24 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
     ///   `node_repl --require-browser-access` が起動しなくなる。ほかのプラグインのスキル・道具も使えなくなる）
     /// どちらも Codex CLI 0.174.0 で、thread/start のあとに子が起動しないことを確かめた（2026-12-09）。
     /// プラグインを1つずつ切る指定（`plugins."<名前>".enabled=false`）と `--disable computer_use`・`--disable browser_use` は効かなかった
-    public static let liveCodexArgs = ["-c", "mcp_servers.node_repl.enabled=false", "--disable", "plugins"]
+    /// node_repl を切る指定は、使う設定フォルダ（CODEX_HOME。アカウント）の config.toml に node_repl があるときだけ足す。
+    /// 無い設定フォルダに足すと、中身の足りない MCP の設定になり、Codex が起動を断る（`Error: invalid transport in mcp_servers.node_repl`。
+    /// ユーザーさんの Mac で、新しく作ったアカウントのフォルダで確かめた。2026-12-10）
+    public static func liveCodexArgs(environment: [String: String]) -> [String] {
+        (codexConfigMentionsNodeRepl(environment: environment) ? ["-c", "mcp_servers.node_repl.enabled=false"] : [])
+            + ["--disable", "plugins"]
+    }
+
+    /// 子が使う CODEX_HOME（渡す環境変数 → アプリの環境変数 → ~/.codex の順）の config.toml に node_repl の文字があるか。読めなければ false
+    static func codexConfigMentionsNodeRepl(environment: [String: String],
+                                            parent: [String: String] = ProcessInfo.processInfo.environment,
+                                            home: String = NSHomeDirectory()) -> Bool {
+        let codexHome = [environment["CODEX_HOME"], parent["CODEX_HOME"]].compactMap { $0 }.first { !$0.isEmpty }
+            ?? (home as NSString).appendingPathComponent(".codex")
+        let config = (codexHome as NSString).appendingPathComponent("config.toml")
+        guard let text = try? String(contentsOfFile: config, encoding: .utf8) else { return false }
+        return text.contains("node_repl")
+    }
 
     public static let pairIdEnvironment = "AGENT_DASHBOARD_PAIR_ID"
     public static let dirEnvironment = "AGENT_DASHBOARD_DIR"
