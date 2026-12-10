@@ -5,16 +5,19 @@ import SwiftUI
 /// 作成時はフォルダを選ぶ。名前変更時は対象の組を開いた時点で固定する。
 struct PairNameSheet: View {
     let pair: PairState?
-    /// 名前・フォルダ・組み合わせ（フォルダと組み合わせは作るときだけ使う。#27）
-    let save: (String, URL?, PairCombination) async throws -> Void
+    /// 名前・フォルダ・組み合わせ・worktree を作るか（名前のほかは作るときだけ使う。#27・#67）
+    let save: (String, URL?, PairCombination, Bool) async throws -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var name: String
     @State private var folder: URL?
     @State private var combination: PairCombination = .claudeCodex
+    /// 選んだフォルダが git のリポジトリか（nil は確かめ中・未選択）
+    @State private var isRepository: Bool?
+    @State private var worktree = false
     @State private var busy = false
     @State private var error: String?
 
-    init(pair: PairState? = nil, save: @escaping (String, URL?, PairCombination) async throws -> Void) {
+    init(pair: PairState? = nil, save: @escaping (String, URL?, PairCombination, Bool) async throws -> Void) {
         self.pair = pair
         self.save = save
         _name = State(initialValue: pair?.name ?? "")
@@ -33,12 +36,20 @@ struct PairNameSheet: View {
                         if panel.runModal() == .OK, let url = panel.url {
                             folder = url
                             if name.isEmpty { name = url.lastPathComponent }
+                            checkRepository(url)
                         }
                     }
                     Text(folder?.path ?? "未選択").lineLimit(2).truncationMode(.middle)
                 }
                 Picker("組み合わせ", selection: $combination) {
                     ForEach(PairCombination.allCases, id: \.self) { Text($0.label).tag($0) }
+                }
+                // リポジトリの隣に、このワークスペース用の worktree を作る（#67）
+                Toggle("worktree を作る（リポジトリの隣に、このワークスペース用のフォルダとブランチを作る）", isOn: $worktree)
+                    .disabled(isRepository != true)
+                if folder != nil && isRepository == false {
+                    Text("選んだフォルダは git のリポジトリではないので、worktree は作れません")
+                        .font(.caption).foregroundStyle(DashboardTheme.muted)
                 }
             }
             if let error { Text(error).foregroundStyle(DashboardTheme.pink) }
@@ -49,7 +60,11 @@ struct PairNameSheet: View {
                     busy = true
                     Task {
                         defer { busy = false }
-                        do { try await save(name.trimmingCharacters(in: .whitespacesAndNewlines), folder, combination); dismiss() }
+                        do {
+                            try await save(name.trimmingCharacters(in: .whitespacesAndNewlines), folder, combination,
+                                           worktree && isRepository == true)
+                            dismiss()
+                        }
                         catch { self.error = (error as? PairHubError)?.description ?? "保存できませんでした。" }
                     }
                 }
@@ -58,6 +73,16 @@ struct PairNameSheet: View {
             }
         }
         .disabled(busy).interactiveDismissDisabled(busy).padding(20).frame(width: 420)
+    }
+
+    /// git を待つので、画面の外で確かめる。確かめているあいだに別のフォルダを選んだら、前の答えは使わない
+    private func checkRepository(_ url: URL) {
+        isRepository = nil
+        worktree = false
+        Task {
+            let root = await Task.detached(priority: .userInitiated) { Worktree.repositoryRoot(of: url) }.value
+            if folder == url { isRepository = root != nil }
+        }
     }
 }
 

@@ -247,7 +247,7 @@ public enum PairCombination: String, CaseIterable, Sendable {
 
 /// 直接の組を管理できる持ち主
 public protocol ManagedPairSource: PairSource {
-    func createPair(name: String, folder: URL, a: AgentKind, b: AgentKind) async throws -> String
+    func createPair(name: String, folder: URL, a: AgentKind, b: AgentKind, worktree: Bool) async throws -> String
     func openPair(_ pairId: String) async throws
     func closePair(_ pairId: String) async throws
     func removePair(_ pairId: String) async throws
@@ -329,9 +329,10 @@ public actor PairHub {
 
     // MARK: - 直接の組だけ
 
-    /// 作る。組み合わせを省くと Claude ＋ Codex（#27）
-    public func createDirectPair(name: String, folder: URL, combination: PairCombination = .claudeCodex) async throws -> String {
-        try await managed().createPair(name: name, folder: folder, a: combination.a, b: combination.b)
+    /// 作る。組み合わせを省くと Claude ＋ Codex（#27）。worktree が true なら、選んだリポジトリの隣に worktree を作る（#67）
+    public func createDirectPair(name: String, folder: URL, combination: PairCombination = .claudeCodex,
+                                 worktree: Bool = false) async throws -> String {
+        try await managed().createPair(name: name, folder: folder, a: combination.a, b: combination.b, worktree: worktree)
     }
 
     /// 保存した会話で、つなぎ直す

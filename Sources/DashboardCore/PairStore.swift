@@ -41,6 +41,8 @@ public struct StoredPair: Codable, Equatable, Sendable {
     public var codexVersion: String?
     /// 役ごとの種類・会話（#26）。無い（#26 より前の保存）ときは、a が Claude・b が Codex
     public var members: [StoredMember]?
+    /// アプリが作った worktree の元のリポジトリ（#67）。folder がその worktree。外すとき、変更が無ければ worktree を消す
+    public var worktreeRepository: String?
 
     /// 役 a・b の順の2人。members が無いときは、前の形の値から作る
     public var resolvedMembers: [StoredMember] {

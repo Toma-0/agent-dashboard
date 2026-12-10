@@ -100,8 +100,8 @@ final class DirectModel: ObservableObject {
     // MARK: - 組の管理（PairNameSheet・PairManagementMenu から呼ぶ）
 
     /// 作る。作った組を選ぶ
-    func create(name: String, folder: URL, combination: PairCombination) async throws {
-        let id = try await hub.createDirectPair(name: name, folder: folder, combination: combination)
+    func create(name: String, folder: URL, combination: PairCombination, worktree: Bool) async throws {
+        let id = try await hub.createDirectPair(name: name, folder: folder, combination: combination, worktree: worktree)
         await refresh()
         select(id)
     }

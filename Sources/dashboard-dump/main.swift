@@ -1503,6 +1503,186 @@ if CommandLine.arguments.contains("--hub-mock-probe"), let index = CommandLine.a
               "保存も役ごとの種類（codex・codex）")
         try? await hub8.removeDirectPair(pair8)
     } catch { check(false, "組み合わせを選ぶ: \(error)") }
+    print("== 直接の組: 作るときに worktree を作る（#67）")
+    do {
+        // git を動かす（試し用。名前とメールは作り物）
+        @discardableResult
+        func git(_ args: [String]) -> String? {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+            p.arguments = ["-c", "user.name=probe", "-c", "user.email=probe@example.invalid"] + args
+            let out = Pipe()
+            p.standardOutput = out
+            p.standardError = FileHandle.nullDevice
+            guard (try? p.run()) != nil else { return nil }
+            let data = out.fileHandleForReading.readDataToEndOfFile()
+            p.waitUntilExit()
+            return p.terminationStatus == 0 ? String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines) : nil
+        }
+        let repo9 = base.appendingPathComponent("repo9")
+        try FileManager.default.createDirectory(at: repo9, withIntermediateDirectories: true)
+        git(["-C", repo9.path, "init", "-q"])
+        try "x".write(to: repo9.appendingPathComponent("README"), atomically: true, encoding: .utf8)
+        git(["-C", repo9.path, "add", "README"])
+        git(["-C", repo9.path, "commit", "-q", "-m", "first"])
+        // git は /var を /private/var にして返すので、比べるときはどちらも実体のパスにする
+        let realRepo9 = repo9.resolvingSymlinksInPath()
+        check(Worktree.repositoryRoot(of: repo9)?.resolvingSymlinksInPath() == realRepo9, "リポジトリの一番上を読めた")
+        check(Worktree.repositoryRoot(of: folder) == nil, "リポジトリでないフォルダは nil")
+        let storeURL9 = base.appendingPathComponent("store9/direct-pairs.json")
+        let hub9 = PairHub(sources: [DirectSource(store: PairStore(url: storeURL9), factory: factory,
+                                                  workRoot: base.appendingPathComponent("work9"))])
+        let expected9 = realRepo9.deletingLastPathComponent().appendingPathComponent("repo9-worktrees/wt-clean")
+        let pair9 = try await hub9.createDirectPair(name: "wt clean", folder: repo9, worktree: true)
+        let folder9 = await hub9.snapshot().pairs.first { $0.id == pair9 }?.folder
+        check(folder9.map { URL(fileURLWithPath: $0).resolvingSymlinksInPath() } == expected9,
+              "組はリポジトリの隣の worktree で動く（\(folder9 ?? "-")）")
+        check(git(["-C", expected9.path, "rev-parse", "--abbrev-ref", "HEAD"]) == "agent/wt-clean",
+              "worktree のブランチは agent/<組の名前>")
+        let saved9 = (try? PairStore(url: storeURL9).load())?.first
+        check(saved9?.worktreeRepository.map { URL(fileURLWithPath: $0).resolvingSymlinksInPath() } == realRepo9,
+              "保存に元のリポジトリが入った")
+        try await hub9.removeDirectPair(pair9)
+        check(!FileManager.default.fileExists(atPath: expected9.path), "変更が無ければ、外すと worktree を消す")
+        check(git(["-C", repo9.path, "branch", "--list", "agent/wt-clean"])?.contains("agent/wt-clean") == true, "ブランチは残す")
+        check(await hub9.snapshot().sourceErrors[.direct] == nil, "消せたときは警告を出さない")
+
+        // 変更があるときは残して、警告する。追跡していないファイルを出さない設定でも、変更として数える
+        git(["-C", repo9.path, "config", "status.showUntrackedFiles", "no"])
+        let pairDirty = try await hub9.createDirectPair(name: "wt dirty", folder: repo9, worktree: true)
+        let dirtyFolder = (await hub9.snapshot().pairs.first { $0.id == pairDirty }?.folder).map { URL(fileURLWithPath: $0) }
+        if let dirtyFolder {
+            try "change".write(to: dirtyFolder.appendingPathComponent("new.txt"), atomically: true, encoding: .utf8)
+            try await hub9.removeDirectPair(pairDirty)
+            check(FileManager.default.fileExists(atPath: dirtyFolder.appendingPathComponent("new.txt").path),
+                  "追跡していないファイルがあれば、showUntrackedFiles=no でも、外したとき worktree を残す")
+            check(await hub9.snapshot().sourceErrors[.direct]?.contains("残しました") == true, "残したことを警告で知らせる")
+            git(["-C", repo9.path, "worktree", "remove", "--force", dirtyFolder.path])
+        } else { check(false, "変更ありの組のフォルダが見つからない") }
+
+        // worktree の中から作った worktree は、元の worktree を先に外しても、あとで外せる
+        let pairBase = try await hub9.createDirectPair(name: "wt base", folder: repo9, worktree: true)
+        if let baseFolder = (await hub9.snapshot().pairs.first { $0.id == pairBase }?.folder).map({ URL(fileURLWithPath: $0) }) {
+            let pairChild = try await hub9.createDirectPair(name: "wt child", folder: baseFolder, worktree: true)
+            let childFolder = (await hub9.snapshot().pairs.first { $0.id == pairChild }?.folder).map { URL(fileURLWithPath: $0) }
+            try await hub9.removeDirectPair(pairBase)
+            check(!FileManager.default.fileExists(atPath: baseFolder.path), "元の worktree を外した")
+            try await hub9.removeDirectPair(pairChild)
+            check(childFolder.map { !FileManager.default.fileExists(atPath: $0.path) } == true,
+                  "元の worktree が無くても、中から作った worktree を外せる")
+            check(await hub9.snapshot().sourceErrors[.direct] == nil, "外せたので警告を出さない")
+        } else { check(false, "元の worktree の組のフォルダが見つからない") }
+
+        // git が無視するファイル（.env など）があれば、外しても残す
+        try "*.secret\n".write(to: repo9.appendingPathComponent(".git/info/exclude"), atomically: true, encoding: .utf8)
+        let pairIgnored = try await hub9.createDirectPair(name: "wt ignored", folder: repo9, worktree: true)
+        if let ignoredFolder = (await hub9.snapshot().pairs.first { $0.id == pairIgnored }?.folder).map({ URL(fileURLWithPath: $0) }) {
+            try "x".write(to: ignoredFolder.appendingPathComponent("key.secret"), atomically: true, encoding: .utf8)
+            try await hub9.removeDirectPair(pairIgnored)
+            check(FileManager.default.fileExists(atPath: ignoredFolder.appendingPathComponent("key.secret").path),
+                  "git が無視するファイルがあれば、外しても worktree を残す")
+            check(await hub9.snapshot().sourceErrors[.direct]?.contains("残しました") == true, "無視するファイルで残したことも警告する")
+            git(["-C", repo9.path, "worktree", "remove", "--force", ignoredFolder.path])
+        } else { check(false, "無視するファイルの組のフォルダが見つからない") }
+
+        // ほかの組が同じ worktree（かその中）を使っていれば、外しても消さない
+        let pairOwner = try await hub9.createDirectPair(name: "wt shared", folder: repo9, worktree: true)
+        if let sharedFolder = (await hub9.snapshot().pairs.first { $0.id == pairOwner }?.folder).map({ URL(fileURLWithPath: $0) }) {
+            let inner = sharedFolder.appendingPathComponent("sub")
+            try FileManager.default.createDirectory(at: inner, withIntermediateDirectories: true)
+            try "x".write(to: inner.appendingPathComponent(".keep"), atomically: true, encoding: .utf8)
+            git(["-C", sharedFolder.path, "add", "."])
+            git(["-C", sharedFolder.path, "commit", "-q", "-m", "sub"])
+            let pairUser = try await hub9.createDirectPair(name: "uses shared", folder: inner)
+            try await hub9.removeDirectPair(pairOwner)
+            check(FileManager.default.fileExists(atPath: inner.path), "ほかの組が中で動く worktree は、外しても消さない")
+            check(await hub9.snapshot().sourceErrors[.direct]?.contains("ほかのワークスペース") == true, "ほかの組が使うので残したと警告する")
+            try await hub9.removeDirectPair(pairUser)
+            git(["-C", repo9.path, "worktree", "remove", "--force", sharedFolder.path])
+        } else { check(false, "共有する組のフォルダが見つからない") }
+
+        // リポジトリに置かれたフック（post-checkout）は、アプリが作るときに動かさない（子が書き換えたものを隔離の外で動かさない）
+        let hook = repo9.appendingPathComponent(".git/hooks/post-checkout")
+        let marker = base.appendingPathComponent("hook-ran")
+        try "#!/bin/sh\ntouch '\(marker.path)'\nexit 1\n".write(to: hook, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: hook.path)
+        do {
+            let made = try Worktree.create(in: repo9, name: "wt hook")
+            check(!FileManager.default.fileExists(atPath: marker.path), "作るときにフックを動かさない")
+            check(made.branch == "agent/wt-hook", "フックがあっても作れる（\(made.branch)）")
+            check(Worktree.removeIfClean(made.folder, repository: made.repository), "フックがあっても外せる")
+            check(!FileManager.default.fileExists(atPath: marker.path), "外すときもフックを動かさない")
+        } catch { check(false, "フックがあると作れなかった（\(error)）") }
+        try FileManager.default.removeItem(at: hook)
+
+        // 設定にあるフィルタ（smudge・clean・process）も、アプリが作る・外すときに動かさない（子が .git/config と属性を書き換えたとき）
+        try "raw\n".write(to: repo9.appendingPathComponent("filtered.txt"), atomically: true, encoding: .utf8)
+        git(["-C", repo9.path, "add", "filtered.txt"])
+        git(["-C", repo9.path, "commit", "-q", "-m", "filtered"])
+        let filterMarker = base.appendingPathComponent("filter-ran")
+        let attributes9 = repo9.appendingPathComponent(".git/info/attributes")
+        try "filtered.txt filter=probe\n".write(to: attributes9, atomically: true, encoding: .utf8)
+        for (key, value) in [("smudge", "touch '\(filterMarker.path)'; echo changed"), ("clean", "touch '\(filterMarker.path)'; cat"),
+                             ("process", "touch '\(filterMarker.path)'"), ("required", "true")] {
+            git(["-C", repo9.path, "config", "filter.probe.\(key)", value])
+        }
+        do {
+            let made = try Worktree.create(in: repo9, name: "wt filter")
+            check(!FileManager.default.fileExists(atPath: filterMarker.path), "作るときにフィルタを動かさない")
+            check((try? String(contentsOf: made.folder.appendingPathComponent("filtered.txt"), encoding: .utf8)) == "raw\n",
+                  "フィルタを通さない中身で作る")
+            check(Worktree.removeIfClean(made.folder, repository: made.repository), "フィルタがあっても、変更が無ければ外せる")
+            check(!FileManager.default.fileExists(atPath: filterMarker.path), "外すときもフィルタを動かさない")
+        } catch { check(false, "フィルタがあると作れなかった（\(error)）") }
+        git(["-C", repo9.path, "config", "--remove-section", "filter.probe"])
+        try FileManager.default.removeItem(at: attributes9)
+
+        // --skip-worktree・--assume-unchanged の印を付けたファイルを書き換えていれば、status に出なくても消さずに残す
+        for flag in ["--skip-worktree", "--assume-unchanged"] {
+            let untouched = try Worktree.create(in: repo9, name: "wt flag")
+            git(["-C", untouched.folder.path, "update-index", flag, "README"])
+            check(Worktree.removeIfClean(untouched.folder, repository: untouched.repository),
+                  "印があっても、書き換えていなければ消す（\(flag)）")
+            let edited = try Worktree.create(in: repo9, name: "wt flag")
+            git(["-C", edited.folder.path, "update-index", flag, "README"])
+            try "local edit".write(to: edited.folder.appendingPathComponent("README"), atomically: true, encoding: .utf8)
+            check(!Worktree.removeIfClean(edited.folder, repository: edited.repository)
+                  && (try? String(contentsOf: edited.folder.appendingPathComponent("README"), encoding: .utf8)) == "local edit",
+                  "印を付けて書き換えたファイルがあれば残す（\(flag)）")
+            git(["-C", repo9.path, "worktree", "remove", "--force", edited.folder.path])
+        }
+        let sparse = try Worktree.create(in: repo9, name: "wt flag")
+        git(["-C", sparse.folder.path, "update-index", "--skip-worktree", "README"])
+        try FileManager.default.removeItem(at: sparse.folder.appendingPathComponent("README"))
+        check(Worktree.removeIfClean(sparse.folder, repository: sparse.repository),
+              "skip-worktree でフォルダに無いファイル（中身は index にある）だけなら消す")
+
+        // ほかの試しが押さえた（空の）フォルダには触らず、次の名前で作る
+        let reserved9 = realRepo9.deletingLastPathComponent().appendingPathComponent("repo9-worktrees/wt-race")
+        try FileManager.default.createDirectory(at: reserved9, withIntermediateDirectories: true)
+        let afterReserved = try Worktree.create(in: repo9, name: "wt race")
+        check(afterReserved.branch == "agent/wt-race-2", "押さえられたフォルダの名前は使わない（\(afterReserved.branch)）")
+        check(FileManager.default.fileExists(atPath: reserved9.path), "押さえられたフォルダは消さない")
+        Worktree.removeIfClean(afterReserved.folder, repository: afterReserved.repository)
+        try FileManager.default.removeItem(at: reserved9)
+        // 同じ名前で同時に作っても、どちらも作れて、どちらも残る（片方の片づけが、もう片方の worktree を消さない）
+        for round in 1...5 {
+            async let one = Task.detached { try? Worktree.create(in: repo9, name: "wt same \(round)") }.value
+            async let two = Task.detached { try? Worktree.create(in: repo9, name: "wt same \(round)") }.value
+            let made = await [one, two].compactMap { $0 }
+            check(made.count == 2 && Set(made.map(\.branch)) == ["agent/wt-same-\(round)", "agent/wt-same-\(round)-2"],
+                  "同時に作っても、どちらも別の名前で作れた（\(round)回目: \(made.map(\.branch))）")
+            check(made.allSatisfy { git(["-C", $0.folder.path, "rev-parse", "--abbrev-ref", "HEAD"]) == $0.branch },
+                  "同時に作った worktree が、どちらも残っている（\(round)回目）")
+            for m in made { Worktree.removeIfClean(m.folder, repository: m.repository) }
+        }
+
+        // リポジトリでないフォルダでは作らない（組も残さない）
+        await expectHub("リポジトリでないフォルダの worktree", .failed(Worktree.Failure.notRepository.description)) {
+            _ = try await hub9.createDirectPair(name: "x", folder: folder, worktree: true)
+        }
+        check(await hub9.snapshot().pairs.isEmpty, "作れなかった組は一覧に残らない")
+    } catch { check(false, "worktree: \(error)") }
     // 後片づけ: この試しが起動したふりの子が残っていないか（親がこの試しのものだけ。210番）
     let gone = await until(25) {
         let p = Process()

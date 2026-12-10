@@ -205,6 +205,8 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
     private var loadError: String?
     /// 会話の ID などを保存できなかった
     private var saveWarning: String?
+    /// 外した組の worktree に変更があって、消さずに残した（#67）
+    private var worktreeWarning: String?
     /// failed/ に移せなかった文（毎回警告し直さないため。アプリを閉じるまで覚える）
     private var relayIgnored: Set<String> = []
     /// 送っている途中の文（outbox/sending/ の中の場所）。開き直したときの片づけで動かさないため
@@ -320,7 +322,7 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
     }
 
     public func warning() async -> String? {
-        loadError ?? saveWarning ?? order.lazy.compactMap { self.pairs[$0]?.relayWarning }.first
+        loadError ?? saveWarning ?? worktreeWarning ?? order.lazy.compactMap { self.pairs[$0]?.relayWarning }.first
     }
 
     public func history(pairId: String) async -> [PairMessage] {
@@ -335,8 +337,9 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         try await createPair(name: name, folder: folder, a: .claude, b: .codex)
     }
 
-    /// 組み合わせを決めて作る（#26）。a・b は claude か codex（Claude＋Codex・Claude＋Claude・Codex＋Codex など）
-    public func createPair(name: String, folder: URL, a: AgentKind, b: AgentKind) async throws -> String {
+    /// 組み合わせを決めて作る（#26）。a・b は claude か codex（Claude＋Codex・Claude＋Claude・Codex＋Codex など）。
+    /// worktree が true なら、選んだリポジトリの隣に worktree を作り、そこで組を動かす（#67）
+    public func createPair(name: String, folder: URL, a: AgentKind, b: AgentKind, worktree: Bool = false) async throws -> String {
         guard [a, b].allSatisfy({ $0 == .claude || $0 == .codex }) else {
             throw PairHubError.failed("組み合わせは Claude か Codex から選んでください")
         }
@@ -344,15 +347,28 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         guard FileManager.default.fileExists(atPath: folder.path, isDirectory: &isDir), isDir.boolValue else {
             throw PairHubError.failed("フォルダが見つかりません")
         }
+        var made: (folder: URL, repository: URL, branch: String)?
+        if worktree {
+            // git を待つので、actor の外で動かす
+            do { made = try await Task.detached(priority: .userInitiated) { try Worktree.create(in: folder, name: name) }.value }
+            catch { throw PairHubError.failed((error as? Worktree.Failure)?.description ?? Worktree.Failure.createFailed.description) }
+        }
+        // 途中で失敗したら、作ったばかりの worktree を片づける（変更は無いはず。あれば残す）
+        func discardWorktree() {
+            if let made { Worktree.removeIfClean(made.folder, repository: made.repository) }
+        }
         let id = UUID().uuidString
-        var stored = StoredPair(id: id, name: name, folder: folder.path)
+        var stored = StoredPair(id: id, name: name, folder: (made?.folder ?? folder).path)
         stored.members = [StoredMember(role: MemberRole.a.rawValue, kind: a.rawValue),
                           StoredMember(role: MemberRole.b.rawValue, kind: b.rawValue)]
+        stored.worktreeRepository = made?.repository.path
         // 作業用の場所を用意できてから登録する（194番 必須1。失敗しても組を残さない）
-        let dir = try prepareWorkDir(id)
+        let dir: URL
+        do { dir = try prepareWorkDir(id) } catch { discardWorktree(); throw error }
         // 保存できてから一覧に入れる（182番 必須1）
         do { try persist(storedList() + [stored]) } catch {
             try? FileManager.default.removeItem(at: dir)
+            discardWorktree()
             throw error
         }
         pairs[id] = Runtime(stored: stored)
@@ -468,11 +484,44 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
     public func removePair(_ pairId: String) async throws {
         guard let id = Self.rawId(pairId), pairs[id] != nil else { throw PairHubError.notFound }
         try persist(storedList().filter { $0.id != id })
+        let stored = pairs[id]?.stored
+        // worktree を消す前に、今の子と止めている途中の子が終わるのを待つ（#67。動いている子のフォルダを消さない）
+        let children = MemberRole.allCases.flatMap { role -> [AgentConnection] in
+            guard let member = pairs[id]?.members[role] else { return [] }
+            return member.stopping + (member.connection.map { [$0] } ?? [])
+        }
         try await closePair(pairId)
         pairs[id] = nil
         order.removeAll { $0 == id }
         boardMirrored[id] = nil
         if let dir = try? workDir(id) { try? FileManager.default.removeItem(at: dir) }
+        // アプリが作った worktree は、まだ commit していない変更が無ければ消す。ブランチは残す（#67）
+        if let stored, let repository = stored.worktreeRepository {
+            let folder = URL(fileURLWithPath: stored.folder), repo = URL(fileURLWithPath: repository)
+            // 子（止めている途中の子も）が終わるのを、画面の外で待つ
+            let stopped = await Task.detached(priority: .utility) { children.allSatisfy { $0.waitUntilStopped() } }.value
+            guard stopped else {
+                worktreeWarning = "ワークスペース「\(stored.name)」の worktree は、エージェントが終わったと確かめられなかったので、残しました"
+                return
+            }
+            // 待っているあいだに、ほかの組がこのフォルダ（かその中）で作られたかもしれないので、待ったあとに確かめる
+            guard !folderInUse(folder) else {
+                worktreeWarning = "ワークスペース「\(stored.name)」の worktree は、ほかのワークスペースが使っているので、残しました"
+                return
+            }
+            let removed = await Task.detached(priority: .utility) { Worktree.removeIfClean(folder, repository: repo) }.value
+            worktreeWarning = removed ? nil
+                : "ワークスペース「\(stored.name)」の worktree は、commit していない変更や git が無視するファイル（.env など）があるか、消せなかったので、残しました"
+        }
+    }
+
+    /// 残っている組のどれかが、このフォルダかその中で動くか（#67。ほかの組の worktree を消さない）
+    private func folderInUse(_ folder: URL) -> Bool {
+        let root = folder.resolvingSymlinksInPath().standardizedFileURL.path
+        return pairs.values.contains { runtime in
+            let path = URL(fileURLWithPath: runtime.stored.folder).resolvingSymlinksInPath().standardizedFileURL.path
+            return path == root || path.hasPrefix(root + "/")
+        }
     }
 
     public func renamePair(_ pairId: String, name: String) async throws {
