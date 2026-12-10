@@ -1,0 +1,73 @@
+# リリースを出したら、そのタグまでの main を、書き換えて公開リポジトリ（Toma-0/agent-dashboard）に写す。
+# 書き換えと確かめは scripts/publish-public.sh。確かめに1つでも当たれば、何も送らずに止まる。
+#
+# 要るもの（リポジトリの Settings → Secrets and variables → Actions）:
+#   PUBLIC_REPO_DEPLOY_KEY  公開リポジトリに書ける deploy key の秘密鍵（必須）
+#   PUBLISH_DENY_PATTERNS   足して止めたい文字の正規表現。1行1つ（任意。マシン名・会社名など、ファイルに書くと公開されるもの）
+#
+# 手で動かすとき（Actions → publish-public → Run workflow）は、既定で送らずに一覧だけ出す。
+name: publish-public
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 写す commit・タグ（main にあるもの）
+        required: true
+        default: main
+      push:
+        description: 確かめが通ったら公開リポジトリに送る
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-public
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    # 公開リポジトリに写ったこのファイルでは動かさない
+    if: github.repository == 'Toma-0/agent-dashboard-mac'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install git-filter-repo
+        run: pip install git-filter-repo==2.47.0
+
+      - name: Publish
+        env:
+          TARGET: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.ref }}
+          DO_PUSH: ${{ github.event_name == 'release' || inputs.push }}
+          PUBLIC_REPO_DEPLOY_KEY: ${{ secrets.PUBLIC_REPO_DEPLOY_KEY }}
+          PUBLISH_DENY_PATTERNS: ${{ secrets.PUBLISH_DENY_PATTERNS }}
+        run: |
+          set -euo pipefail
+          git config --global user.name "publish-public"
+          git config --global user.email "noreply@github.com"
+          git fetch -q --tags origin
+          if [ "$DO_PUSH" = "true" ] && [ -z "$PUBLIC_REPO_DEPLOY_KEY" ]; then
+            echo "PUBLIC_REPO_DEPLOY_KEY がありません" >&2
+            exit 1
+          fi
+          # 鍵があれば、送らないときも公開側の main をこの鍵で取る（鍵が使えるかを、送らずに確かめられる）
+          if [ -n "$PUBLIC_REPO_DEPLOY_KEY" ]; then
+            mkdir -p ~/.ssh
+            printf '%s\n' "$PUBLIC_REPO_DEPLOY_KEY" > ~/.ssh/publish_key
+            chmod 600 ~/.ssh/publish_key
+            ssh-keyscan -t ed25519 github.com >> ~/.ssh/known_hosts 2>/dev/null
+            export GIT_SSH_COMMAND="ssh -i ~/.ssh/publish_key -o IdentitiesOnly=yes"
+            export PUBLIC_REMOTE="git@github.com:Toma-0/agent-dashboard.git"
+          fi
+          if [ "$DO_PUSH" = "true" ]; then
+            scripts/publish-public.sh "$TARGET" --push
+          else
+            scripts/publish-public.sh "$TARGET"
+          fi
