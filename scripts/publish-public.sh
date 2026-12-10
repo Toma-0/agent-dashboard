@@ -20,6 +20,7 @@
 #      - メールが noreply だけか
 #      - commit の文に「Claude-Session:」が残っていないか
 #      - 全部の版のファイルに、家のパス（/Users/<名前>/・/home/<名前>/）・個人のメールの形・PUBLISH_DENY_PATTERNS が無いか
+#        （試しでよく使う /Users/me/ などの置き場の名前だけは通す。allowed_hit を見る）
 #      - 公開側の今の main が、書き換えた履歴の中にあるか（強制 push せずに足せるか）
 #      - PUBLISH_TAG のタグが公開側にまだ無いか。PUBLISH_NOTES_FILE に止めたい文字が無いか
 #   4. 公開側に無い commit の一覧を出す。--push のときだけ送る
@@ -74,9 +75,18 @@ return re.sub(rb"(?m)^Claude-Session:.*\n?", b"", message)
 # 当たるか（0）・当たらないか（1）を返す。読めない・正規表現が壊れているなど（2 以上）は、止める。
 # パイプで grep -q に渡すと、当たったところで grep が先に終わり、書く側が SIGPIPE で落ちて pipefail で「当たらない」に見えるので、
 # いったんファイルに書いてから読む
+# 当たった文字のうち、試しでよく使う置き場の名前（/Users/me/ など。だれの家でもないもの）だけなら、当たらないとみなす
+allowed_hit='^/(Users|home)/(me|user|you|example|test|alice|bob|name)/$'
 scan() {
   local rc=0
-  grep -IqE "$2" "$1" || rc=$?
+  grep -IoE "$2" "$1" > "$work/hits" || rc=$?
+  if [ "$rc" -gt 1 ]; then
+    echo "止めた: 確かめに失敗しました（grep $rc）" >&2
+    exit 1
+  fi
+  [ "$rc" -eq 1 ] && return 1
+  rc=0
+  grep -vE "$allowed_hit" "$work/hits" > /dev/null || rc=$?
   if [ "$rc" -gt 1 ]; then
     echo "止めた: 確かめに失敗しました（grep $rc）" >&2
     exit 1
