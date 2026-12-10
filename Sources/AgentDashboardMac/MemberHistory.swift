@@ -3,7 +3,6 @@ import SwiftUI
 
 struct MemberHistoryButton: View {
     let kind: AgentKind
-    var path: String?
     var messages: [PairMessage]? = nil
     /// 直接の組の人（役で絞り込む。#27）
     var target: TargetKey? = nil
@@ -21,7 +20,7 @@ struct MemberHistoryButton: View {
                     target.map { message.involves($0) }
                         ?? (message.source == kind || message.from == .agent(kind) || message.to == .agent(kind))
                 }
-                history = PaneHistory(kind: kind, title: title ?? kindName(kind), path: path, messages: memberMessages,
+                history = PaneHistory(kind: kind, title: title ?? kindName(kind), messages: memberMessages,
                                       pairID: memberMessages == nil ? nil : direct.selectedPairID, sameKind: sameKind)
             }
         }
@@ -36,7 +35,6 @@ private struct PaneHistory: Identifiable {
     let id = UUID()
     let kind: AgentKind
     let title: String
-    let path: String?
     let messages: [PairMessage]?
     let pairID: String?
     var sameKind = false
@@ -58,8 +56,6 @@ private struct PaneHistoryView: View {
     @State private var loading = true
     @State private var maxBytes = 512 * 1024
 
-    private static let withFraction = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
-    private static let withoutFraction = Date.ISO8601FormatStyle()
     private static let japanTime = Date.FormatStyle(
         date: .abbreviated, time: .standard,
         locale: Locale(identifier: "ja_JP"), timeZone: TimeZone(identifier: "Asia/Tokyo") ?? .gmt
@@ -135,21 +131,7 @@ private struct PaneHistoryView: View {
                     Entry(speaker: participant($0.from, role: $0.fromRole) + " → " + participant($0.to, role: $0.toRole), date: $0.date,
                           text: $0.text, images: $0.images)
                 }
-                loading = false
-                return
             }
-            guard let path = history.path else { loading = false; return }
-            let kind = history.kind
-            let limit = maxBytes
-            let result = await Task.detached(priority: .userInitiated) {
-                History.read(kind: kind, path: path, maxBytes: limit)
-            }.value
-            guard !Task.isCancelled else { return }
-            items = result.items.map { item in
-                let date = item.timestamp.flatMap { (try? Self.withFraction.parse($0)) ?? (try? Self.withoutFraction.parse($0)) }
-                return Entry(speaker: item.role == .user ? "あなた" : kindName(kind), date: date, text: item.text)
-            }
-            more = result.more
             loading = false
         }
     }

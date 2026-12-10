@@ -4,7 +4,7 @@ Agent Dashboard（macOS）のリポジトリで作業する AI・レビューす
 
 ## 置き場所
 
-- `Sources/DashboardCore/`: データと操作（cmux の読み取り・直接のワークスペース・取り次ぎ・issue の読み取りなど）。画面を持たない
+- `Sources/DashboardCore/`: データと操作（直接のワークスペース・取り次ぎ・issue の読み取りなど）。画面を持たない
 - `Sources/AgentDashboardMac/`: 画面（SwiftUI）
 - `Sources/dashboard-dump/`: 試し用の命令（`--*-probe`）
 - `scripts/`: 組み立て（`build-app.sh`）・初期設定（`setup.sh`）・代わりの子（`mock-claude.py`・`mock-codex.py`・`mock-gh.py`）・子が使う台本（`agent-scripts/`）

@@ -223,9 +223,9 @@ struct MemberActivity: View {
                 case .connecting: ProgressView().controlSize(.small); Text("起動中")
                 case .failed(let reason), .disconnected(let reason):
                     Text(reason).foregroundStyle(.secondary)
-                    if member.target.pane == nil { Button("つなぎ直す", action: reconnect) }
+                    Button("つなぎ直す", action: reconnect)
                 case .connected:
-                    if member.target.pane == nil && member.status == .running {
+                    if member.status == .running {
                         Button("作業を止める", action: interrupt)
                     }
                 }

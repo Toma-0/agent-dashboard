@@ -363,7 +363,7 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         let members = MemberRole.allCases.compactMap { role -> MemberState? in
             guard let m = runtime.members[role] else { return nil }
             let unique = runtime.members.values.filter { $0.kind == m.kind }.count == 1
-            let target = TargetKey(pairId: pairId, agent: m.kind, generation: m.generation, conversation: m.conversation, pane: nil,
+            let target = TargetKey(pairId: pairId, agent: m.kind, generation: m.generation, conversation: m.conversation,
                                    role: role.rawValue)
             let pending = m.pending.map { Self.pending($0, target: target, date: m.pendingDates[$0.id], folder: runtime.stored.folder,
                                                        cwdMayHaveMoved: m.cwdMayHaveMoved, advice: m.advice[$0.id]) }
@@ -375,10 +375,10 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
                 : roleProgress ?? (unique ? TaskProgress.read(taskDict, kind: m.kind) : nil)
             return MemberState(target: target, status: m.status, connection: m.state, contextPercent: m.contextPercent,
                                fiveHour: m.fiveHour, sevenDay: m.sevenDay, task: task, progress: progress, pending: pending,
-                               cmuxAgent: nil, duty: runtime.dutyNames[role])
+                               duty: runtime.dutyNames[role])
         }
         return PairState(id: pairId, name: runtime.stored.name, origin: .direct, folder: runtime.stored.folder,
-                         members: members, capabilities: .manage, watchedBy: nil)
+                         members: members, capabilities: .manage)
     }
 
     /// つなぎの要求を PendingRequest に移しかえる。質問の ID は並び順の番号
@@ -399,7 +399,7 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         case .unsupported(let name):
             kind = .unsupported(name)
         }
-        var result = PendingRequest(key: RequestKey(target: target, requestId: request.id), kind: kind, date: date, cmuxOrigin: nil)
+        var result = PendingRequest(key: RequestKey(target: target, requestId: request.id), kind: kind, date: date)
         result.triage = triage
         result.advice = triage == nil ? nil : advice
         return result

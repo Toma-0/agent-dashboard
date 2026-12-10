@@ -2,56 +2,30 @@ import Foundation
 
 // 画面の入口（167番 2〜4節、178番と追記1）。
 // 画面は組・状態・履歴・答えを待つ要求・送る・答える・許可／拒否・止める・端末の操作を、PairHub からだけ使う。
-// PairHub は組の ID の頭（cmux: / direct:）で持ち主を決め、ほかの持ち主には渡さない。
+// PairHub は組の ID の頭（direct:）で持ち主を決め、ほかの持ち主には渡さない。
 
 public enum PairOrigin: String, Sendable, Hashable {
-    case cmux
     case direct
 
     var prefix: String { rawValue + ":" }
-}
-
-/// cmux のペインを見分ける6項目のうち、種類以外の5つ（種類は TargetKey.agent）。今の画面の照らし合わせ（DashboardModel.swift:54-60）と同じ
-public struct CmuxPane: Hashable, Sendable {
-    public let surfaceRef: String
-    public let workspaceRef: String
-    public let workspaceId: String?
-    public let paneRef: String
-    public let tty: String
-
-    public init(_ agent: Agent) {
-        surfaceRef = agent.surfaceRef
-        workspaceRef = agent.workspaceRef
-        workspaceId = agent.workspaceId
-        paneRef = agent.paneRef
-        tty = agent.tty
-    }
-
-    func matches(_ agent: Agent) -> Bool {
-        agent.surfaceRef == surfaceRef && agent.workspaceRef == workspaceRef && agent.workspaceId == workspaceId
-            && agent.paneRef == paneRef && agent.tty == tty
-    }
 }
 
 /// 送り先。確認を開いた時点の値を持ち、送る直前に持ち主が照らし合わせる（169番 必須1）
 public struct TargetKey: Hashable, Sendable {
     public let pairId: String
     public let agent: AgentKind
-    /// 直接: つなぎの世代。cmux: 0
+    /// つなぎの世代
     public let generation: Int
-    /// 直接: Claude の session_id／Codex の threadId（まだ分からなければ nil）。cmux: surfaceRef
+    /// Claude の session_id／Codex の threadId（まだ分からなければ nil）
     public let conversation: String?
-    /// cmux だけ
-    public let pane: CmuxPane?
-    /// 直接だけ。役（a・b。#26）。同じ種類が2人いても1人に決まる
+    /// 役（a・b。#26）。同じ種類が2人いても1人に決まる
     public let role: String?
 
-    public init(pairId: String, agent: AgentKind, generation: Int, conversation: String?, pane: CmuxPane?, role: String? = nil) {
+    public init(pairId: String, agent: AgentKind, generation: Int, conversation: String?, role: String? = nil) {
         self.pairId = pairId
         self.agent = agent
         self.generation = generation
         self.conversation = conversation
-        self.pane = pane
         self.role = role
     }
 }
@@ -92,7 +66,7 @@ public struct PendingRequest: Identifiable, Equatable, Sendable {
     }
 
     public struct QuestionItem: Equatable, Sendable {
-        /// 答えの鍵。cmux は並び順の番号（"0"・"1"…）
+        /// 答えの鍵
         public let id: String
         public let header: String?
         public let text: String
@@ -109,8 +83,6 @@ public struct PendingRequest: Identifiable, Equatable, Sendable {
     public let key: RequestKey
     public let kind: Kind
     public let date: Date?
-    /// cmux だけ。今の答え方（記録の質問・選択肢の画面・文の質問）を保つため
-    public let cmuxOrigin: InputRequest.Origin?
     /// 直接のワークスペースの許可の求めだけ。持ち主に回した理由（PermissionTriage）。画面に出す決まった文
     public internal(set) var triage: PermissionTriage.Verdict? = nil
     /// 直接のワークスペースの許可の求めだけ。AI の説明（PermissionJudge）。AI の文なので「開く」の中だけに出す
@@ -138,8 +110,6 @@ public struct MemberState: Equatable, Sendable {
     public let progress: TaskProgress?
     /// 古い順。画面は先頭を1つずつ出す
     public let pending: [PendingRequest]
-    /// cmux だけ。端末の末尾・sections など、今の表示を続けるため
-    public let cmuxAgent: Agent?
     /// 直接の組だけ。担当の役の画面に出す名前（例: PdM）。担当なし・役の型が無い・まだ開いていないときは nil
     public var duty: String? = nil
 }
@@ -147,14 +117,12 @@ public struct MemberState: Equatable, Sendable {
 public struct PairCapabilities: OptionSet, Sendable, Hashable {
     public let rawValue: Int
     public init(rawValue: Int) { self.rawValue = rawValue }
-    /// 末尾を読む・キーを送る（cmux の組だけ）
-    public static let terminal = PairCapabilities(rawValue: 1 << 0)
     /// 閉じる・一覧から外す・開き直す（直接の組だけ）
     public static let manage = PairCapabilities(rawValue: 1 << 1)
 }
 
 public struct PairState: Identifiable, Equatable, Sendable {
-    /// 持ち主の頭つき（"cmux:…"・"direct:…"）
+    /// 持ち主の頭つき（"direct:…"）
     public let id: String
     public let name: String
     public let origin: PairOrigin
@@ -162,8 +130,6 @@ public struct PairState: Identifiable, Equatable, Sendable {
     public let folder: String?
     public let members: [MemberState]
     public let capabilities: PairCapabilities
-    /// cmux だけ。見張りのワークスペース名
-    public let watchedBy: String?
 }
 
 public struct PairSnapshot: Equatable, Sendable {
@@ -206,7 +172,7 @@ public enum PairHubError: Error, Equatable, CustomStringConvertible {
     }
 }
 
-/// 持ち主（cmux・直接）が守る約束
+/// 持ち主（直接）が守る約束
 public protocol PairSource: AnyObject, Sendable {
     var origin: PairOrigin { get }
     func snapshot() async throws -> [PairState]
@@ -223,14 +189,9 @@ extension PairSource {
     public func warning() async -> String? { nil }
 }
 
-/// 画面の末尾を読める持ち主（cmux は端末の画面、直接の組は会話・道具・状態から作った行。284番）
+/// 画面の末尾を読める持ち主（直接の組は会話・道具・状態から作った行。284番）
 public protocol ScreenPairSource: PairSource {
     func readScreen(_ target: TargetKey, lines: Int) async throws -> [String]
-}
-
-/// 端末の操作ができる持ち主（cmux だけ。178番 追記1 任意1）
-public protocol TerminalPairSource: ScreenPairSource {
-    func sendKey(_ key: String, to target: TargetKey, replyTo: RequestKey?, check: SendCheck?) async throws
 }
 
 /// 直接の組の組み合わせ（#27。Gemini は外した: #24 のコメント 2026-12-09）
@@ -321,18 +282,11 @@ public actor PairHub {
         try await owner(target.pairId).interrupt(target)
     }
 
-    // MARK: - 端末の操作（cmux の組だけ）
+    // MARK: - 画面の末尾
 
     public func readScreen(_ target: TargetKey, lines: Int) async throws -> [String] {
         guard let source = try owner(target.pairId) as? ScreenPairSource else { throw PairHubError.notSupported }
         return try await source.readScreen(target, lines: lines)
-    }
-
-    /// キーは選択肢の中の移動として扱い、要求を片づけたことにはしない
-    public func sendKey(_ key: String, to target: TargetKey, replyTo: RequestKey? = nil, check: SendCheck? = nil) async throws {
-        if let replyTo, replyTo.target != target { throw PairHubError.staleTarget }
-        guard let source = try owner(target.pairId) as? TerminalPairSource else { throw PairHubError.notSupported }
-        try await source.sendKey(key, to: target, replyTo: replyTo, check: check)
     }
 
     // MARK: - 直接の組だけ

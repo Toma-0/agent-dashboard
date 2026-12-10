@@ -9,7 +9,7 @@ if let index = CommandLine.arguments.firstIndex(of: "--image-real-probe"),
 }
 
 // --partner-real-probe の引数も、ほかの処理より前に確かめる（232番 必須1）。本物の利用枠を使う入口なので、通すのは
-// 「今ある空のフォルダ1つ」と、PARTNER_PROBE_ONLY の 未指定・claude・codex だけ。ほかは子も cmux も呼ばずに止める
+// 「今ある空のフォルダ1つ」と、PARTNER_PROBE_ONLY の 未指定・claude・codex だけ。ほかは子を呼ばずに止める
 if CommandLine.arguments.contains("--partner-real-probe") {
     let args = CommandLine.arguments
     let index = args.firstIndex(of: "--partner-real-probe")!
@@ -586,9 +586,8 @@ if let index = CommandLine.arguments.firstIndex(of: "--claude-probe"), index + 1
     exit(probeFailures.isEmpty ? 0 : 1)
 }
 
-// 試し用: PairHub の試し（178番）。本物の cmux・Claude・Codex は使わない。出すのは合否と数だけ（本文は出さない）
+// 試し用: PairHub の試し（178番）。本物の Claude・Codex は使わない。出すのは合否と数だけ（本文は出さない）
 // --hub-mock-probe <mock-claude.py> <mock-codex.py>
-// --hub-dump: 本物の cmux を読むだけ。今の Pairs と CmuxSource の見え方を比べる
 func expectHub(_ label: String, _ expected: PairHubError, _ body: () async throws -> Void) async {
     do { try await body(); check(false, "\(label): 受けてしまった") }
     catch let e as PairHubError { check(e == expected, "\(label): 断った（\(e)）") }
@@ -603,178 +602,11 @@ func until(_ seconds: Double, _ cond: () async -> Bool) async -> Bool {
     return false
 }
 
-/// 偽の cmux。集め直しの結果を差し替えられ、送ったものを覚える
-final class FakeCmux: @unchecked Sendable {
-    private let lock = NSLock()
-    private var agents: [Agent] = []
-    private var afterEscape: [Agent]?
-    private var fail = false
-    private(set) var sent: [(String, String, Bool)] = []   // (surfaceRef, 種類, force)
-    private(set) var screens: [String] = []
-    var escapeDelay: Double = 0
-    var messageDelay: Double = 0
-    func set(_ list: [Agent], afterEscape: [Agent]? = nil) { lock.withLock { agents = list; self.afterEscape = afterEscape } }
-    func setFail(_ v: Bool) { lock.withLock { fail = v } }
-    var log: [(String, String, Bool)] { lock.withLock { sent } }
-    var reads: [String] { lock.withLock { screens } }
-    var ops: CmuxSource.Operations {
-        CmuxSource.Operations(
-            collect: { [self] _, only in
-                try lock.withLock {
-                    if fail { throw PairHubError.failed("cmux を読めません") }
-                    return agents.filter { only == nil || ($0.workspaceId ?? $0.workspaceRef) == only }
-                }
-            },
-            sendMessage: { [self] agent, _, force in
-                if messageDelay > 0 { Thread.sleep(forTimeInterval: messageDelay) }
-                lock.withLock { sent.append((agent.surfaceRef, "message", force)) }
-            },
-            sendKey: { [self] agent, key, force in
-                if key == "escape", escapeDelay > 0 { Thread.sleep(forTimeInterval: escapeDelay) }
-                lock.withLock {
-                    sent.append((agent.surfaceRef, "key:" + key, force))
-                    if key == "escape", let next = afterEscape { agents = next; afterEscape = nil }
-                }
-            },
-            readScreen: { [self] surface, lines in lock.withLock { screens.append(surface) }; return Array(repeating: "x", count: lines) },
-            request: CmuxSource.Operations.live.request,
-            messages: { _ in [] },
-            settle: {})
-    }
-}
-
 if CommandLine.arguments.contains("--hub-mock-probe"), let index = CommandLine.arguments.firstIndex(of: "--hub-mock-probe"),
    index + 2 < CommandLine.arguments.count {
     let mockClaude = CommandLine.arguments[index + 1], mockCodex = CommandLine.arguments[index + 2]
     let base = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("hub-mock-\(UUID().uuidString.prefix(8))")
     try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
-
-    // 偽の Claude の記録: 答えの無い AskUserQuestion が1つ
-    let history = base.appendingPathComponent("claude.jsonl")
-    let ask = #"{"timestamp":"2026-12-09T00:00:00Z","message":{"content":[{"type":"tool_use","name":"AskUserQuestion","id":"tu1","input":{"questions":[{"question":"好きな色は？","header":"色","options":[{"label":"青"},{"label":"水色"}]}]}}]}}"#
-    try? (ask + "\n").write(to: history, atomically: true, encoding: .utf8)
-    func claude(pane: String = "pane:1", tty: String = "ttys001", status: AgentStatus = .waiting,
-                reason: WaitingReason? = .question, dialog: Bool = false, tail: [String] = ["a"]) -> Agent {
-        var sections = ScreenSections.empty
-        sections.isDialog = dialog
-        return Agent.forTesting(kind: .claude, status: status, waitingReason: reason, workspaceRef: "workspace:1",
-                                workspaceId: "W1", paneRef: pane, surfaceRef: "surface:1", tty: tty, screenTail: tail,
-                                sections: sections, historyPath: history.path)
-    }
-    let codex = Agent.forTesting(kind: .codex, status: .idle, waitingReason: nil, workspaceRef: "workspace:1",
-                                 workspaceId: "W1", paneRef: "pane:2", surfaceRef: "surface:2", tty: "ttys002")
-
-    print("== cmux: 様子の移しかえ")
-    let fake = FakeCmux()
-    fake.set([claude(), codex])
-    let cmux = CmuxSource(operations: fake.ops)
-    let hub = PairHub(sources: [cmux])
-    var snap = await hub.snapshot()
-    check(snap.pairs.map(\.id) == ["cmux:W1"] && snap.pairs[0].capabilities == .terminal, "組の ID は cmux: の頭つき・端末の操作ができる")
-    let claudeMember = snap.pairs[0].members.first { $0.target.agent == .claude }!
-    let target = claudeMember.target
-    check(target.pane?.tty == "ttys001" && target.conversation == "surface:1", "宛先に6項目を持つ")
-    guard let req = claudeMember.pending.first, case .question(let items) = req.kind else { print("要求が無い"); exit(1) }
-    check(req.cmuxOrigin == .claudeRecord && items.map(\.id) == ["0"] && items[0].options == ["青", "水色"], "記録の質問が番号の ID で出る")
-
-    print("== cmux ①: 6項目の1つが違えば送らない")
-    fake.set([claude(tty: "ttys009"), codex])
-    let check1 = SendCheck(status: .waiting, waitingReason: .question, screenTail: nil)
-    await expectHub("tty が違う", .staleTarget) { try await hub.send("x", to: target, check: check1) }
-    check(fake.log.isEmpty, "何も送っていない")
-
-    print("== cmux ②: 状態・画面の末尾が変われば送らない")
-    fake.set([claude(status: .idle, reason: nil), codex])
-    await expectHub("状態が変わった", .changedStatus) { try await hub.send("x", to: target, check: check1) }
-    fake.set([claude(reason: .dialog, dialog: true, tail: ["新しい画面"]), codex])
-    await expectHub("選択肢の画面の末尾が変わった", .changedQuestion) {
-        try await hub.sendKey("enter", to: target, check: SendCheck(status: .waiting, waitingReason: .dialog, screenTail: ["前の画面"]))
-    }
-    await expectHub("確認の様子なしで選択肢の画面へ", .changedStatus) { try await hub.send("x", to: target) }
-    check(fake.log.isEmpty, "何も送っていない")
-    fake.set([claude(), codex])
-    try? await hub.send("x", to: target, check: check1)
-    check(fake.log.map(\.0) == ["surface:1"] && fake.log.map(\.2) == [false], "合っていれば、そのペインにふつうに送る")
-
-    print("== cmux ③: Esc のあと別のペインに置き換わったら、答えの文を送らない")
-    fake.set([claude(), codex], afterEscape: [claude(pane: "pane:9", status: .idle, reason: nil), codex])
-    let before3 = fake.log.count
-    await expectHub("置き換わった", .staleTarget) { try await hub.answer(req.key, answers: ["0": ["青"]]) }
-    check(fake.log[before3...].map(\.1) == ["key:escape"], "送ったのは Esc だけ")
-
-    print("== cmux ④: 返信先と宛先が違えば断る")
-    fake.set([claude(), codex])
-    let otherTarget = snap.pairs[0].members.first { $0.target.agent == .codex }!.target
-    await expectHub("返信先が別の相手", .staleTarget) { try await hub.send("x", to: otherTarget, replyTo: req.key, check: nil) }
-    await expectHub("キーの返信先が別の相手", .staleTarget) { try await hub.sendKey("down", to: otherTarget, replyTo: req.key) }
-
-    print("== cmux ④b: 宛先は同じでも、返信先の要求が消えた・変わったら送らない（180番 必須1）")
-    fake.set([claude(), codex])
-    let changed = RequestKey(target: target, requestId: "claude-record:ちがう")
-    await expectHub("要求が変わった", .staleRequest) { try await hub.send("x", to: target, replyTo: changed, check: nil) }
-    fake.set([claude(status: .idle, reason: nil), codex])
-    await expectHub("要求が消えた（入力待ちでない）", .staleRequest) { try await hub.send("x", to: target, replyTo: req.key, check: nil) }
-    await expectHub("キーでも、要求が消えた", .staleRequest) { try await hub.sendKey("down", to: target, replyTo: req.key) }
-    fake.set([claude(), codex])
-    let before4b = fake.log.count
-    await expectHub("選択肢の質問に文で答える", .failed(PairActions.Failure.requestNeedsChoice.description)) {
-        try await hub.send("x", to: target, replyTo: req.key, check: check1)
-    }
-    check(fake.log.count == before4b, "どれも送っていない")
-    // 文で答える質問（記録の無い Claude の文の質問）に、同じ鍵で同時に2回 → 2回目は断る
-    var textAgent = claude()
-    textAgent = Agent.forTesting(kind: .claude, status: .waiting, waitingReason: .question, workspaceRef: "workspace:1",
-                                 workspaceId: "W1", paneRef: "pane:1", surfaceRef: "surface:1", tty: "ttys001", screenTail: ["a"])
-    fake.set([textAgent, codex])
-    let textSnap = await hub.snapshot()
-    if let textReq = textSnap.pairs[0].members.first(where: { $0.target.agent == .claude })?.pending.first {
-        check(textReq.cmuxOrigin == .textQuestion, "文の質問として出た")
-        fake.messageDelay = 0.8
-        let firstText = Task { try await hub.send("答え", to: textReq.key.target, replyTo: textReq.key, check: check1) }
-        try? await Task.sleep(for: .milliseconds(200))
-        await expectHub("文の答えの2回目", .staleRequest) { try await hub.send("答え", to: textReq.key.target, replyTo: textReq.key, check: check1) }
-        if case .success = await firstText.result { check(true, "1回目は送れた") } else { check(false, "1回目が送れなかった") }
-        fake.messageDelay = 0
-    } else { check(false, "文の質問が出なかった") }
-
-    print("== cmux ③b: Esc のあと同じペインで別の文の質問が出たら、前の答えを入れない（182番 必須2）")
-    let otherQuestion = Agent.forTesting(kind: .claude, status: .waiting, waitingReason: .question, workspaceRef: "workspace:1",
-                                         workspaceId: "W1", paneRef: "pane:1", surfaceRef: "surface:1", tty: "ttys001", screenTail: ["a"])
-    fake.set([claude(), codex], afterEscape: [otherQuestion, codex])
-    let before3b = fake.log.count
-    await expectHub("別の質問に移った", .changedQuestion) { try await hub.answer(req.key, answers: ["0": ["青"]]) }
-    check(fake.log[before3b...].map(\.1) == ["key:escape"], "送ったのは Esc だけ")
-
-    print("== cmux ③c: Esc のあと同じペインは残るが画面を読めない → 送らない（184番 必須1）")
-    fake.set([claude(), codex], afterEscape: [claude(status: .unknown, reason: nil), codex])
-    let before3c = fake.log.count
-    await expectHub("画面を読めない", .failed(PairActions.Failure.questionStillOpen.description)) { try await hub.answer(req.key, answers: ["0": ["青"]]) }
-    check(fake.log[before3c...].map(\.1) == ["key:escape"], "送ったのは Esc だけ")
-
-    print("== cmux ⑤: 同じ鍵の答えを同時に2回 → 2回目は断る")
-    fake.set([claude(), codex], afterEscape: [claude(status: .idle, reason: nil), codex])
-    fake.escapeDelay = 0.8
-    let first = Task { try await hub.answer(req.key, answers: ["0": ["青"]]) }
-    try? await Task.sleep(for: .milliseconds(200))
-    await expectHub("2回目", .staleRequest) { try await hub.answer(req.key, answers: ["0": ["青"]]) }
-    let firstResult = await first.result
-    fake.escapeDelay = 0
-    if case .success = firstResult { check(true, "1回目は通った") } else { check(false, "1回目が通らなかった（\(firstResult)）") }
-    check(fake.log.suffix(2).map(\.1) == ["key:escape", "message"] && fake.log.suffix(2).allSatisfy { $0.0 == "surface:1" },
-          "1回目は Esc のあと、同じペインに答えの文を1回だけ送った")
-
-    print("== cmux ⑥: 矢印・Tab・空の Enter のあと、同じペインの末尾を読み直せる")
-    fake.set([claude(status: .idle, reason: nil), codex])
-    let idle = SendCheck(status: .idle, waitingReason: nil, screenTail: nil)
-    let before6 = fake.log.count
-    for key in ["down", "tab", "enter"] {
-        try? await hub.sendKey(key, to: target, check: idle)
-        _ = try? await hub.readScreen(target, lines: 5)
-    }
-    check(fake.log[before6...].map(\.1) == ["key:down", "key:tab", "key:enter"] && fake.log[before6...].allSatisfy { $0.0 == "surface:1" },
-          "キーは同じペインへ")
-    check(fake.reads.suffix(3) == ["surface:1", "surface:1", "surface:1"], "読み直しも同じペイン")
-    await expectHub("直接の操作は cmux ではできない", .notSupported) { try await hub.decide(req.key, allow: false) }
 
     print("== 直接の組: 作る・送る・答える・許可／拒否")
     let folder = base.appendingPathComponent("pair")   // ふりの Codex は、フォルダの名前で場面を決める
@@ -799,8 +631,7 @@ if CommandLine.arguments.contains("--hub-mock-probe"), let index = CommandLine.a
     // 役の型は一時フォルダから読む（ユーザーさんの presets を読まない。無いので、アプリに入っている型だけ）
     let direct = DirectSource(store: PairStore(url: storeURL), factory: factory, workRoot: workRoot,
                               presetsFolder: base.appendingPathComponent("presets"))
-    fake.setFail(true)   // cmux 側が失敗しても、直接の組は読めて操作できる
-    let hub2 = PairHub(sources: [CmuxSource(operations: fake.ops), direct])
+    let hub2 = PairHub(sources: [direct])
     func pairState(_ hub: PairHub) async -> PairState? { await hub.snapshot().pairs.first { $0.origin == .direct } }
     func member(_ hub: PairHub, _ kind: AgentKind) async -> MemberState? { await pairState(hub)?.members.first { $0.target.agent == kind } }
     func texts(_ hub: PairHub, _ id: String) async -> [String] { await hub.history(pairId: id).filter { $0.from != .user }.map(\.text) }
@@ -831,9 +662,9 @@ if CommandLine.arguments.contains("--hub-mock-probe"), let index = CommandLine.a
           "断ったときは、組を残さず、子も起動しない")
     do {
         let pairId = try await hub2.createDirectPair(name: "試し", folder: folder)
-        snap = await hub2.snapshot()
-        check(snap.sourceErrors[.cmux] != nil && snap.pairs.contains { $0.id == pairId }, "cmux の失敗は sourceErrors だけ。直接の組は出る")
-        check(snap.pairs.first { $0.id == pairId }?.capabilities == .manage, "直接の組は管理ができ、端末の操作は無い")
+        let snap = await hub2.snapshot()
+        check(snap.pairs.contains { $0.id == pairId }, "作った組が出る")
+        check(snap.pairs.first { $0.id == pairId }?.capabilities == .manage, "直接の組は管理ができる")
         check(await until(15) { await member(hub2, .codex)?.target.conversation == "T1" }, "Codex の会話の ID が入った")
         check(await until(15) { await pairState(hub2)?.members.allSatisfy { $0.connection == .connected } == true }, "2人とも、起動し終えてからつながっている")
         // 後片づけの数え方（親がこの試しの子だけ）で、動いているふりの子が見えること（見えないと「残っていない」が素通りになる。210番）
@@ -1857,21 +1688,6 @@ if CommandLine.arguments.contains("--hub-mock-probe"), let index = CommandLine.a
     } else { check(true, "ふりの子は残っていない") }
     try? FileManager.default.removeItem(at: base)
     print(probeFailures.isEmpty ? "合格" : "不合格: \(probeFailures.count) 件")
-    exit(probeFailures.isEmpty ? 0 : 1)
-}
-
-if CommandLine.arguments.contains("--hub-dump") {
-    // 本物の cmux を読むだけ。2回集めるので、その間にペインが変わると違って見えることがある（そのときは1回だけ読み直す）
-    func compare() async -> (Bool, Int, Int) {
-        let pairs = Pairs.group((try? Collector.collect()) ?? [])
-        let states = (try? await CmuxSource().snapshot()) ?? []
-        let a = Set(pairs.map { "cmux:" + $0.id + "|" + $0.members.map(\.surfaceRef).sorted().joined(separator: ",") })
-        let b = Set(states.map { $0.id + "|" + $0.members.compactMap(\.target.pane?.surfaceRef).sorted().joined(separator: ",") })
-        return (a == b, pairs.count, states.count)
-    }
-    var (same, n1, n2) = await compare()
-    if !same { (same, n1, n2) = await compare() }
-    check(same, "今の Pairs と CmuxSource で、組と顔ぶれが同じ（組の数 \(n1)・\(n2)）")
     exit(probeFailures.isEmpty ? 0 : 1)
 }
 
@@ -2989,32 +2805,6 @@ if CommandLine.arguments.contains("--role-presets-probe") {
     exit(probeFailures.isEmpty ? 0 : 1)
 }
 
-// 試し用: 一覧を文字で出す（画面の末尾や履歴の本文は出さない）
-func pct(_ v: Double?) -> String { v.map { String(format: "%.0f%%", $0) } ?? "-" }
-do {
-    for a in try Collector.collect() {
-        print([a.kind.rawValue, a.status.rawValue + (a.waitingReason.map { "(\($0.rawValue))" } ?? ""), a.workspaceTitle, a.surfaceTitle, a.surfaceRef, a.tty,
-               "ctx=\(pct(a.ctx))", "5h=\(pct(a.fiveHour))", "7d=\(pct(a.sevenDay))", "mon=\(a.monitors)",
-               "watched=\(a.watchedBy ?? "-")", "task=\(a.task ?? "-")",
-               "history=\(a.historyPath == nil ? "-" : "あり")"].joined(separator: " | "))
-    }
-} catch {
-    print("ERROR: \(error)")
-}
-
-// 試し用: --sections で、画面の末尾を分けた結果を出す（各部分の行数と、短く切った先頭・末尾の行）
-if CommandLine.arguments.contains("--sections") {
-    func cut(_ s: String?) -> String { s.map { String($0.prefix(40)) } ?? "-" }
-    for a in (try? Collector.collect(tailLines: 24)) ?? [] {
-        let s = a.sections
-        print("== \(a.kind.rawValue) \(a.surfaceRef) dialog=\(s.isDialog)")
-        for (name, part) in [("chat", s.chat), ("status", s.status), ("input", s.input), ("other", s.other)] {
-            print("  \(name)[\(part.count)] 先頭: \(cut(part.first))")
-            if part.count > 1 { print("  \(name)       末尾: \(cut(part.last))") }
-        }
-    }
-}
-
 // --issues-parse-probe: 残りの作業の issue（IssueBoard、#21）の読み取りの試し。gh も GitHub も使わない（作り物の JSON）
 // --triage-probe: 許可の求めの仕分け（PermissionTriage）の試し。読むだけと分かるものだけアプリが許可し、ほかは持ち主へ回すか
 if CommandLine.arguments.contains("--triage-probe") {
@@ -3485,20 +3275,4 @@ if let index = CommandLine.arguments.firstIndex(of: "--issues-mock-probe"), inde
     try? FileManager.default.removeItem(at: logURL)
     print(probeFailures.isEmpty ? "合格" : "不合格: \(probeFailures.count) 件")
     exit(probeFailures.isEmpty ? 0 : 1)
-}
-
-// 試し用: --pairs で、組の数・顔ぶれ・会話の数・待っている質問の ID を出す（本文は出さない）
-if CommandLine.arguments.contains("--pairs") {
-    let pairs = Pairs.group((try? Collector.collect()) ?? [])
-    print("pairs=\(pairs.count)")
-    for pair in pairs {
-        let members = pair.members.map { "\($0.kind.rawValue)(\($0.status.rawValue))" }.joined(separator: ",")
-        let messages = Pairs.messages(for: pair)
-        let unknown = messages.filter { $0.from == .unknown }.count
-        print("== \(pair.id.prefix(8)) \(pair.name) | members=\(members) | messages=\(messages.count) (from unknown=\(unknown))")
-        for request in Pairs.requests(for: pair) {
-            let options = request.questions.map { String($0.options.count) }.joined(separator: ",")
-            print("  request \(request.agent.rawValue) \(request.origin) id=\(request.id) questions=\(request.questions.count) options=\(options)")
-        }
-    }
 }

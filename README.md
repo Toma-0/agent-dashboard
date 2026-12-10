@@ -80,7 +80,6 @@ swift build
 .build/debug/dashboard-dump --hub-mock-probe "$PWD/scripts/mock-claude.py" "$PWD/scripts/mock-codex.py"   # 本物を使わない
 .build/debug/dashboard-dump --claude-mock-probe "$PWD/scripts/mock-claude.py"
 .build/debug/dashboard-dump --codex-mock-probe "$PWD/scripts/mock-codex.py"
-.build/debug/dashboard-dump --hub-dump        # 本物の cmux を読むだけ
 .build/debug/dashboard-dump --onboarding-probe   # 準備の画面の、台本の確かめと配置（一時フォルダだけを使う）
 ```
 

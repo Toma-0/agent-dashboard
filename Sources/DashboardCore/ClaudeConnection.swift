@@ -240,7 +240,7 @@ public final class ClaudeConnection: AgentConnection, @unchecked Sendable {
         case "rate_limit_event":
             let info = json["rate_limit_info"] as? [String: Any] ?? [:]
             // 5時間・7日の使用率は unifiedWindows に窓ごと 0〜1 で入っている（2026-12、Claude Code 2.1.339 で本物を確かめた）。
-            // 画面と cmux の組（ステータスラインの記録）は % なので 100 倍する。無いときは前の形（utilization を直接）を読む
+            // 画面は % なので 100 倍する。無いときは前の形（utilization を直接）を読む
             if let windows = info["unifiedWindows"] as? [String: Any], !windows.isEmpty {
                 for name in windows.keys.sorted() {
                     guard let window = windows[name] as? [String: Any] else { continue }
