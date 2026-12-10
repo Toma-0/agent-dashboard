@@ -152,6 +152,14 @@ public enum Worktree {
         }
     }
 
+    /// worktree に Git LFS で扱うファイル（属性 filter=lfs）があるか（#84）。読めないときは false。
+    /// 属性を見るだけで、LFS もフィルタも動かさない
+    public static func usesLFS(_ folder: URL) -> Bool {
+        guard FileManager.default.isExecutableFile(atPath: git),
+              let out = try? runGit(["-C", folder.path, "ls-files", "-z", "--", ":(attr:filter=lfs)"], timeout: 30) else { return false }
+        return !out.isEmpty
+    }
+
     /// まだ commit していない変更（追跡していないファイル・git が無視するファイルを含む）が無ければ、worktree を消す。消せたら true。
     /// 変更がある・読めない・消せないときは何もしない（false）。ブランチは消さない。
     /// repository（作ったときの元のリポジトリ）は外すのには使わない（元が別の worktree で、先に消えていることがあるため）

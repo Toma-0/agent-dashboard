@@ -178,7 +178,13 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
 
     /// 子に渡した環境変数から決まりを作る。組の全員（AGENT_DASHBOARD_TEAM）があればそれを使う。
     /// 無ければ相方の種類から2人の組を作り、それも無ければ Claude＋Codex の組（a が Claude、b が Codex）とみなす
+    /// AGENT_DASHBOARD_WORKTREE_LFS が 1 なら、LFS の中身の取り方（worktreeLFSInstructions）を足す（#84）
     static func partnerInstructions(environment: [String: String], kind: AgentKind) -> String {
+        let base = baseInstructions(environment: environment, kind: kind)
+        return environment[worktreeLFSEnvironment] == "1" ? base + "\n" + worktreeLFSInstructions : base
+    }
+
+    private static func baseInstructions(environment: [String: String], kind: AgentKind) -> String {
         let role = environment[agentEnvironment].flatMap(MemberRole.init(rawValue:)) ?? (kind == .claude ? .a : .b)
         if let team = environment[teamEnvironment].flatMap(parseTeam), team.contains(where: { $0.role == role && $0.kind == kind }) {
             return teamInstructions(role: role, team: team)
@@ -187,6 +193,9 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
             .flatMap { $0 == .claude || $0 == .codex ? $0 : nil } ?? (kind == .claude ? .codex : .claude)
         return partnerInstructions(role: role, kind: kind, partnerKind: partnerKind)
     }
+
+    /// アプリが作った worktree に Git LFS のファイルがあるとき、子に渡す決まり（#84）
+    public static let worktreeLFSInstructions = "- この作業のフォルダ（アプリが作った git の worktree）では、Git LFS のファイルが中身の代わりにポインタで入っている（アプリは安全のため LFS を動かさずに作った）。LFS のファイルの中身が要るときは、`git lfs pull` で取る。取れない（ネットにつながらない・git lfs が無いなど）ときは、ユーザーに伝える。"
 
     /// AGENT_DASHBOARD_TEAM の値（例: a:claude,b:codex,c:codex）。役 a から順に、2〜5 人
     static func teamValue(_ team: [(role: MemberRole, kind: AgentKind)]) -> String {
@@ -235,6 +244,8 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
     public static let agentEnvironment = "AGENT_DASHBOARD_AGENT"
     public static let partnerKindEnvironment = "AGENT_DASHBOARD_PARTNER_KIND"
     public static let teamEnvironment = "AGENT_DASHBOARD_TEAM"
+    /// アプリが作った worktree に Git LFS のファイルがあれば 1（#84）
+    public static let worktreeLFSEnvironment = "AGENT_DASHBOARD_WORKTREE_LFS"
     public static var defaultWorkRoot: URL {
         FileManager.default.temporaryDirectory.appendingPathComponent("agent-dashboard")
     }
@@ -398,9 +409,17 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
             throw PairHubError.failed("フォルダが見つかりません")
         }
         var made: (folder: URL, repository: URL, branch: String)?
+        var lfs = false
         if worktree {
-            // git を待つので、actor の外で動かす
-            do { made = try await Task.detached(priority: .userInitiated) { try Worktree.create(in: folder, name: name) }.value }
+            // git を待つので、actor の外で動かす。LFS のファイルがあるかも、作ったあとに見る（#84）
+            do {
+                let result = try await Task.detached(priority: .userInitiated) {
+                    let created = try Worktree.create(in: folder, name: name)
+                    return (created: created, lfs: Worktree.usesLFS(created.folder))
+                }.value
+                made = result.created
+                lfs = result.lfs
+            }
             catch { throw PairHubError.failed((error as? Worktree.Failure)?.description ?? Worktree.Failure.createFailed.description) }
         }
         // 途中で失敗したら、作ったばかりの worktree を片づける（変更は無いはず。あれば残す）
@@ -411,6 +430,7 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         var stored = StoredPair(id: id, name: name, folder: (made?.folder ?? folder).path)
         stored.members = zip(MemberRole.allCases, kinds).map { StoredMember(role: $0.rawValue, kind: $1.rawValue) }
         stored.worktreeRepository = made?.repository.path
+        stored.worktreeLFS = lfs ? true : nil
         // 作業用の場所を用意できてから登録する（194番 必須1。失敗しても組を残さない）
         let dir: URL
         do { dir = try prepareWorkDir(id) } catch { discardWorktree(); throw error }
@@ -422,6 +442,9 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         }
         pairs[id] = Runtime(stored: stored)
         order.append(id)
+        if lfs {
+            worktreeWarning = "ワークスペース「\(name)」の worktree では、Git LFS のファイルが中身の代わりにポインタで入っています。中身が要るときは、エージェントが git lfs pull で取ります"
+        }
         try await openPair(PairOrigin.direct.prefix + id)
         return PairOrigin.direct.prefix + id
     }
@@ -457,6 +480,7 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
             if team.count == 2, let partner = team.first(where: { $0.role != role }) {
                 environment[Self.partnerKindEnvironment] = partner.kind.rawValue
             }
+            if runtime.stored.worktreeLFS == true { environment[Self.worktreeLFSEnvironment] = "1" }
             let connection = kind == .claude ? factory.claude(environment) : factory.codex(environment)
             var member = Member(kind: kind)
             member.stopping = stopping

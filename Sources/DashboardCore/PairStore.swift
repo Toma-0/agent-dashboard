@@ -41,6 +41,9 @@ public struct StoredPair: Codable, Equatable, Sendable {
     public var members: [StoredMember]?
     /// アプリが作った worktree の元のリポジトリ（#67）。folder がその worktree。外すとき、変更が無ければ worktree を消す
     public var worktreeRepository: String?
+    /// その worktree に Git LFS のファイルがある（#84）。アプリは LFS を動かさずに作るので、中身の代わりにポインタが入っている。
+    /// 開くたびに、子に「中身は git lfs pull で取る」と伝える
+    public var worktreeLFS: Bool?
 
     /// 役 a・b・c… の順の人。members が無いときは、前の形の値から作る（a が Claude、b が Codex の2人）
     public var resolvedMembers: [StoredMember] {

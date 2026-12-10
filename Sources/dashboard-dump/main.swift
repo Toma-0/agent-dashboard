@@ -1708,6 +1708,37 @@ if CommandLine.arguments.contains("--hub-mock-probe"), let index = CommandLine.a
             for m in made { Worktree.removeIfClean(m.folder, repository: m.repository) }
         }
 
+        // Git LFS のファイルがある worktree は、保存に印を付け、画面で知らせ、子に「中身は git lfs pull で取る」と伝える（#84）。
+        // アプリは LFS を動かさない（この試しの git も、LFS のフィルタを空にして動かす）
+        check(!Worktree.usesLFS(repo9), "LFS の属性が無いリポジトリは、LFS を使うとみなさない")
+        let noLFS = ["-c", "filter.lfs.clean=", "-c", "filter.lfs.smudge=", "-c", "filter.lfs.process=", "-c", "filter.lfs.required=false"]
+        try "*.bin filter=lfs diff=lfs merge=lfs -text\n".write(to: repo9.appendingPathComponent(".gitattributes"), atomically: true, encoding: .utf8)
+        try "version https://git-lfs.github.com/spec/v1\noid sha256:0\nsize 1\n".write(to: repo9.appendingPathComponent("asset.bin"), atomically: true, encoding: .utf8)
+        git(noLFS + ["-C", repo9.path, "add", ".gitattributes", "asset.bin"])
+        git(noLFS + ["-C", repo9.path, "commit", "-q", "-m", "lfs"])
+        check(Worktree.usesLFS(repo9), "LFS の属性があるファイルを見分けた")
+        final class EnvRecord: @unchecked Sendable {
+            private let lock = NSLock()
+            private var values: [[String: String]] = []
+            func add(_ env: [String: String]) { lock.lock(); values.append(env); lock.unlock() }
+            var all: [[String: String]] { lock.lock(); defer { lock.unlock() }; return values }
+        }
+        let envs = EnvRecord()
+        let factoryLFS = DirectSource.Factory(
+            claude: { envs.add($0); return ClaudeConnection(executable: mockClaude, extraArgs: ["--scenario", "pair"], environment: $0) },
+            codex: { envs.add($0); return CodexConnection(executable: mockCodex, environment: $0) })
+        let storeLFS = base.appendingPathComponent("store9lfs/direct-pairs.json")
+        let hubLFS = PairHub(sources: [DirectSource(store: PairStore(url: storeLFS), factory: factoryLFS,
+                                                    workRoot: base.appendingPathComponent("work9lfs"))])
+        let pairLFS = try await hubLFS.createDirectPair(name: "wt lfs", folder: repo9, worktree: true)
+        check((try? PairStore(url: storeLFS).load())?.first?.worktreeLFS == true, "保存に、LFS のファイルがある印が入った")
+        check(await hubLFS.snapshot().sourceErrors[.direct]?.contains("Git LFS") == true, "LFS のファイルがポインタで入ったことを画面で知らせる")
+        check(envs.all.count == 2 && envs.all.allSatisfy { $0[DirectSource.worktreeLFSEnvironment] == "1" },
+              "2人の子に、LFS の印を渡した（\(envs.all.count) 人）")
+        check(DirectSource.worktreeLFSInstructions.contains("git lfs pull"), "子への決まりに、中身の取り方が入っている")
+        try await hubLFS.removeDirectPair(pairLFS)
+        check(saved9?.worktreeLFS == nil, "LFS の属性が無かった組には、印を付けない")
+
         // リポジトリでないフォルダでは作らない（組も残さない）
         await expectHub("リポジトリでないフォルダの worktree", .failed(Worktree.Failure.notRepository.description)) {
             _ = try await hub9.createDirectPair(name: "x", folder: folder, worktree: true)
