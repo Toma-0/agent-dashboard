@@ -180,7 +180,8 @@ func rolePresetsProbe() {
         check(read(files[.a]?.instructions) == claudeText && read(files[.b]?.instructions) == artistText && read(files[.c]?.instructions) == noDutyText,
               "1人ずつの文のファイルの中身")
         let plugin = roles.appendingPathComponent("plugin-a")
-        check(files[.a]?.plugin == plugin && files[.b]?.plugin == nil && files[.c]?.plugin == nil, "プラグインはスキルがある担当の Claude だけ")
+        // URL どうしでは比べない（macOS では、フォルダがあるときに作った URL の末尾に / が付き、同じ場所でも == が false になることがある）
+        check(files[.a]?.plugin?.path == plugin.path && files[.b]?.plugin == nil && files[.c]?.plugin == nil, "プラグインはスキルがある担当の Claude だけ")
         check(read(plugin.appendingPathComponent(".claude-plugin/plugin.json")) == #"{"name":"role-zz-trpg-gm"}"#, "プラグインの名前は role-<型>-<役>")
         check(read(plugin.appendingPathComponent("skills/draw-map/SKILL.md")) == "---\nname: draw-map\n---\n地図を描く。"
               && read(plugin.appendingPathComponent("skills/write-rules/SKILL.md")) == "ルールを書く。", "プラグインのスキルは、読んだ SKILL.md の中身")
