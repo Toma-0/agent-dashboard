@@ -111,6 +111,8 @@ struct DashboardView: View {
     @State private var showingIssues = false
     /// ワークスペースをまたぐ作業表（#66）
     @State private var showingWorkBoard = false
+    /// 持ち主の判断が要るものの一覧（直接のワークスペースをまたぐ）
+    @State private var showingInbox = false
     /// 起動までの準備（初回のセットアップ画面）。必須のものがそろうまでは、起動のたびに出す
     @State private var showingOnboarding = false
     @AppStorage("onboardingCompleted") private var onboardingCompleted = false
@@ -228,6 +230,17 @@ struct DashboardView: View {
                 }
                 .buttonStyle(DashboardButtonStyle(primary: false))
                 .help("このアプリのリポジトリの、開いている issue を親 → 子の形で見る")
+                Button {
+                    showingInbox = true
+                } label: {
+                    let count = direct.pairs.reduce(0) { sum, pair in sum + pair.members.reduce(0) { $0 + $1.pending.count } }
+                    Text(count == 0 ? "判断待ち" : "判断待ち \(count) 件")
+                        .font(.system(size: 14, weight: .semibold))
+                        .monospacedDigit()
+                        .frame(minWidth: 62, minHeight: 36)
+                }
+                .buttonStyle(DashboardButtonStyle(primary: false))
+                .help("持ち主が決める許可・質問を、ワークスペースをまたいで見る（読むだけの許可はアプリが済ませます）")
                 Button {
                     showingWorkBoard = true
                 } label: {
@@ -399,6 +412,13 @@ struct DashboardView: View {
         }
         .sheet(isPresented: $showingWorkBoard) {
             WorkBoardSheet()
+        }
+        .sheet(isPresented: $showingInbox) {
+            HumanInboxSheet(pairs: direct.pairs) { pair, request in
+                selectDirect(pair.id)
+                dismissedDirectQuestions.remove(request.key)
+                openDirectQuestion = request.key
+            }
         }
         .sheet(isPresented: $showingOnboarding) {
             OnboardingSheet { onboardingCompleted = true }

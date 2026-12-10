@@ -15,6 +15,9 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         public var pingOnOpen = false
         /// pong を待つ長さ
         public var pingTimeout: Duration = .seconds(180)
+        /// 「実行してよいか」のうち、読むだけと分かるもの（PermissionTriage）を、アプリが許可する。
+        /// ほかは今までどおり持ち主に回す。アプリが拒否を決めることはない
+        public var autoAllowReadOnly = false
         /// 使っていない組を自動で閉じるまでの長さ（子のメモリを空けるため）。nil なら閉じない
         public var idleClose: Duration? = .seconds(30 * 60)
 
@@ -52,6 +55,7 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
                 })
             // ふりは ping・pong の頼みを知らないので、本物のときだけ
             factory.pingOnOpen = mockClaude == nil && mockCodex == nil
+            factory.autoAllowReadOnly = true
             return factory
         }
 
@@ -79,6 +83,9 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         /// 止めたが、まだ子が終わったと分かっていない前のつなぎ。開き直すたびに引き継ぎ、全部の終わりを待ってから起動する
         /// （続けて開き直すと、間の起動前のつなぎはすぐ終わり扱いになり、最初の子の終わりを待たなくなるため。273番 必須）
         var stopping: [AgentConnection] = []
+        /// 持ち主が、読むだけと言い切れない命令（cd を含むかもしれない）を許可した。Claude の命令は実行場所が届かないので、
+        /// このあとは作業フォルダで動くと決められず、自動の許可をしない（つなぎ直すと子は作業フォルダから始まるので戻る）
+        var cwdMayHaveMoved = false
     }
 
     private struct Runtime {
@@ -315,7 +322,8 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
             let unique = runtime.members.values.filter { $0.kind == m.kind }.count == 1
             let target = TargetKey(pairId: pairId, agent: m.kind, generation: m.generation, conversation: m.conversation, pane: nil,
                                    role: role.rawValue)
-            let pending = m.pending.map { Self.pending($0, target: target, date: m.pendingDates[$0.id]) }
+            let pending = m.pending.map { Self.pending($0, target: target, date: m.pendingDates[$0.id], folder: runtime.stored.folder,
+                                                       cwdMayHaveMoved: m.cwdMayHaveMoved) }
             // 役の名前で一言が書かれていれば、前の形（種類の名前）の進み具合は古いので読まない
             let roleTask = tasks[role.rawValue]
             let task = roleTask ?? (unique ? tasks[m.kind.rawValue] : nil)
@@ -331,8 +339,10 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
     }
 
     /// つなぎの要求を PendingRequest に移しかえる。質問の ID は並び順の番号
-    static func pending(_ request: ConnectionRequest, target: TargetKey, date: Date?) -> PendingRequest {
+    static func pending(_ request: ConnectionRequest, target: TargetKey, date: Date?, folder: String,
+                        cwdMayHaveMoved: Bool = false) -> PendingRequest {
         let kind: PendingRequest.Kind
+        var triage: PermissionTriage.Verdict?
         switch request.kind {
         case .question(let questions):
             kind = .question(questions.enumerated().map { index, q in
@@ -341,10 +351,14 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
             })
         case .permission(let tool, let command, let cwd, let detail):
             kind = .permission(tool: tool, command: command, cwd: cwd, detail: detail, allowable: request.allowable)
+            triage = PermissionTriage.classify(tool: tool, command: command, cwd: cwd, allowable: request.allowable, folder: folder,
+                                               cwdMayHaveMoved: cwdMayHaveMoved)
         case .unsupported(let name):
             kind = .unsupported(name)
         }
-        return PendingRequest(key: RequestKey(target: target, requestId: request.id), kind: kind, date: date, cmuxOrigin: nil)
+        var result = PendingRequest(key: RequestKey(target: target, requestId: request.id), kind: kind, date: date, cmuxOrigin: nil)
+        result.triage = triage
+        return result
     }
 
     /// 組の作業用の場所。ID が UUID の形で、場所が作業用の親の直下にあるときだけ返す（189番 必須2）
@@ -671,8 +685,15 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
     }
 
     public func decide(_ key: RequestKey, allow: Bool) async throws {
-        let (_, _, connection) = try current(key.target)
+        let (id, role, connection) = try current(key.target)
         let generation = key.target.generation, requestId = key.requestId
+        // 送る前に印を付ける（届いたか分からない失敗でも、場所が変わったかもしれないとみなす）。
+        // 読むだけと言い切れない Bash は、引用・展開を経て cd しているかもしれないので、すべて印を付ける（PR #77 の指摘）
+        if allow, let request = pairs[id]?.members[role]?.pending.first(where: { $0.id == requestId }),
+           case .permission(let tool, let command, _, _) = request.kind, tool == "Bash",
+           let folder = pairs[id]?.stored.folder, !PermissionTriage.keepsDirectory(command ?? "", folder: folder) {
+            pairs[id]?.members[role]?.cwdMayHaveMoved = true
+        }
         try await Self.run { try connection.decide(requestId: requestId, generation: generation, allow: allow) }
     }
 
@@ -1415,8 +1436,23 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
                                        : tool.name + (tool.detail.map { " " + $0 } ?? "")
             addScreen(id, role, mark: kind == .claude ? "⏺" : "•", line)
         case .request(let request):
-            member.pending.append(request)
-            member.pendingDates[request.id] = Date()
+            // 読むだけと分かる許可の求めは、持ち主に回さずアプリが許可する（PermissionTriage）。
+            // 許可を送るのは1回だけ（失敗しても送り直さない。届いたか分からないため）。結果は画面の末尾に出す
+            if factory.autoAllowReadOnly, case .permission(let tool, let command, let cwd, _) = request.kind,
+               let folder = pairs[id]?.stored.folder, let connection = member.connection,
+               case .autoAllow(let reason) = PermissionTriage.classify(tool: tool, command: command, cwd: cwd,
+                                                                       allowable: request.allowable, folder: folder,
+                                                                       cwdMayHaveMoved: member.cwdMayHaveMoved) {
+                // 画面に出すのは決まった文だけ（命令・場所の生の文は入れない。AGENTS.md 10）
+                let requestId = request.id, label = tool == "Read" ? "ファイルの読み取り" : "命令"
+                Task.detached(priority: .userInitiated) { [weak self] in
+                    let ok = (try? connection.decide(requestId: requestId, generation: generation, allow: true)) != nil
+                    await self?.autoAllowed(id: id, role: role, generation: generation, ok: ok, reason: reason, label: label)
+                }
+            } else {
+                member.pending.append(request)
+                member.pendingDates[request.id] = Date()
+            }
         case .requestResolved(let requestId, _):
             member.pending.removeAll { $0.id == requestId }
             member.pendingDates[requestId] = nil
@@ -1441,6 +1477,13 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         }
         pairs[id]?.members[role] = member
         if becameIdle { noticeIdle(id: id, role: role) }
+    }
+
+    /// アプリが許可した結果を、画面の末尾に1行で出す。開き直したあと（世代ちがい）は出さない
+    private func autoAllowed(id: String, role: MemberRole, generation: Int, ok: Bool, reason: String, label: String) {
+        guard pairs[id]?.members[role]?.generation == generation else { return }
+        _ = addScreen(id, role, mark: ok ? "✓" : "✗",
+                      ok ? "\(label)を自動で許可しました（\(reason)）" : "\(label)の自動の許可を送れませんでした")
     }
 
     /// 作業中 → 待機中に変わった1回につき、そのとき作業中のほかの人にだけ知らせる。

@@ -1,0 +1,341 @@
+import Foundation
+
+/// 「実行してよいか」の求めを、アプリが決めてよいもの（読むだけと分かるもの）と、持ち主が決めるものに分ける。
+/// - 決め方は、この型の決まった規則だけ（モデルには聞かない。届いた文に言いくるめられないように）
+/// - 迷うもの・規則に当てはまらないものは、すべて持ち主に回す。アプリが拒否を決めることはない
+/// - 画面に出す理由は決まった文だけ（命令の文そのものは理由に入れない）
+public enum PermissionTriage {
+    public enum Verdict: Equatable, Sendable {
+        /// 読むだけと分かる。アプリが許可してよい
+        case autoAllow(reason: String)
+        /// 持ち主が決める。highRisk は、消す・送る・権限を上げるなど、特に気をつけてほしいもの
+        case human(reason: String, highRisk: Bool)
+
+        public var isAutoAllow: Bool { if case .autoAllow = self { return true } else { return false } }
+    }
+
+    /// tool・command・cwd は ConnectionRequest.Kind.permission の値。folder は組の作業フォルダ。
+    /// cwdMayHaveMoved: 持ち主が cd などを許可したあと。実行場所が届かない命令（Claude の Bash）は、作業フォルダで動くと決められない
+    public static func classify(tool: String, command: String?, cwd: String?, allowable: Bool, folder: String,
+                                cwdMayHaveMoved: Bool = false) -> Verdict {
+        guard allowable else { return .human(reason: "中身を確かめられない形なので、拒否だけできます", highRisk: false) }
+        switch tool {
+        case "Read":
+            guard let path = command, isInside(path, folder: folder) else {
+                return .human(reason: "作業フォルダの外か、隠しファイルを読みます", highRisk: false)
+            }
+            return .autoAllow(reason: "作業フォルダの中のファイルを読むだけ")
+        case "Write", "Edit", "fileChange":
+            return .human(reason: "ファイルを書き換えます", highRisk: false)
+        case "Bash", "command":
+            guard let command else { return .human(reason: "命令が届いていません", highRisk: false) }
+            let verdict = classifyCommand(command, folder: cwd ?? folder)
+            if verdict.isAutoAllow, cwd == nil, cwdMayHaveMoved {
+                return .human(reason: "前に読むだけと決められない命令を許可したので、どこで動くか決められません", highRisk: false)
+            }
+            return verdict
+        default:
+            return .human(reason: "読むだけと決められない道具です", highRisk: false)
+        }
+    }
+
+    // MARK: - 命令
+
+    /// 命令に使ってよい文字。これ以外（; & | < > ` $ ( ) 引用符・* 改行・日本語など）が1つでもあれば持ち主へ
+    static let plainCharacters = Set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_./:@,=+%?~^ ")
+
+    /// 消す・送る・権限を上げるなど、特に気をつけてほしい命令の頭
+    static let riskyHeads: Set<String> = ["rm", "rmdir", "sudo", "su", "mv", "dd", "chmod", "chown", "kill", "killall",
+                                          "curl", "wget", "ssh", "scp", "rsync", "mkfs", "shutdown", "reboot"]
+    /// 消す・送る・書き換える git の命令
+    static let riskyGit: Set<String> = ["push", "reset", "clean", "rebase", "checkout", "switch", "restore", "rm",
+                                        "commit", "merge", "cherry-pick", "revert", "stash", "filter-branch", "gc", "prune"]
+
+    /// 中身を読むだけの命令と、付けてよい1文字の旗（まとめた形 -la も可）。引数の場所は作業フォルダの中・隠しファイルでないものだけ。
+    /// 中をたどる旗（ls -R・grep -r -R -d）・ファイルから読む旗（grep -f）・長い旗（--files0-from= など）は付けられない
+    static let readers: [String: Set<Character>] = [
+        "ls": Set("laAh1tSFd"),
+        "cat": Set("nbsv"),
+        "head": Set("nc"),
+        "tail": Set("nc"),
+        "wc": Set("lwcm"),
+        "grep": Set("inclvwHhoEFqsx"),
+    ]
+
+    /// 命令が作業場所を変えないと言い切れるか。言い切れるのは、自動で許可できる読むだけの命令だけ。
+    /// 単語の検索では引用（c""d）・展開・関数を経た cd を見落とすので、ほかの命令はすべて「変えたかもしれない」とみなす。
+    /// 持ち主がこれに当たらない Bash を許可したら、そのつなぎでは以後、実行場所の届かない命令を自動で許可しない
+    public static func keepsDirectory(_ command: String, folder: String) -> Bool {
+        classifyCommand(command, folder: folder).isAutoAllow
+    }
+
+    /// 読むだけの git の命令。引数は場所・版・旗。書き出しの旗（--output など）は持ち主へ
+    /// status・ls-files・diff・blame は入れない（作業ツリーを見るので、core.fsmonitor の設定で外の道具を動かせる。持ち主が決めた・PR #77 の指摘）
+    static let gitReaders: Set<String> = ["log", "show", "rev-parse", "describe",
+                                          "shortlog", "merge-base"]
+    /// 旗だけ付けてよい git の命令（名前を付けると作る・消すになるので、場所や名前は付けられない）
+    static let gitListOnly: [String: Set<String>] = [
+        "branch": ["-a", "-r", "-v", "-vv", "--all", "--remotes", "--list", "--show-current", "--verbose"],
+        "tag": ["-l", "--list"],
+        // -v は URL をそのまま出す（URL に入れた合言葉も出る）ので、名前だけの git remote だけ（PR #77 の指摘）
+        "remote": [],
+    ]
+    /// 読むだけの git の命令に付けてよい旗（ここにないもの、例えば --contents=・--output=・--ext-diff は持ち主へ）。
+    /// 区切りの -- も入れない（-- の後ろは旗の形でも場所になるので、旗として確かめられない。PR #77 の指摘）
+    static let gitFlags: Set<String> = ["--oneline", "--stat", "--shortstat", "--name-only", "--name-status", "--graph",
+                                        "--decorate", "--all", "--no-color", "--color=never", "-s", "--short",
+                                        "-b", "--branch", "--porcelain", "--cached", "--staged", "--abbrev-commit", "--reverse",
+                                        "--first-parent", "--merges", "--no-merges", "-v", "--verbose", "-n", "--no-patch",
+                                        "--abbrev-ref", "--show-toplevel", "--tags", "--others", "--exclude-standard", "-w",
+                                        "--ignore-all-space", "--no-ext-diff", "--no-textconv", "--no-show-signature"]
+    /// 差分を作る git の命令（diff.external・textconv で外の道具を動かせる）
+    static let gitDiffing: Set<String> = ["diff", "show", "log", "shortlog"]
+    /// 差分の中身を出さず、名前・数だけを出す旗
+    static let gitSummaryFlags: Set<String> = ["--stat", "--shortstat", "--name-only", "--name-status", "--no-patch", "-s"]
+
+    /// 版:場所 の形で、場所が作業フォルダの中の隠しファイルでない普通のファイル
+    static func isBlob(_ word: String, folder: String) -> Bool {
+        let parts = word.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
+        guard parts.count == 2, !parts[0].isEmpty, !parts[1].isEmpty else { return false }
+        let path = String(parts[1])
+        guard isInside(path, folder: folder), let root = realPath(folder) else { return false }
+        var isDir: ObjCBool = false
+        let full = path.hasPrefix("/") ? path : (root as NSString).appendingPathComponent(path)
+        return FileManager.default.fileExists(atPath: full, isDirectory: &isDir) && !isDir.boolValue
+    }
+
+    /// 値を付けてよい git の旗（値は場所を受け取らないもの）
+    static let gitValueFlags = ["--format=", "--pretty=", "--max-count=", "--since=", "--until=", "--author=", "--grep=",
+                                "--date="]
+
+    /// 読むだけの gh の命令（種類 → 動き）
+    static let ghReaders: [String: Set<String>] = [
+        "issue": ["list", "view"],
+        "pr": ["list", "view", "checks", "status"],
+    ]
+    /// gh api で付けてよい旗（-X・-f・-F・--input などを付けると書き込みになるので、ここにないものは持ち主へ）
+    static let ghApiFlags: Set<String> = ["--paginate", "-i", "--include", "--silent", "--slurp"]
+
+    static func classifyCommand(_ command: String, folder: String) -> Verdict {
+        let trimmed = command.trimmingCharacters(in: .whitespaces)
+        let words = trimmed.split(separator: " ").map(String.init)
+        guard let head = words.first else { return .human(reason: "命令が空です", highRisk: false) }
+        let headName = (head as NSString).lastPathComponent
+        if riskyHeads.contains(headName) || (headName == "git" && words.count > 1 && riskyGit.contains(words[1])) {
+            return .human(reason: "消す・送る・書き換える・権限を上げる命令です", highRisk: true)
+        }
+        guard trimmed.allSatisfy({ plainCharacters.contains($0) }) else {
+            return .human(reason: "命令をつなぐ・書き出す・広げる記号が入っています", highRisk: false)
+        }
+        let args = Array(words.dropFirst())
+        let readOnly: Bool
+        switch head {
+        case "pwd":
+            readOnly = args.isEmpty
+        case _ where readers[head] != nil:
+            let letters = readers[head] ?? []
+            readOnly = args.allSatisfy { word in
+                if word.hasPrefix("-") { return isShortFlags(word, allowed: letters) || isCount(word) }
+                return !word.contains("?") && isInside(word, folder: folder)
+            }
+        case "git":
+            readOnly = gitIsReadOnly(args, folder: folder)
+        case "gh":
+            readOnly = ghIsReadOnly(args, repo: githubRepo(folder: folder))
+        default:
+            readOnly = false
+        }
+        return readOnly ? .autoAllow(reason: "読むだけの命令")
+                        : .human(reason: "読むだけと決められない命令です", highRisk: false)
+    }
+
+    /// 1文字の旗をまとめた形（-la など）で、どの文字も allowed にあるか
+    static func isShortFlags(_ word: String, allowed: Set<Character>) -> Bool {
+        guard word.hasPrefix("-"), !word.hasPrefix("--"), word.count > 1 else { return false }
+        return word.dropFirst().allSatisfy { allowed.contains($0) }
+    }
+
+    /// -5・-n5 のような行数の旗
+    static func isCount(_ word: String) -> Bool {
+        let body = word.hasPrefix("-n") ? word.dropFirst(2) : word.dropFirst()
+        return word.hasPrefix("-") && !body.isEmpty && body.allSatisfy(\.isNumber)
+    }
+
+    static func isGitFlag(_ word: String) -> Bool {
+        if gitFlags.contains(word) || isCount(word) { return true }
+        if let prefix = ["--format=", "--pretty="].first(where: { word.hasPrefix($0) }) {
+            return isSafeGitFormat(String(word.dropFirst(prefix.count)))
+        }
+        return gitValueFlags.contains { word.hasPrefix($0) && word.count > $0.count }
+    }
+
+    /// 書式に使ってよい組み込みの名前（ほかの名前は設定の pretty.名前 の別名で、中身を確かめられない）
+    static let gitBuiltinFormats: Set<String> = ["oneline", "short", "medium", "full", "fuller", "reference", "raw"]
+
+    /// 署名を確かめる書式（%G?・%GG・%GS・%GK・%GF・%GP・%GT）は、設定の gpg.program などで外の道具を動かせるので持ち主へ。
+    /// % の無い名前は、組み込みでなければ設定の別名なので持ち主へ（PR #77 のセキュリティの指摘）
+    static func isSafeGitFormat(_ value: String) -> Bool {
+        if gitBuiltinFormats.contains(value) { return true }
+        var body = Substring(value)
+        for prefix in ["format:", "tformat:"] where body.hasPrefix(prefix) { body = body.dropFirst(prefix.count) }
+        return !body.isEmpty && body.contains("%") && !body.contains("%G")
+    }
+
+    static func gitIsReadOnly(_ args: [String], folder: String) -> Bool {
+        var rest = args[...]
+        // 前に付けてよい旗は --no-pager だけ（-c・-C などで設定・場所を変えさせない）
+        if rest.first == "--no-pager" { rest = rest.dropFirst() }
+        guard let sub = rest.first else { return false }
+        let subArgs = rest.dropFirst()
+        if sub == "worktree" {
+            return subArgs.first == "list" && subArgs.dropFirst().allSatisfy { ["--porcelain", "-v", "--verbose"].contains($0) }
+        }
+        if let flags = gitListOnly[sub] { return subArgs.allSatisfy { flags.contains($0) } }
+        guard gitReaders.contains(sub) else { return false }
+        // 差分を作る命令は、設定（diff.external・textconv）で外の道具を動かせる。止める旗が両方あるときだけ（PR #77 の指摘）
+        if gitDiffing.contains(sub), !(subArgs.contains("--no-ext-diff") && subArgs.contains("--no-textconv")) { return false }
+        // log・show は、設定の log.showSignature で署名を確かめる道具（gpg.program）を動かせる。止める旗があるときだけ（PR #77 の指摘）
+        if sub == "log" || sub == "show", !subArgs.contains("--no-show-signature") { return false }
+        // 中身の差分（patch）は、たどったファイル（隠しファイルを含むことがある）を確かめられないので出させない（PR #77 の指摘）。
+        // show は名前・数だけの旗があるときだけ。show の 版:場所 の形は、場所が作業フォルダの中の普通のファイルのときだけ
+        if sub == "show" {
+            let summary = subArgs.contains { gitSummaryFlags.contains($0) }
+            let blobs = sub == "show" && !subArgs.filter { !$0.hasPrefix("-") }.isEmpty
+                && subArgs.filter { !$0.hasPrefix("-") }.allSatisfy { isBlob($0, folder: folder) }
+            if !summary && !blobs { return false }
+        }
+        return subArgs.allSatisfy { word in
+            if word.contains("?") { return false }
+            if word.hasPrefix("-") { return isGitFlag(word) }
+            // 版（HEAD~1・origin/main・abc123）や場所。版:場所 の形は、場所の側を確かめる
+            let path = word.split(separator: ":", maxSplits: 1).last.map(String.init) ?? word
+            return isInside(path, folder: folder)
+        }
+    }
+
+    /// gh は持ち主のログインで動くので、読めるのは作業フォルダのリポジトリ（origin）だけ（PR #77 の指摘）。
+    /// repo は「持ち主/名前」の小文字。分からないときは持ち主へ
+    static func ghIsReadOnly(_ args: [String], repo: String?) -> Bool {
+        guard let group = args.first, let repo else { return false }
+        // 子は親の環境を受け継ぐ。GH_REPO・GH_HOST があると、引数に関わらず別のリポジトリ・ホストを読むので持ち主へ（PR #77 の指摘）
+        let env = ProcessInfo.processInfo.environment
+        guard env["GH_REPO"].map({ $0.isEmpty }) ?? true, env["GH_HOST"].map({ $0.isEmpty }) ?? true else { return false }
+        if group == "api" {
+            let rest = args.dropFirst()
+            let endpoints = rest.filter { !$0.hasPrefix("-") }
+            // ? の付いた形（クエリ）は、道の確かめをすり抜けるので持ち主へ（PR #77 の指摘）
+            guard endpoints.count == 1, var endpoint = endpoints.first?.lowercased(), !endpoint.contains(".."),
+                  !endpoint.contains("?"), !endpoint.contains("#"), !endpoint.contains("%") else { return false }
+            if endpoint.hasPrefix("/") { endpoint.removeFirst() }
+            // issue と PR の情報だけ（contents・git・commits などはファイルの中身が読めるので持ち主へ。PR の files は差分の中身が出る）
+            let base = "repos/" + repo + "/"
+            guard endpoint.hasPrefix(base) else { return false }
+            let route = endpoint.dropFirst(base.count).split(separator: "/").map(String.init)
+            guard let first = route.first, first == "issues" || (first == "pulls" && !route.contains("files")) else { return false }
+            return rest.filter { $0.hasPrefix("-") }.allSatisfy { ghApiFlags.contains($0) }
+        }
+        guard args.count > 1, let actions = ghReaders[group], actions.contains(args[1]) else { return false }
+        // 別のリポジトリを指す形（--repo・-R・URL・持ち主/名前）と、書き出す旗は持ち主へ
+        return !args.dropFirst(2).contains { word in
+            word.contains("?") || word.contains("/") || word.contains(":") || word == "-R" || word.hasPrefix("--repo")
+                || word.hasPrefix("--output") || word.hasPrefix("-R")
+        }
+    }
+
+    /// 作業フォルダの origin の GitHub のリポジトリ（「持ち主/名前」の小文字）。.git を上へたどって config を読む（命令は動かさない）
+    static func githubRepo(folder: String) -> String? {
+        guard var dir = realPath(folder) else { return nil }
+        let fm = FileManager.default
+        while true {
+            let dotGit = (dir as NSString).appendingPathComponent(".git")
+            var isDir: ObjCBool = false
+            if fm.fileExists(atPath: dotGit, isDirectory: &isDir) {
+                var gitDir = dotGit
+                if !isDir.boolValue {
+                    // worktree: 「gitdir: 場所」。共通の場所は commondir に書いてある
+                    guard let text = try? String(contentsOfFile: dotGit, encoding: .utf8),
+                          let line = text.split(separator: "\n").first, line.hasPrefix("gitdir: ") else { return nil }
+                    let target = String(line.dropFirst("gitdir: ".count)).trimmingCharacters(in: .whitespaces)
+                    gitDir = target.hasPrefix("/") ? target : (dir as NSString).appendingPathComponent(target)
+                    if let common = try? String(contentsOfFile: (gitDir as NSString).appendingPathComponent("commondir"), encoding: .utf8) {
+                        let c = common.trimmingCharacters(in: .whitespacesAndNewlines)
+                        gitDir = c.hasPrefix("/") ? c : (gitDir as NSString).appendingPathComponent(c)
+                    }
+                }
+                guard let config = try? String(contentsOfFile: (gitDir as NSString).appendingPathComponent("config"), encoding: .utf8) else {
+                    return nil
+                }
+                return originRepo(config: config)
+            }
+            if dir == "/" { return nil }
+            dir = (dir as NSString).deletingLastPathComponent
+        }
+    }
+
+    /// git の config の [remote "origin"] の url から「持ち主/名前」を取る。github.com 以外・形が違うものは nil
+    /// gh の既定のリポジトリ（gh repo set-default が書く gh-resolved）が origin 以外の remote にあるときも nil（PR #77 の指摘）
+    static func originRepo(config: String) -> String? {
+        var inOrigin = false, inOtherRemote = false
+        var found: String?, decided = false
+        for raw in config.split(separator: "\n") {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("[") {
+                inOrigin = line == "[remote \"origin\"]"
+                inOtherRemote = !inOrigin && line.hasPrefix("[remote ")
+                continue
+            }
+            if inOtherRemote, line.lowercased().hasPrefix("gh-resolved") { return nil }
+            guard inOrigin, !decided, line.hasPrefix("url"), let eq = line.firstIndex(of: "=") else { continue }
+            decided = true
+            found = urlRepo(String(line[line.index(after: eq)...]))
+        }
+        return found
+    }
+
+    /// GitHub の URL から「持ち主/名前」の小文字。github.com 以外・形が違うものは nil
+    static func urlRepo(_ raw: String) -> String? {
+        var url = raw.trimmingCharacters(in: .whitespaces).lowercased()
+        for prefix in ["https://github.com/", "git@github.com:", "ssh://git@github.com/"] where url.hasPrefix(prefix) {
+            url.removeFirst(prefix.count)
+            if url.hasSuffix(".git") { url.removeLast(4) }
+            if url.hasSuffix("/") { url.removeLast() }
+            let parts = url.split(separator: "/", omittingEmptySubsequences: false)
+            guard parts.count == 2, parts.allSatisfy({ part in
+                !part.isEmpty && part.allSatisfy { c in c.isLetter || c.isNumber || "-_.".contains(c) } })
+            else { return nil }
+            return url
+        }
+        return nil
+    }
+
+    // MARK: - 場所
+
+    /// 作業フォルダの中で、どの区切りも隠しファイル（. で始まる名前）でない場所か。
+    /// 相対の場所は作業フォルダから読む。リンクは本当の場所に直してから確かめる（無いファイルは、書かれた形で確かめる）
+    static func isInside(_ path: String, folder: String) -> Bool {
+        guard !path.isEmpty, !path.hasPrefix("~"), !path.split(separator: "/").contains(".."),
+              let root = realPath(folder) else { return false }
+        let absolute = path.hasPrefix("/") ? path : (root as NSString).appendingPathComponent(path)
+        let resolved = resolve((absolute as NSString).standardizingPath)
+        guard resolved == root || resolved.hasPrefix(root + "/") else { return false }
+        let inner = resolved.dropFirst(root.count).split(separator: "/")
+        return !inner.contains { $0.hasPrefix(".") }
+    }
+
+    /// 本当の場所に直す。無いファイルは、あるところまでの親を本当の場所に直し、残りをつなげる
+    static func resolve(_ path: String) -> String {
+        var head = path, tail: [String] = []
+        while realPath(head) == nil, head != "/", !head.isEmpty {
+            tail.insert((head as NSString).lastPathComponent, at: 0)
+            head = (head as NSString).deletingLastPathComponent
+        }
+        let base = realPath(head) ?? head
+        return tail.reduce(base) { ($0 as NSString).appendingPathComponent($1) }
+    }
+
+    static func realPath(_ path: String) -> String? {
+        guard let p = realpath(path, nil) else { return nil }
+        defer { free(p) }
+        return String(cString: p)
+    }
+}

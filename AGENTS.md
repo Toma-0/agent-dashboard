@@ -21,6 +21,7 @@ git diff --check
 .build/debug/dashboard-dump --codex-mock-probe "$PWD/scripts/mock-codex.py"
 .build/debug/dashboard-dump --feedback-mock-probe "$PWD/scripts/mock-gh.py"
 .build/debug/dashboard-dump --issues-parse-probe
+.build/debug/dashboard-dump --triage-probe
 .build/debug/dashboard-dump --issues-mock-probe "$PWD/scripts/mock-gh.py"
 .build/debug/dashboard-dump --onboarding-probe
 ```

@@ -111,6 +111,8 @@ public struct PendingRequest: Identifiable, Equatable, Sendable {
     public let date: Date?
     /// cmux だけ。今の答え方（記録の質問・選択肢の画面・文の質問）を保つため
     public let cmuxOrigin: InputRequest.Origin?
+    /// 直接のワークスペースの許可の求めだけ。持ち主に回した理由（PermissionTriage）。画面に出す決まった文
+    public internal(set) var triage: PermissionTriage.Verdict? = nil
 }
 
 public enum MemberConnection: Equatable, Sendable {

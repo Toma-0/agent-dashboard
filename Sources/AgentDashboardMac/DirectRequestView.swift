@@ -32,6 +32,12 @@ struct DirectRequestView: View {
                     if let cwd { Text(verbatim: cwd).font(.caption.monospaced()) }
                     if let command { Text(verbatim: command).font(.body.monospaced()).textSelection(.enabled) }
                     if let detail { Text(verbatim: detail).foregroundStyle(.secondary) }
+                    // アプリが決めずに持ち主に回した理由（PermissionTriage。決まった文）
+                    if case let .human(reason, highRisk)? = request.triage {
+                        Label { Text(verbatim: reason) } icon: { Image(systemName: highRisk ? "exclamationmark.triangle" : "person") }
+                            .font(.caption)
+                            .foregroundStyle(highRisk ? DashboardTheme.pink : DashboardTheme.muted)
+                    }
                     HStack {
                         Button("拒否") { run { try await decide(request.key, false) } }
                         Button("今回だけ許可") { run { try await decide(request.key, true) } }.disabled(!allowable)

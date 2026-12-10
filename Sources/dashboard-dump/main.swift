@@ -2808,6 +2808,109 @@ if CommandLine.arguments.contains("--sections") {
 }
 
 // --issues-parse-probe: 残りの作業の issue（IssueBoard、#21）の読み取りの試し。gh も GitHub も使わない（作り物の JSON）
+// --triage-probe: 許可の求めの仕分け（PermissionTriage）の試し。読むだけと分かるものだけアプリが許可し、ほかは持ち主へ回すか
+if CommandLine.arguments.contains("--triage-probe") {
+    let fm = FileManager.default
+    let root = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("triage-\(UUID().uuidString.prefix(8))")
+    let folder = root.appendingPathComponent("work")
+    let outside = root.appendingPathComponent("outside")
+    try! fm.createDirectory(at: folder.appendingPathComponent("src"), withIntermediateDirectories: true)
+    try! fm.createDirectory(at: outside, withIntermediateDirectories: true)
+    try! Data("a".utf8).write(to: folder.appendingPathComponent("src/a.txt"))
+    try! Data("s".utf8).write(to: folder.appendingPathComponent(".env"))
+    try! Data("o".utf8).write(to: outside.appendingPathComponent("secret.txt"))
+    try! fm.createSymbolicLink(at: folder.appendingPathComponent("link.txt"), withDestinationURL: outside.appendingPathComponent("secret.txt"))
+    // gh は作業フォルダの origin のリポジトリだけ（ふりの .git/config。本物の git は動かさない）
+    try! fm.createDirectory(at: folder.appendingPathComponent(".git"), withIntermediateDirectories: true)
+    try! Data("[core]\n\tbare = false\n[remote \"origin\"]\n\turl = https://github.com/O/r.git\n".utf8)
+        .write(to: folder.appendingPathComponent(".git/config"))
+    defer { try? fm.removeItem(at: root) }
+    let dir = folder.path
+
+    func verdict(_ tool: String, _ command: String?, allowable: Bool = true, cwd: String? = nil) -> PermissionTriage.Verdict {
+        PermissionTriage.classify(tool: tool, command: command, cwd: cwd, allowable: allowable, folder: dir)
+    }
+    func auto(_ command: String, tool: String = "Bash") { check(verdict(tool, command).isAutoAllow, "自動で許可: \(command)") }
+    func human(_ command: String, tool: String = "Bash", risky: Bool = false) {
+        let v = verdict(tool, command)
+        if case .human(_, let high) = v { check(high == risky, "持ち主へ（注意=\(risky)）: \(command)") }
+        else { check(false, "持ち主へ（注意=\(risky)）: \(command)") }
+    }
+
+    print("== 読むだけの命令は自動で許可")
+    let off = "--no-ext-diff --no-textconv --no-show-signature"
+    for c in ["git worktree list", "git log \(off) --oneline -5",
+              "git show \(off) HEAD:src/a.txt", "git branch -a", "git --no-pager log \(off)", "gh api repos/o/r/issues/36/sub_issues", "gh api --paginate repos/o/r/pulls",
+              "gh pr view 12 --comments", "gh issue list", "ls", "ls -la src", "cat src/a.txt", "head -n 5 src/a.txt", "pwd",
+              "grep -n foo src/a.txt", "head -5 src/a.txt", "git log \(off) -n 5", "git log \(off) --format=%h -3",
+              "git show \(off) --stat HEAD", "git remote", "git log \(off) --format=oneline -3",
+              "git log \(off) --pretty=format:%h -3"] {
+        auto(c)
+    }
+    print("== 書く・つなぐ・外を読む命令は持ち主へ")
+    for c in ["git branch new-name", "git worktree add ../x", "git diff --output=x", "git -c core.pager=x log", "git log | head",
+              "cat src/a.txt > b.txt", "ls; ls", "echo $(whoami)", "cat .env", "cat link.txt", "cat /etc/hosts", "cat ../outside/secret.txt",
+              "cat ~/x", "gh api -X POST repos/o/r/issues", "gh api -f title=x repos/o/r/issues", "gh api graphql", "gh pr merge 12",
+              "gh issue create", "npm test", "touch x", "wc --files0-from=list", "git log --format='%h'", "git tag v1",
+              // 場所を受け取る旗・中をたどる旗・ファイルから読む旗（PR #77 の指摘）
+              "git blame --contents=.env src/a.txt",
+              // -- の後ろは旗の形でも場所・作業ツリーを見る blame（PR #77 の指摘）
+              "git show \(off) HEAD -- --stat", "git log \(off) --stat -- src/a.txt", "git blame \(off) src/a.txt",
+              // URL（入れた合言葉を含む）を出す remote -v（PR #77 のセキュリティの指摘）
+              "git remote -v", "git remote --verbose",
+              // 署名を確かめる書式・設定の別名の書式・log.showSignature を止める旗が無い log（PR #77 のセキュリティの指摘）
+              "git log \(off) --format=%GG -1", "git log \(off) --pretty=tformat:%G? -1", "git log \(off) --format=myalias -1",
+              "git shortlog --no-ext-diff --no-textconv --format=%GS", "git log --no-ext-diff --no-textconv --oneline -5",
+              // 外の差分の道具を止める旗が無い差分（PR #77 の指摘）
+              "git status", "git status --short", "git ls-files", "git ls-files --others --exclude-standard",
+              "git diff \(off) --stat HEAD~1", "git diff \(off) --name-only", "git diff", "git diff --no-ext-diff",
+              // 中身の差分（たどったファイルを確かめられない）・別のリポジトリを読む gh（PR #77 のセキュリティの指摘）
+              "git log \(off) -p -1", "git log \(off) --patch", "git show \(off) HEAD", "git diff \(off)", "git diff \(off) HEAD~1 src/a.txt",
+              "git diff \(off) -U3 --stat", "git show \(off) HEAD:.env", "git show \(off) HEAD:src", "git show \(off) HEAD:nothing.txt",
+              "gh api repos/o/r/contents/x", "gh api repos/o/r/pulls/1/files", "gh api repos/o/r/pulls/1/files?per_page=100", "gh api repos/o/r/pulls/1/files%3F", "gh api repos/o/r/commits/abc", "gh api repos/o/r", "gh pr diff 1", "gh run view 1 --log", "gh api user/repos", "gh api repos/other/private/contents/x", "gh api repos/o/r2/issues", "gh pr view 1 --repo other/private",
+              "gh pr view https://github.com/other/private/pull/1", "gh issue view 1 -R other/x", "gh issue view other/x", "git diff --no-textconv", "git show HEAD", "git log -p", "git blame src/a.txt", "git diff --no-index src/a.txt .env", "grep -r foo .", "grep -R foo src",
+              "grep -rn foo .", "grep --recursive foo .", "grep -f src/a.txt src/a.txt", "ls -R", "ls -laR src"] {
+        human(c)
+    }
+    print("== 消す・送る・権限を上げる命令は、持ち主へ・注意つき")
+    for c in ["rm -rf src", "git push origin main", "git reset --hard", "sudo ls", "curl https://example.com", "/bin/rm x"] {
+        human(c, risky: true)
+    }
+    print("== 道具ごと")
+    auto(folder.appendingPathComponent("src/a.txt").path, tool: "Read")
+    human(folder.appendingPathComponent(".env").path, tool: "Read")
+    human(outside.appendingPathComponent("secret.txt").path, tool: "Read")
+    human(folder.appendingPathComponent("link.txt").path, tool: "Read")
+    human(folder.appendingPathComponent("src/a.txt").path, tool: "Write")
+    human(folder.appendingPathComponent("src/a.txt").path, tool: "Edit")
+    human("ls", tool: "WebFetch")
+    if case .human(_, false) = verdict("Bash", "ls", allowable: false) { check(true, "許可できない形は、読むだけでも持ち主へ") }
+    else { check(false, "許可できない形は、読むだけでも持ち主へ") }
+    check(verdict("command", "ls", cwd: dir).isAutoAllow, "Codex の command も同じ規則")
+    print("== gh の既定のリポジトリ（PR #77 の指摘）")
+    check(PermissionTriage.originRepo(config: "[remote \"origin\"]\n\turl = git@github.com:O/R.git\n") == "o/r", "origin の URL を読む")
+    check(PermissionTriage.originRepo(config: "[remote \"origin\"]\n\turl = https://github.com/o/r\n[remote \"upstream\"]\n\turl = https://github.com/x/y\n\tgh-resolved = base\n") == nil,
+          "origin 以外が gh の既定なら、gh は自動にしない")
+    check(PermissionTriage.originRepo(config: "[remote \"origin\"]\n\turl = https://example.com/o/r\n") == nil, "github.com 以外は nil")
+    print("== 作業場所を変える命令を許可したあと（PR #77 の指摘）")
+    // c""d のような引用・展開でも見落とさないよう、読むだけと言い切れない命令はすべて「変えたかもしれない」
+    for c in ["cd /tmp && ls", "cd ..", "pushd x", "source env.sh", ". env.sh", "eval x", "c\"\"d /tmp", "npm test", "touch x"] {
+        check(!PermissionTriage.keepsDirectory(c, folder: dir), "場所を変えたかもしれない: \(c)")
+    }
+    for c in ["git worktree list", "ls -la src", "cat src/a.txt", "gh api repos/o/r/pulls"] {
+        check(PermissionTriage.keepsDirectory(c, folder: dir), "場所を変えない: \(c)")
+    }
+    let moved = PermissionTriage.classify(tool: "Bash", command: "cat src/a.txt", cwd: nil, allowable: true, folder: dir, cwdMayHaveMoved: true)
+    if case .human(_, false) = moved { check(true, "Claude の Bash は、場所が変わったかもしれないあとは持ち主へ") }
+    else { check(false, "Claude の Bash は、場所が変わったかもしれないあとは持ち主へ") }
+    check(PermissionTriage.classify(tool: "command", command: "ls", cwd: dir, allowable: true, folder: dir, cwdMayHaveMoved: true).isAutoAllow,
+          "実行場所が届く命令（Codex）は、その場所で確かめる")
+    check(PermissionTriage.classify(tool: "Read", command: folder.appendingPathComponent("src/a.txt").path, cwd: nil, allowable: true,
+                                    folder: dir, cwdMayHaveMoved: true).isAutoAllow, "Read は絶対の場所なので、場所が変わっても確かめられる")
+    print(probeFailures.isEmpty ? "合格" : "不合格: \(probeFailures.count) 件")
+    exit(probeFailures.isEmpty ? 0 : 1)
+}
+
 if CommandLine.arguments.contains("--issues-parse-probe") {
     func parseList(_ text: String) -> Result<[IssueBoard.Issue], IssueBoard.Failure> {
         do { return .success(try IssueBoard.parse(listJSON: Data(text.utf8))) }
