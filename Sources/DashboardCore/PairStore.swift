@@ -49,6 +49,9 @@ public struct StoredPair: Codable, Equatable, Sendable {
     /// その worktree に Git LFS のファイルがある（#84）。アプリは LFS を動かさずに作るので、中身の代わりにポインタが入っている。
     /// 開くたびに、子に「中身は git lfs pull で取る」と伝える
     public var worktreeLFS: Bool?
+    /// ワークスペースを作ったときのフォルダの HEAD のコミット。変更の一覧で「作ってから全部」の比べる元にする。
+    /// この欄より前に作ったワークスペース・リポジトリでない・コミットが無いときは nil（「コミット前だけ」で見る）
+    public var baseCommit: String?
 
     /// 役 a・b・c… の順の人。members が無いときは、前の形の値から作る（a が Claude、b が Codex の2人）
     public var resolvedMembers: [StoredMember] {

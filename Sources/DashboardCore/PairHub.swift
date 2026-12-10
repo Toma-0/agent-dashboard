@@ -128,6 +128,8 @@ public struct PairState: Identifiable, Equatable, Sendable {
     public let origin: PairOrigin
     /// 直接の組だけ
     public let folder: String?
+    /// ワークスペースを作ったときのコミット（直接の組だけ。StoredPair.baseCommit）
+    public let baseCommit: String?
     public let members: [MemberState]
     public let capabilities: PairCapabilities
 }

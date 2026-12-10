@@ -50,6 +50,10 @@
 - 子の作業用の場所は、システムの一時フォルダの下の `agent-dashboard/direct-<UUID>/`。ID が UUID の形で、場所が作業用の親の直下にあるときだけ使っているか（`DirectSource.workDir`）。
 - 一時フォルダでの読み書きは、取り次ぎ（`outbox/`）と作業内容（`task.json`）の一時ファイルに限っているか。ワークスペースの一覧は `~/Library/Application Support/AgentDashboard/direct-pairs.json` に保存し、秘密を入れていないか。
 - ほかの場所のファイルを消す・書き換える処理を足していないか。
+- 変更のウィンドウ（`WorkspaceChanges`・`WorkspaceFile`）で、アプリが読み書きするのは、持ち主が選んだワークスペースのフォルダの中だけか。
+  - 一覧・差分の git は Worktree と同じ囲い（sandbox-exec・フックと fsmonitor とフィルタを止める）で動かし、`--no-ext-diff`・`--no-textconv` を付けているか。
+  - 書き換えは持ち主が「保存」したときだけ。隠しファイル（場所のどこかに . で始まる名前）・リンク・フォルダの外（`..`・リンクで出るものも）・1MB を超えるもの・文字でないものは開かない・書かない。
+  - 開いたあとにほかで書き換えられていたら、持ち主が「上書き」を選ぶまで書かない。
 
 ### 5. GitHub
 

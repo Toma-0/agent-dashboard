@@ -1488,6 +1488,9 @@ if CommandLine.arguments.contains("--hub-mock-probe"), let index = CommandLine.a
         let saved9 = (try? PairStore(url: storeURL9).load())?.first
         check(realPath(repo9) != nil && saved9?.worktreeRepository.flatMap { realPath(URL(fileURLWithPath: $0)) } == realPath(repo9),
               "保存に元のリポジトリが入った")
+        check(saved9?.baseCommit != nil && saved9?.baseCommit == git(["-C", expected9.path, "rev-parse", "HEAD"]),
+              "保存に作ったときのコミット（worktree の HEAD）が入った")
+        check(await hub9.snapshot().pairs.first { $0.id == pair9 }?.baseCommit == saved9?.baseCommit, "画面の状態にも作ったときのコミットが入る")
         try await hub9.removeDirectPair(pair9)
         check(!FileManager.default.fileExists(atPath: expected9.path), "変更が無ければ、外すと worktree を消す")
         check(git(["-C", repo9.path, "branch", "--list", "agent/wt-clean"])?.contains("agent/wt-clean") == true, "ブランチは残す")
@@ -2809,6 +2812,14 @@ if let index = CommandLine.arguments.firstIndex(of: "--image-real-probe") {
 // --board-mock-probe <mock-claude.py> <mock-codex.py>: 共有の作業表（#65）の試し（BoardProbe.swift）。一覧を出す前に分かれる
 if let index = CommandLine.arguments.firstIndex(of: "--board-mock-probe"), index + 2 < CommandLine.arguments.count {
     await boardMockProbe(mockClaude: CommandLine.arguments[index + 1], mockCodex: CommandLine.arguments[index + 2])
+    print(probeFailures.isEmpty ? "合格" : "不合格: \(probeFailures.count) 件")
+    exit(probeFailures.isEmpty ? 0 : 1)
+}
+
+// --changes-parse-probe・--changes-probe: ワークスペースの変更の一覧と差分（ChangesProbe.swift）。一覧を出す前に分かれる
+if CommandLine.arguments.contains("--changes-parse-probe") || CommandLine.arguments.contains("--changes-probe") {
+    if CommandLine.arguments.contains("--changes-parse-probe") { changesParseProbe() }
+    if CommandLine.arguments.contains("--changes-probe") { changesProbe() }
     print(probeFailures.isEmpty ? "合格" : "不合格: \(probeFailures.count) 件")
     exit(probeFailures.isEmpty ? 0 : 1)
 }

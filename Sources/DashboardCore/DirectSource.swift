@@ -380,7 +380,7 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
                                duty: runtime.dutyNames[role])
         }
         return PairState(id: pairId, name: runtime.stored.name, origin: .direct, folder: runtime.stored.folder,
-                         members: members, capabilities: .manage)
+                         baseCommit: runtime.stored.baseCommit, members: members, capabilities: .manage)
     }
 
     /// つなぎの要求を PendingRequest に移しかえる。質問の ID は並び順の番号
@@ -527,8 +527,12 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         func discardWorktree() {
             if let made { Worktree.removeIfClean(made.folder, repository: made.repository) }
         }
+        // 変更の一覧の「作ってから全部」の比べる元（git を待つので actor の外で読む。読めなければ nil）
+        let workFolder = made?.folder ?? folder
+        let baseCommit = await Task.detached(priority: .userInitiated) { WorkspaceChanges.baseCommit(of: workFolder) }.value
         let id = UUID().uuidString
-        var stored = StoredPair(id: id, name: name, folder: (made?.folder ?? folder).path)
+        var stored = StoredPair(id: id, name: name, folder: workFolder.path)
+        stored.baseCommit = baseCommit
         stored.members = zip(MemberRole.allCases, kinds).enumerated().map { index, item in
             StoredMember(role: item.0.rawValue, kind: item.1.rawValue, duty: preset == nil ? nil : duties[index])
         }

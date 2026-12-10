@@ -69,6 +69,14 @@ struct AgentDashboardMacApp: App {
                 .frame(minWidth: 870, minHeight: 470)
         }
         .defaultSize(width: 1100, height: 760)
+        // ワークスペースで変えたファイルの一覧と差分（ChangesWindow.swift）。ワークスペースごとに1つ
+        WindowGroup("変更", id: "changes", for: ChangesTarget.self) { $target in
+            if let target {
+                ChangesView(target: target)
+                    .preferredColorScheme(.dark)
+            }
+        }
+        .defaultSize(width: 1100, height: 720)
     }
 }
 
@@ -116,6 +124,7 @@ struct DashboardView: View {
     @State private var showingFeedback = false
     /// 残りの作業の一覧（#22）
     @State private var showingIssues = false
+    @Environment(\.openWindow) private var openWindow
     /// ワークスペースをまたぐ作業表（#66）
     @State private var showingWorkBoard = false
     /// 持ち主の判断が要るものの一覧（直接のワークスペースをまたぐ）
@@ -201,6 +210,18 @@ struct DashboardView: View {
                 }
                 .buttonStyle(DashboardButtonStyle(primary: false))
                 .help("選んでいるワークスペースのフォルダの GitHub リポジトリ（git の origin）の、開いている issue を親 → 子の形で見る")
+                Button {
+                    guard let pair = direct.selectedPair, let folder = pair.folder else { return }
+                    openWindow(id: "changes", value: ChangesTarget(pairID: pair.id, name: pair.name, folder: folder,
+                                                                   baseCommit: pair.baseCommit))
+                } label: {
+                    Text("変更")
+                        .font(.system(size: 14, weight: .semibold))
+                        .frame(minWidth: 62, minHeight: 36)
+                }
+                .buttonStyle(DashboardButtonStyle(primary: false))
+                .disabled(direct.selectedPair?.folder == nil)
+                .help("選んでいるワークスペースで変えたファイルの一覧と、足した行・消した行を、別のウィンドウで見る")
                 Button {
                     showingInbox = true
                 } label: {

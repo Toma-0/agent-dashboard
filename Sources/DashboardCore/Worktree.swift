@@ -21,7 +21,7 @@ public enum Worktree {
     /// アプリが動かす git は、sandbox-exec の囲いの中で、git のほかの命令を起動させずに動かす（#83）。
     /// フィルタの名前を読んでから git が設定を読むまでのあいだに、子がフィルタを足しても、
     /// その命令（/bin/sh などから起動する）は囲いに断られて動かない。git 自身（/usr/bin/git と、開発ツールの中の git）だけ起動を許す
-    private static func runGit(_ args: [String], filters: [String] = [], timeout: TimeInterval) throws -> String {
+    static func runGit(_ args: [String], filters: [String] = [], timeout: TimeInterval) throws -> String {
         try runProcess(sandboxExec, ["-p", try sandboxProfile(), git] + safety + filters + args, timeout: timeout)
     }
 
