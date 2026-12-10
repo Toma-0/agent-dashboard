@@ -311,6 +311,19 @@ final class DirectModel: ObservableObject {
         }
     }
 
+    /// モデルを変える（#135。nil は決まりに戻す）。宛先は押した時点の相手に固定し、最新でも同じつなぎのときだけ変える
+    func setModel(_ role: String, model: String?) {
+        guard let pairId = selectedPairID, let seen = member(role)?.target else { return }
+        run { [self] in
+            await refresh()
+            guard let latest = member(role, in: pairs.first { $0.id == pairId }), latest.target == seen else {
+                throw PairHubError.staleTarget
+            }
+            try await hub.setDirectModel(seen, model: model)
+            await refresh()
+        }
+    }
+
     /// つなぎ直す（切れた・起動に失敗した人がいるとき。組ごと開き直す）
     func reconnect() {
         guard let pairId = selectedPairID else { return }

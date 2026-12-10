@@ -568,6 +568,7 @@ struct DashboardView: View {
                                     }
                                     .accessibilityLabel("\(name) の最新の画像を拡大・送信")
                                 }
+                                MemberModelMenu(member: member, name: name) { direct.setModel(role, model: $0) }
                                 MemberHistoryButton(kind: member.target.agent, messages: direct.messages, target: member.target,
                                                     title: name, sameKind: pair.hasRepeatedDirectKind)
                                 // AI が見せた予定の命令を、まとめて承認する（#132）

@@ -66,6 +66,7 @@ func probeName(_ e: ConnectionEvent) -> String {
     case .turnFinished(let err): return "turnFinished(error=\(err))"
     case .ended: return "ended"
     case .tool(let t): return "tool(\(t.name))"
+    case .models(let names): return "models(\(names.count))"
     }
 }
 func isTurnEnd(_ e: ConnectionEvent) -> Bool { if case .turnFinished = e { return true }; return false }
@@ -651,8 +652,8 @@ if CommandLine.arguments.contains("--hub-mock-probe"), let index = CommandLine.a
     }
     let storeURL = base.appendingPathComponent("store/direct-pairs.json")
     let factory = DirectSource.Factory(
-        claude: { ClaudeConnection(executable: mockClaude, extraArgs: ["--scenario", "pair"], environment: $0) },
-        codex: { CodexConnection(executable: mockCodex, environment: $0) })
+        claude: { ClaudeConnection(executable: mockClaude, extraArgs: ["--scenario", "pair"] + DirectSource.modelArgs(environment: $0), environment: $0) },
+        codex: { CodexConnection(executable: mockCodex, model: DirectSource.model(environment: $0), environment: $0) })
     let workRoot = base.appendingPathComponent("work")
     // 役の型は一時フォルダから読む（ユーザーさんの presets を読まない。無いので、アプリに入っている型だけ）
     let direct = DirectSource(store: PairStore(url: storeURL), factory: factory, workRoot: workRoot,
@@ -928,6 +929,50 @@ if CommandLine.arguments.contains("--hub-mock-probe"), let index = CommandLine.a
             check(await until(15) { await allConnected() }, "開き直すと、2人ともまたつながる")
             try? await hubI.closeDirectPair(iid)
         } catch { check(false, "使っていない組を閉じる: \(error)") }
+
+        print("== 直接の組: モデルを変える（#135）")
+        check(DirectSource.modelArgs(environment: [DirectSource.modelEnvironment: "sonnet"]) == ["--model", "sonnet"], "選んだモデルを --model で渡す")
+        check(DirectSource.modelArgs(environment: [:]) == [], "選んでいなければ --model を渡さない")
+        check(DirectSource.modelArgs(environment: [DirectSource.modelEnvironment: "--dangerously-skip-permissions"]) == []
+              && DirectSource.model(environment: [DirectSource.modelEnvironment: "a b"]) == nil, "名前の形でないモデルは渡さない")
+        func storedModel(_ role: String) -> String?? {
+            ((try? PairStore(url: storeURL).load()) ?? []).first?.members?.first { $0.role == role }.map(\.model)
+        }
+        func idle(_ kind: AgentKind) async -> Bool {
+            guard let m = await member(hub2, kind) else { return false }
+            return m.connection == .connected && m.status == .idle && m.pending.isEmpty
+        }
+        check(await until(10) { let c = await idle(.claude), x = await idle(.codex); return c && x }, "2人とも待機中")
+        let mcBefore = await member(hub2, .claude)
+        check(mcBefore?.models == DirectSource.claudeModels && mcBefore?.model == nil, "Claude の選べるモデルは opus・sonnet・haiku、選んでいない")
+        check(await until(10) { await member(hub2, .codex)?.models == ["mock-model", "mock-model-mini"] }, "Codex の選べるモデルが届いた")
+        let mx0 = await member(hub2, .codex)!.target
+        await expectHub("選べないモデル", .failed("選べないモデルです")) { try await hub2.setDirectModel(mx0, model: "nope") }
+        await expectHub("Codex の名前を Claude に", .failed("選べないモデルです")) {
+            try await hub2.setDirectModel(await member(hub2, .claude)!.target, model: "mock-model-mini")
+        }
+        let mxRefused = await member(hub2, .codex)?.target
+        check(mxRefused == mx0 && storedModel("b") == .some(nil), "断ったときは、つなぎ直さず保存も変えない")
+        try await hub2.setDirectModel(mx0, model: "mock-model-mini")
+        check(storedModel("b") == .some("mock-model-mini"), "Codex のモデルを保存した")
+        check(await until(15) { await member(hub2, .codex).map { $0.target.generation != mx0.generation && $0.connection == .connected } == true },
+              "Codex だけつなぎ直した")
+        let mx1State = await member(hub2, .codex)
+        check(mx1State?.target.conversation == "T1" && mx1State?.model == "mock-model-mini", "同じ会話の続きから開き、選んだモデルが出る")
+        await expectHub("つなぎ直す前の宛先", .staleTarget) { try await hub2.setDirectModel(mx0, model: nil) }
+        let mc0 = await member(hub2, .claude)!.target
+        try await hub2.setDirectModel(mc0, model: "sonnet")
+        check(await until(15) { await member(hub2, .claude).map { $0.target.generation != mc0.generation && $0.connection == .connected } == true },
+              "Claude だけつなぎ直した")
+        let mc1State = await member(hub2, .claude)
+        let mx1 = await member(hub2, .codex)!.target
+        check(mc1State?.target.conversation == mc0.conversation && mc1State?.model == "sonnet" && storedModel("a") == .some("sonnet")
+              && mx1 == mx1State?.target, "Claude も会話の ID はそのまま、選んだモデルを保存した（Codex はつなぎ直さない）")
+        try await hub2.setDirectModel(mx1, model: nil)
+        check(storedModel("b") == .some(nil), "決まりのままに戻すと、保存からも外す")
+        check(await until(15) { await member(hub2, .codex).map { $0.target.generation != mx1.generation && $0.connection == .connected } == true },
+              "戻したときも、つなぎ直す")
+        check(await member(hub2, .codex)?.model == nil, "決まりのままと出る")
 
         print("== 直接の組: 名前の変更・作業内容・組の ID")
         try await hub2.renameDirectPair(pairId, name: "新しい名前")
@@ -1790,6 +1835,10 @@ if let index = CommandLine.arguments.firstIndex(of: "--codex-mock-probe"), index
         if case .started(let sid, let version, _)? = log.all.first(where: { if case .started = $0 { return true }; return false }) {
             check(sid == "T1" && version == "mock-codex/0.0", "会話の ID と版が取れた")
         } else { check(false, "started が来ない") }
+        // 選べるモデル（#135）: 隠すもの・名前の形でないもの・同じ名前の2つ目は除き、返った順のまま
+        if case .models(let names)? = await log.wait(from: 0, timeout: 10, { if case .models = $0 { return true }; return false }) {
+            check(names == ["mock-model", "mock-model-mini"], "選べるモデルは mock-model・mock-model-mini（\(names)）")
+        } else { check(false, "選べるモデルが届かない") }
         try c.send("go")
         check(await log.wait(from: 0, timeout: 10, isTurnEnd) != nil, "答えの終わりが来た")
         check(log.texts(from: 0) == ["pong"], "発言が届いた")
@@ -2335,13 +2384,15 @@ if let index = CommandLine.arguments.firstIndex(of: "--codex-mock-probe"), index
     check(DirectSource.teamInstructions(role: .a, team: [(role: .a, kind: .claude), (role: .b, kind: .codex)]) == pairRuleBefore,
           "Claude＋Codex の a への決まりは、2〜5人にする前と同じ文")
     check(claudeRule == pairRuleBefore, "partnerInstructions(for: .claude) も、2〜5人にする前と同じ文")
-    let instructionCases: [(String, String?, String?)] = [("with", codexRule, nil), ("resume", codexRule, "T9"), ("without", nil, nil)]
-    for (label, given, resume) in instructionCases {
+    let instructionCases: [(String, String?, String?, String?)] = [("with", codexRule, nil, nil), ("resume", codexRule, "T9", nil),
+                                                                    ("without", nil, nil, nil), ("model", nil, nil, "mock-model-mini"),
+                                                                    ("model-resume", nil, "T9", "mock-model-mini")]
+    for (label, given, resume, model) in instructionCases {
         do {
             // ふりの Codex はフォルダの名前で場面を決めるので、親を分けて同じ名前にする
             let folder = base.appendingPathComponent(label).appendingPathComponent("instructions")
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            let c = CodexConnection(executable: mock, developerInstructions: given)
+            let c = CodexConnection(executable: mock, model: model, developerInstructions: given)
             let log = attach(c)
             opened.append((c, log))
             try c.start(folder: folder, resume: resume)
@@ -2349,6 +2400,8 @@ if let index = CommandLine.arguments.firstIndex(of: "--codex-mock-probe"), index
             check(got?["method"] as? String == (resume == nil ? "thread/start" : "thread/resume"), "\(label): \(resume == nil ? "始める" : "続きから開く")で呼んだ")
             check(got?["has"] as? Bool == (given != nil), "\(label): 指示文を\(given == nil ? "渡さない" : "渡した")")
             check(got?["developerInstructions"] as? String == given, "\(label): 渡した指示文が同じ")
+            // 選んだモデル（#135）は、始めるときも続きから開くときも渡す。選んでいなければ渡さない
+            check(got?["hasModel"] as? Bool == (model != nil) && got?["model"] as? String == model, "\(label): モデルを\(model == nil ? "渡さない" : "渡した")")
         } catch { check(false, "instructions \(label): \(error)") }
     }
 

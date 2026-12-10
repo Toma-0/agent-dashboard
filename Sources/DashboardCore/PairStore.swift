@@ -18,13 +18,17 @@ public struct StoredMember: Codable, Equatable, Sendable {
     public var version: String?
     /// 担当の役の名前（ワークスペースの役の型の役。例: pdm）。無ければ担当なし
     public var duty: String?
+    /// 持ち主が選んだモデル（#135。Claude は --model、Codex は thread/start・thread/resume の model に渡す）。無ければ各 CLI の決まりのまま
+    public var model: String?
 
-    public init(role: String, kind: String, conversation: String? = nil, version: String? = nil, duty: String? = nil) {
+    public init(role: String, kind: String, conversation: String? = nil, version: String? = nil, duty: String? = nil,
+                model: String? = nil) {
         self.role = role
         self.kind = kind
         self.conversation = conversation
         self.version = version
         self.duty = duty
+        self.model = model
     }
 }
 
@@ -84,6 +88,14 @@ public struct StoredPair: Codable, Equatable, Sendable {
             codexThread = conversation
             codexVersion = version
         }
+    }
+
+    /// 役の人のモデルを記録する（#135。nil は各 CLI の決まりに戻す）
+    mutating func setModel(role: MemberRole, model: String?) {
+        var list = resolvedMembers
+        guard let index = list.firstIndex(where: { $0.role == role.rawValue }) else { return }
+        list[index].model = model
+        members = list
     }
 }
 

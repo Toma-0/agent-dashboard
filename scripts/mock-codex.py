@@ -36,7 +36,8 @@ SANDBOX = {"read-only": {"type": "readOnly", "networkAccess": False},
            "workspace-write": {"type": "workspaceWrite", "writableRoots": [], "networkAccess": False, "excludeTmpdirEnvVar": False, "excludeSlashTmp": False}}
 
 def handshake(rate_limits=True, limits=None):
-    """initialize → initialized → thread/start か thread/resume（頼まれた保護をそのまま返す。場面によって変える） → account/rateLimits/read"""
+    """initialize → initialized → thread/start か thread/resume（頼まれた保護をそのまま返す。場面によって変える） → account/rateLimits/read
+    → model/list（#135。隠すもの・名前の形でないものも混ぜて返す）"""
     m = read(); reply(m, {"userAgent": "mock-codex/0.0", "codexHome": "/tmp", "platformFamily": "unix", "platformOs": "macos"})
     m = read()  # initialized
     m = read()
@@ -45,7 +46,8 @@ def handshake(rate_limits=True, limits=None):
         # 受け取った指示文を作業フォルダに書く（試しが照らし合わせる）
         with open(os.path.join(here, "start-params.json"), "w") as f:
             json.dump({"method": m.get("method"), "has": "developerInstructions" in p,
-                       "developerInstructions": p.get("developerInstructions")}, f, ensure_ascii=False)
+                       "developerInstructions": p.get("developerInstructions"),
+                       "hasModel": "model" in p, "model": p.get("model")}, f, ensure_ascii=False)
     r = {"thread": {"id": p.get("threadId", "T1")}, "model": "mock-model", "cwd": p["cwd"],
          "sandbox": SANDBOX[p["sandbox"]], "approvalPolicy": p["approvalPolicy"], "approvalsReviewer": "user"}
     if sc == "weak-sandbox": r["sandbox"] = {"type": "dangerFullAccess"}
@@ -60,6 +62,12 @@ def handshake(rate_limits=True, limits=None):
     m = read()  # account/rateLimits/read
     if rate_limits:
         reply(m, {"rateLimits": limits or {"primary": {"usedPercent": 12, "windowDurationMins": 300}, "secondary": {"usedPercent": 34, "windowDurationMins": 10080}}})
+    m = read()  # model/list
+    if m: reply(m, {"data": [{"id": "mock-model", "model": "mock-model", "displayName": "Mock"},
+                          {"id": "mock-model-mini", "model": "mock-model-mini", "displayName": "Mock mini"},
+                          {"id": "mock-hidden", "model": "mock-hidden", "hidden": True},
+                          {"id": "-bad", "model": "-bad"},
+                          {"id": "mock-model", "model": "mock-model"}], "nextCursor": None})
 
 def turn_start(m=None, timeout=30):
     m = m or read(timeout)

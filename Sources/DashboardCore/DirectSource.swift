@@ -56,11 +56,13 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
                                                                      "--append-system-prompt",
                                                                      DirectSource.launchInstructions(environment: childEnv, kind: .claude)]
                                                                     + DirectSource.pluginArgs(environment: childEnv)
+                                                                    + DirectSource.modelArgs(environment: childEnv)
                                                                   : ["--scenario", "pair"],
                                      environment: childEnv)
                 },
                 codex: { childEnv in
                     CodexConnection(executable: mockCodex,
+                                    model: DirectSource.model(environment: childEnv),
                                     developerInstructions: DirectSource.launchInstructions(environment: childEnv, kind: .codex),
                                     environment: childEnv,
                                     extraArgs: mockCodex == nil ? DirectSource.liveCodexArgs : [])
@@ -105,6 +107,8 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         var advice: [String: PermissionAdvice] = [:]
         /// AI が見ていて、許可してよいと答えたらアプリが許可を送ってよい要求。持ち主が答えたら外す（二度送らないため）
         var judging: Set<String> = []
+        /// 選べるモデル（#135。Codex が model/list で返した名前。Claude は使わない）
+        var models: [String] = []
         /// 持ち主がまとめて承認した予定の命令（#132）と、承認したときのつなぎの世代・予定の印（plan.sh が書くたびに変わる）。
         /// つなぎ直した・予定が書き直された（同じ命令でも）ら使わない
         var approvedPlan: Set<String> = []
@@ -169,6 +173,7 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
     /// - AGENT_DASHBOARD_TEAM: 組の全員の役と種類（例: a:claude,b:codex,c:codex。ほかの人への送り方の決まりを作るため）
     /// - AGENT_DASHBOARD_ROLE_INSTRUCTIONS: 担当の決まりの文のファイル（役の型があるワークスペースだけ。RoleLaunch）
     /// - AGENT_DASHBOARD_ROLE_PLUGIN: スキルのプラグインのフォルダ（スキルがある担当の Claude だけ）
+    /// - AGENT_DASHBOARD_MODEL: 持ち主が選んだモデル（#135。選んだ人だけ。Factory が起動の指定に直す）
     /// 場所は一時フォルダの中にする（Codex の workspaceWrite の隔離でも書けるように。~/.claude は書けない）
     /// 直接の組の2人に起動時に渡す決まり。台本（notify.sh・set-task.sh）で、役の名前（a・b。#26）を使って
     /// 相方に作業を託し、返事を受け取れるようにする
@@ -262,6 +267,31 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
     - 渡せるのは .html・.htm・.swift だけ（1つ 5MB まで）。画像は deliver.sh を使わない（作った画像は、アプリが自分で一覧に出す）。
     """
 
+    /// 持ち主が選べる Claude のモデル（#135。claude の --model が受ける別名）
+    public static let claudeModels = ["opus", "sonnet", "haiku"]
+
+    /// 選んだモデル（AGENT_DASHBOARD_MODEL）。名前の形でなければ nil（決まりのまま起動する）
+    public static func model(environment: [String: String]) -> String? {
+        environment[modelEnvironment].flatMap { isModelName($0) ? $0 : nil }
+    }
+
+    /// Claude に足す引数: 選んだモデルがあれば --model で渡す（#135）
+    public static func modelArgs(environment: [String: String]) -> [String] {
+        model(environment: environment).map { ["--model", $0] } ?? []
+    }
+
+    /// モデルの名前の形か（英数字で始まり、英数字と . _ - : / だけ、100 文字まで。起動の指定に紛れ込ませないため）
+    public static func isModelName(_ name: String) -> Bool {
+        guard let first = name.unicodeScalars.first, name.unicodeScalars.count <= 100 else { return false }
+        func allowed(_ c: Unicode.Scalar) -> Bool { c.isASCII && (CharacterSet.alphanumerics.contains(c) || "._-:/".unicodeScalars.contains(c)) }
+        return first.isASCII && CharacterSet.alphanumerics.contains(first) && name.unicodeScalars.allSatisfy(allowed)
+    }
+
+    /// その人が選べるモデル（決まりのまま＝nil は含めない）
+    static func modelChoices(kind: AgentKind, codexModels: [String]) -> [String] {
+        kind == .claude ? claudeModels : codexModels
+    }
+
     /// Claude に足す引数: スキルのプラグイン（AGENT_DASHBOARD_ROLE_PLUGIN）があれば --plugin-dir で渡す（その起動だけに読み込む）
     public static func pluginArgs(environment: [String: String]) -> [String] {
         environment[rolePluginEnvironment].map { ["--plugin-dir", $0] } ?? []
@@ -318,6 +348,7 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
     public static let teamEnvironment = "AGENT_DASHBOARD_TEAM"
     public static let roleInstructionsEnvironment = "AGENT_DASHBOARD_ROLE_INSTRUCTIONS"
     public static let rolePluginEnvironment = "AGENT_DASHBOARD_ROLE_PLUGIN"
+    public static let modelEnvironment = "AGENT_DASHBOARD_MODEL"
     /// アプリが作った worktree に Git LFS のファイルがあれば 1（#84）
     public static let worktreeLFSEnvironment = "AGENT_DASHBOARD_WORKTREE_LFS"
     public static var defaultWorkRoot: URL {
@@ -408,9 +439,12 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
                 PlanItem(command: $0, approvable: PermissionTriage.planMayApprove($0, folder: runtime.stored.folder),
                          approved: approved.contains($0))
             }
-            return MemberState(target: target, status: m.status, connection: m.state, contextPercent: m.contextPercent,
-                               fiveHour: m.fiveHour, sevenDay: m.sevenDay, task: task, progress: progress, pending: pending,
-                               duty: runtime.dutyNames[role], plan: plan)
+            var memberState = MemberState(target: target, status: m.status, connection: m.state, contextPercent: m.contextPercent,
+                                          fiveHour: m.fiveHour, sevenDay: m.sevenDay, task: task, progress: progress, pending: pending,
+                                          duty: runtime.dutyNames[role], plan: plan)
+            memberState.model = runtime.stored.resolvedMembers.first { $0.role == role.rawValue }?.model
+            memberState.models = Self.modelChoices(kind: m.kind, codexModels: m.models)
+            return memberState
         }
         return PairState(id: pairId, name: runtime.stored.name, origin: .direct, folder: runtime.stored.folder,
                          baseCommit: runtime.stored.baseCommit, members: members, capabilities: .manage, autoMode: runtime.autoMode,
@@ -618,60 +652,69 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         relayRecoverSending(id)
         boardRecoverSending(id)
         boardMirrored[id] = nil
-        let saved = runtime.stored.resolvedMembers
         let team: [(role: MemberRole, kind: AgentKind)] = MemberRole.allCases.compactMap { role in
             runtime.members[role].map { (role: role, kind: $0.kind) }
         }
         // 担当の決まりも、今のつなぎを止める前に用意する。作れなければ起動しない
         let roleFiles = try prepareRoles(id, dir: dir, stored: runtime.stored, team: team)
-        for role in MemberRole.allCases {
-            guard let old = runtime.members[role] else { continue }
-            let kind = old.kind
-            let previous = old.connection
-            previous?.stop()
-            let stopping = (old.stopping + (previous.map { [$0] } ?? [])).filter { !$0.isStopped }
-            // 2人の組では相方の種類（前の形）も渡す。組の全員は AGENT_DASHBOARD_TEAM で渡す
-            var environment = [Self.pairIdEnvironment: "direct-" + id, Self.dirEnvironment: dir.path,
-                               Self.agentEnvironment: role.rawValue, Self.teamEnvironment: Self.teamValue(team)]
-            if team.count == 2, let partner = team.first(where: { $0.role != role }) {
-                environment[Self.partnerKindEnvironment] = partner.kind.rawValue
+        for role in MemberRole.allCases where runtime.members[role] != nil {
+            startMember(id: id, role: role, folder: folder, dir: dir, team: team, roleFiles: roleFiles)
+        }
+    }
+
+    /// 1人を起動する（開いていれば止めてから）。保存した会話の ID があれば再開し、選んだモデルがあれば渡す（#135）
+    private func startMember(id: String, role: MemberRole, folder: URL, dir: URL, team: [(role: MemberRole, kind: AgentKind)],
+                             roleFiles: [MemberRole: RoleLaunch.Files]) {
+        guard let runtime = pairs[id], let old = runtime.members[role] else { return }
+        let saved = runtime.stored.resolvedMembers.first { $0.role == role.rawValue }
+        let kind = old.kind
+        let previous = old.connection
+        previous?.stop()
+        let stopping = (old.stopping + (previous.map { [$0] } ?? [])).filter { !$0.isStopped }
+        // 2人の組では相方の種類（前の形）も渡す。組の全員は AGENT_DASHBOARD_TEAM で渡す
+        var environment = [Self.pairIdEnvironment: "direct-" + id, Self.dirEnvironment: dir.path,
+                           Self.agentEnvironment: role.rawValue, Self.teamEnvironment: Self.teamValue(team)]
+        if team.count == 2, let partner = team.first(where: { $0.role != role }) {
+            environment[Self.partnerKindEnvironment] = partner.kind.rawValue
+        }
+        if let files = roleFiles[role] {
+            environment[Self.roleInstructionsEnvironment] = files.instructions.path
+            if let plugin = files.plugin { environment[Self.rolePluginEnvironment] = plugin.path }
+        }
+        if runtime.stored.worktreeLFS == true { environment[Self.worktreeLFSEnvironment] = "1" }
+        if let model = saved?.model { environment[Self.modelEnvironment] = model }
+        let connection = kind == .claude ? factory.claude(environment) : factory.codex(environment)
+        var member = Member(kind: kind)
+        member.stopping = stopping
+        member.connection = connection
+        member.generation = connection.generation
+        member.conversation = saved?.conversation
+        // 選べるモデルは、新しいつなぎから届くまで前の一覧を出しておく
+        member.models = old.models
+        member.state = .connecting
+        member.status = .idle
+        pairs[id]?.members[role] = member
+        let generation = connection.generation
+        Task { [weak self] in
+            for await event in connection.events {
+                await self?.apply(id: id, role: role, generation: generation, event: event)
             }
-            if let files = roleFiles[role] {
-                environment[Self.roleInstructionsEnvironment] = files.instructions.path
-                if let plugin = files.plugin { environment[Self.rolePluginEnvironment] = plugin.path }
-            }
-            if runtime.stored.worktreeLFS == true { environment[Self.worktreeLFSEnvironment] = "1" }
-            let connection = kind == .claude ? factory.claude(environment) : factory.codex(environment)
-            var member = Member(kind: kind)
-            member.stopping = stopping
-            member.connection = connection
-            member.generation = connection.generation
-            member.conversation = saved.first { $0.role == role.rawValue }?.conversation
-            member.state = .connecting
-            member.status = .idle
-            pairs[id]?.members[role] = member
-            let generation = connection.generation
-            Task { [weak self] in
-                for await event in connection.events {
-                    await self?.apply(id: id, role: role, generation: generation, event: event)
+        }
+        let resume = member.conversation
+        // 起動は時間がかかる（Codex は会話の用意を待つ）ので、画面の外の処理で行う。
+        // 前のつなぎの子が終わるのを待ってから起動する（会話を握ったままだと、続きから開けない。251番）
+        Task.detached { [weak self] in
+            do {
+                if !stopping.allSatisfy({ $0.waitUntilStopped() }) {
+                    await self?.markFailed(id: id, role: role, generation: generation, reason: "前のつなぎが終わりません")
+                    connection.stop()
+                    return
                 }
-            }
-            let resume = member.conversation
-            // 起動は時間がかかる（Codex は会話の用意を待つ）ので、画面の外の処理で行う。
-            // 前のつなぎの子が終わるのを待ってから起動する（会話を握ったままだと、続きから開けない。251番）
-            Task.detached { [weak self] in
-                do {
-                    if !stopping.allSatisfy({ $0.waitUntilStopped() }) {
-                        await self?.markFailed(id: id, role: role, generation: generation, reason: "前のつなぎが終わりません")
-                        connection.stop()
-                        return
-                    }
-                    try connection.start(folder: folder, resume: resume)
-                    await self?.markConnected(id: id, role: role, generation: generation)
-                } catch {
-                    let text = (error as? CustomStringConvertible)?.description ?? "起動できませんでした"
-                    await self?.markFailed(id: id, role: role, generation: generation, reason: text)
-                }
+                try connection.start(folder: folder, resume: resume)
+                await self?.markConnected(id: id, role: role, generation: generation)
+            } catch {
+                let text = (error as? CustomStringConvertible)?.description ?? "起動できませんでした"
+                await self?.markFailed(id: id, role: role, generation: generation, reason: text)
             }
         }
     }
@@ -769,6 +812,37 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         guard let id = Self.rawId(pairId), pairs[id] != nil else { throw PairHubError.notFound }
         try persist(storedList().map { $0.id == id ? { var s = $0; s.name = trimmed; return s }($0) : $0 })
         pairs[id]?.stored.name = trimmed
+    }
+
+    /// 人のモデルを変える（#135）。保存して、開いていてつながっていれば、その人だけつなぎ直す（保存した会話の続きから）。
+    /// nil は各 CLI の決まりに戻す。作業中・答え待ち・起動中は断る。閉じている・切れているときは保存だけ（次に開いたときから効く）
+    public func setModel(_ target: TargetKey, model: String?) async throws {
+        guard let id = Self.rawId(target.pairId), let role = targetRole(target, in: id), let runtime = pairs[id],
+              let member = runtime.members[role], member.kind == target.agent, member.generation == target.generation,
+              member.conversation == target.conversation else { throw PairHubError.staleTarget }
+        if let model, !Self.modelChoices(kind: member.kind, codexModels: member.models).contains(model) {
+            throw PairHubError.failed("選べないモデルです")
+        }
+        // 作業中・答え待ちは、つなぎが生きているときだけ見る（子が終わったあとは status が残るが、保存だけはできるように）
+        let live = member.connection != nil
+        guard member.state != .connecting, !(live && (member.status == .running || member.status == .waiting)),
+              member.pending.isEmpty else {
+            throw PairHubError.failed("作業中・答え待ちのあいだは、モデルを変えられません")
+        }
+        var stored = runtime.stored
+        stored.setModel(role: role, model: model)
+        try persist(storedList().map { $0.id == id ? stored : $0 })
+        pairs[id]?.stored = stored
+        guard !runtime.closed, member.connection != nil, member.state == .connected else { return }
+        // 作業用の場所と担当の決まりは、今のつなぎを止める前に用意する（openPair と同じ。作れなければ起動しない）
+        let dir = try prepareWorkDir(id)
+        let team: [(role: MemberRole, kind: AgentKind)] = MemberRole.allCases.compactMap { r in
+            runtime.members[r].map { (role: r, kind: $0.kind) }
+        }
+        let roleFiles = try prepareRoles(id, dir: dir, stored: stored, team: team)
+        pairs[id]?.lastBusy = .now
+        startMember(id: id, role: role, folder: URL(fileURLWithPath: stored.folder), dir: dir, team: team, roleFiles: roleFiles)
+        addScreen(id, role, mark: "↻", "モデルを「\(model ?? "決まりのまま")」に変えて、つなぎ直しました（会話は続きから）")
     }
 
     public func setAutoMode(_ pairId: String, on: Bool) async throws {
@@ -1888,6 +1962,8 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
             }
         case .turnFinished:
             break
+        case .models(let names):
+            member.models = names
         case .ended(let reason):
             member.connection = nil
             member.pending.removeAll()

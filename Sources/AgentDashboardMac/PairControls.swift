@@ -291,6 +291,42 @@ struct TaskProgressRing: View {
     }
 }
 
+/// 人のモデルを選ぶボタン（#135）。押すと選べるモデルが出て、選ぶとその人だけ会話の続きからつなぎ直す。
+/// 作業中・答え待ち・起動中は押せない（閉じている・切れているときは選んだものを覚えて、次に開いたときから使う）
+struct MemberModelMenu: View {
+    let member: MemberState
+    /// 画面に出す人の名前
+    let name: String
+    let choose: (String?) -> Void
+
+    private var busy: Bool {
+        // 作業中・答え待ちは、つながっているときだけ見る（切れたあとも status が残るため。閉じている・切れているときは保存だけできる）
+        member.connection == .connecting || !member.pending.isEmpty
+            || (member.connection == .connected && (member.status == .running || member.status == .waiting))
+    }
+
+    var body: some View {
+        Menu {
+            Button { choose(nil) } label: {
+                if member.model == nil { Label("決まりのまま", systemImage: "checkmark") } else { Text("決まりのまま") }
+            }
+            ForEach(member.models, id: \.self) { model in
+                Button { choose(model) } label: {
+                    if member.model == model { Label(model, systemImage: "checkmark") } else { Text(model) }
+                }
+            }
+        } label: {
+            Text(member.model ?? "モデル")
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .disabled(busy)
+        .foregroundStyle(DashboardTheme.sky)
+        .help(busy ? "作業中・答え待ちのあいだは、モデルを変えられません" : "モデルを選ぶ（この人だけ、会話の続きからつなぎ直します）")
+        .accessibilityLabel("\(name) のモデル（今: \(member.model ?? "決まりのまま")）")
+    }
+}
+
 /// ワークスペース全体の進み具合のバー（#133）。AI が書いた「済んだ数/全体」の合計を出す。
 /// 数が増えると、のびる動きで見せる（自分の判断で前に進んだのが見えるように）
 struct WorkspaceProgressBar: View {

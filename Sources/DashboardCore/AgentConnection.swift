@@ -121,6 +121,8 @@ public enum ConnectionEvent: Sendable {
     case ended(reason: String)
     /// 道具を使い始めた（直接の組の「画面の末尾」に出す。284番）
     case tool(ConnectionTool)
+    /// 選べるモデルの名前（#135。Codex の model/list の返事。Claude は出さない）
+    case models([String])
 }
 
 /// 使った道具の名前と、画面に出す一言（命令・ファイルの場所・検索の言葉など。1行に縮める）

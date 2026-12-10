@@ -162,6 +162,10 @@ public final class CodexConnection: AgentConnection, @unchecked Sendable {
             _ = try? request("account/rateLimits/read", [:], failOnTimeout: false) { [weak self] result in
                 if case .success(let r) = result { self?.yieldRateLimits(r["rateLimits"] as? [String: Any]) }
             }
+            // 選べるモデルも、返事を待たずに頼む。返事が無い・読めないときは出さない（画面は「決まりのまま」だけになる。#135）
+            _ = try? request("model/list", [:], failOnTimeout: false) { [weak self] result in
+                if case .success(let r) = result, let names = Self.modelNames(r) { self?.continuation.yield(.models(names)) }
+            }
         } catch {
             proc.stop()
             throw error
@@ -582,6 +586,19 @@ public final class CodexConnection: AgentConnection, @unchecked Sendable {
         return ["primary", "secondary"].contains { key in
             ((snapshot[key] as? [String: Any])?["usedPercent"] as? Double).map { $0 >= 100 } ?? false
         }
+    }
+
+    /// model/list の返事から、選べるモデルの名前を出す（#135）。data の各項目の model（無ければ id）。隠すもの（hidden）は除く。
+    /// 名前は英数字と . _ - : / だけ（画面と起動の指定にそのまま使うため）。data が無ければ nil
+    static func modelNames(_ result: [String: Any]) -> [String]? {
+        guard let data = result["data"] as? [[String: Any]] else { return nil }
+        var names: [String] = []
+        for item in data where item["hidden"] as? Bool != true {
+            guard let name = (item["model"] as? String) ?? (item["id"] as? String), DirectSource.isModelName(name),
+                  !names.contains(name) else { continue }
+            names.append(name)
+        }
+        return names
     }
 
     /// 利用上限。5h・7d は返ってくる順ではなく、窓の長さ（分）で見分ける（160番）

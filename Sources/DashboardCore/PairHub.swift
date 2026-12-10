@@ -114,6 +114,10 @@ public struct MemberState: Equatable, Sendable {
     public let pending: [PendingRequest]
     /// 直接の組だけ。担当の役の画面に出す名前（例: PdM）。担当なし・役の型が無い・まだ開いていないときは nil
     public var duty: String? = nil
+    /// 直接の組だけ。持ち主が選んだモデル（#135）。nil は各 CLI の決まりのまま
+    public var model: String? = nil
+    /// 直接の組だけ。選べるモデル（決まりのまま＝nil は含めない。Codex は届くまで空）
+    public var models: [String] = []
     /// 直接の組だけ。AI が plan.sh で見せた、これから動かす予定の命令（#132）。書いた順
     public var plan: [PlanItem] = []
 }
@@ -263,6 +267,8 @@ public protocol ManagedPairSource: PairSource {
     func closePair(_ pairId: String) async throws
     func removePair(_ pairId: String) async throws
     func renamePair(_ pairId: String, name: String) async throws
+    /// 人のモデルを変える（#135。nil は決まりに戻す）。開いていれば、その人だけ会話の続きからつなぎ直す
+    func setModel(_ target: TargetKey, model: String?) async throws
     /// オートモードを切り替える（#130）。保存しない（アプリを開き直すと切れる）
     func setAutoMode(_ pairId: String, on: Bool) async throws
     /// 予定の命令のうち、持ち主がチェックしたものをまとめて承認する（#132）。前の承認は置き換える。
@@ -373,6 +379,11 @@ public actor PairHub {
     /// 組の名前を変える（保存も変える）
     public func renameDirectPair(_ pairId: String, name: String) async throws {
         try await managed(pairId).renamePair(pairId, name: name)
+    }
+
+    /// 人のモデルを変える（#135。保存も変える）
+    public func setDirectModel(_ target: TargetKey, model: String?) async throws {
+        try await managed(target.pairId).setModel(target, model: model)
     }
 
     /// 予定の命令をまとめて承認する（#132）
