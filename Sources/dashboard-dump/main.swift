@@ -2503,10 +2503,10 @@ if let index = CommandLine.arguments.firstIndex(of: "--feedback-mock-probe"), in
         }
     }
     func run(_ scenario: String, _ kind: Feedback.Kind = .problem, title: String = "件名です", body: String = "内容です",
-             gh path: String? = gh) -> Result<URL, Feedback.Failure> {
+             images: [URL] = [], gh path: String? = gh) -> Result<URL, Feedback.Failure> {
         try? FileManager.default.removeItem(at: logURL)
         setenv("MOCK_GH_SCENARIO", scenario, 1)
-        do { return .success(try Feedback.submit(kind, title: title, body: body, gh: path)) }
+        do { return .success(try Feedback.submit(kind, title: title, body: body, images: images, gh: path)) }
         catch let f as Feedback.Failure { return .failure(f) }
         catch { return .failure(.failed(exitCode: -99)) }
     }
@@ -2545,7 +2545,90 @@ if let index = CommandLine.arguments.firstIndex(of: "--feedback-mock-probe"), in
     check(run("bad-number") == .failure(.noURL), "返事の場所が /issues/<正の番号> でない → noURL")
     check(run("early-exit", body: String(repeating: "大きな本文", count: 10_000)) == .failure(.failed(exitCode: 1)),
           "gh が本文を読まずに終わっても、落ちずに失敗を返す")
-    for f: Feedback.Failure in [.ghNotFound, .notLoggedIn, .failed(exitCode: 1), .noURL] {
+
+    print("== フォームから本文を作る（テンプレートの見出しと同じ）")
+    let problemBody = Feedback.formBody(.problem, answers: ["what": "押しても動かない", "steps": "開く\n\n2. 押す", "frequency": "毎回",
+                                                            "pairKind": "直接の組", "done": "押すと動く\n- [x] 済み"])
+    check(problemBody == """
+    ## 何が起きるか
+
+    押しても動かない
+
+    ## 手順
+
+    1. 開く
+    2. 押す
+
+    ## 期待する動き
+
+    わからない
+
+    ## 実際の動き
+
+    わからない
+
+    ## 起きる頻度
+
+    毎回
+
+    ## 環境
+
+    - 直接の組 / cmux の組: 直接の組
+    - アプリのコミット（わかれば）: わからない
+
+    ## 直ったと言える条件
+
+    - [ ] 押すと動く
+    - [x] 済み
+
+    ## 親・関係
+
+    わからない
+    """, "問題: 見出しの順・番号・チェック・環境の2行・空欄は「わからない」")
+    let requestBody = Feedback.formBody(.request, answers: ["want": "画像を貼りたい"])
+    check(requestBody.hasPrefix("## したいこと\n\n画像を貼りたい\n\n## 今の動き\n\nわからない")
+          && requestBody.contains("## しないこと\n\nなし") && requestBody.contains("## 決まっていないこと\n\nなし")
+          && requestBody.contains("## できたと言える条件\n\nわからない"), "要望: 見出しの順、しないこと・決まっていないことの空欄は「なし」")
+    check(Feedback.formBody(.problem, answers: ["steps": "開く"]).isEmpty && Feedback.formBody(.request, answers: ["want": " \n "]).isEmpty,
+          "必須の欄（何が起きるか・したいこと）が空なら本文は空 → 送れない")
+
+    print("== 画像を付ける")
+    let imageFolder = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("feedback-images-\(UUID().uuidString.prefix(8))")
+    try? FileManager.default.createDirectory(at: imageFolder, withIntermediateDirectories: true)
+    let secretName = imageFolder.appendingPathComponent("秘密の名前.PNG")
+    let second = imageFolder.appendingPathComponent("b.jpg")
+    let text = imageFolder.appendingPathComponent("c.txt")
+    let big = imageFolder.appendingPathComponent("big.png")
+    FileManager.default.createFile(atPath: secretName.path, contents: Data(repeating: 1, count: 10))
+    FileManager.default.createFile(atPath: second.path, contents: Data(repeating: 2, count: 20))
+    FileManager.default.createFile(atPath: text.path, contents: Data("x".utf8))
+    FileManager.default.createFile(atPath: big.path, contents: Data(repeating: 0, count: Feedback.maxImageBytes + 1))
+    check(run("ok", images: [text]) == .failure(.imageUnsupported) && entries().isEmpty, "画像でない → imageUnsupported、gh は呼ばない")
+    check(run("ok", images: [big]) == .failure(.imageTooLarge) && entries().isEmpty, "10MB を超える → imageTooLarge、gh は呼ばない")
+    check(run("ok", images: [imageFolder.appendingPathComponent("無い.png")]) == .failure(.imageUnreadable) && entries().isEmpty,
+          "無い画像 → imageUnreadable、gh は呼ばない")
+    check(run("ok", images: Array(repeating: second, count: Feedback.maxImages + 1)) == .failure(.tooManyImages) && entries().isEmpty,
+          "枚数が多すぎる → tooManyImages、gh は呼ばない")
+    check(run("attach-unsupported", images: [second]) == .failure(.attachNotSupported)
+          && !entries().contains { ($0["args"] as? [String])?.first == "api" }, "gh が --attach を知らない → attachNotSupported、Issue は作らない")
+    check(run("ok", body: "画像つき", images: [secretName, second]) == .success(issue), "画像つき → 作った Issue の場所が返る")
+    let withImages = entries()
+    let edit = withImages.last
+    check(withImages.map { ($0["args"] as? [String])?.prefix(2).joined(separator: " ") ?? "" }
+          == ["auth status", "issue edit", "api --hostname", "issue edit"], "順: ログイン確かめ → --attach を知っているか → 作る → 画像を付ける")
+    let editArgs = edit?["args"] as? [String] ?? []
+    check(Array(editArgs.prefix(7)) == ["issue", "edit", "7", "--repo", "github.com/\(Feedback.repository)", "--body-file", "-"], "画像は作った Issue の番号に gh issue edit で付ける")
+    check((edit?["attached"] as? [[String: Any]])?.map { "\($0["name"] ?? "")=\($0["bytes"] ?? "")" } == ["image-1.png=10", "image-2.jpg=20"],
+          "画像は image-<番号> の名前で写して渡す（中身はそのまま、順もそのまま）")
+    check(!editArgs.contains { $0.contains("秘密の名前") || $0.contains(imageFolder.path) }, "画像の元の名前・場所は引数に載せない")
+    check((edit?["body"] as? String)?.hasPrefix("画像つき\n\n---\nAgent Dashboard から送信") == true, "画像を付けるときも本文はそのまま（標準入力で渡す）")
+    let staged = editArgs.last.map { URL(fileURLWithPath: $0).deletingLastPathComponent().path } ?? ""
+    check(!staged.isEmpty && !FileManager.default.fileExists(atPath: staged), "写した画像の一時フォルダは終わったら消す")
+    check(run("attach-fail", images: [second]) == .failure(.attachFailed(issue: issue)), "画像を付けられない → attachFailed（作った Issue の場所つき）")
+    check(run("ok") == .success(issue) && !entries().contains { ($0["args"] as? [String])?.first == "issue" }, "画像が無いときは gh issue edit を呼ばない")
+    try? FileManager.default.removeItem(at: imageFolder)
+
+    for f: Feedback.Failure in [.ghNotFound, .notLoggedIn, .failed(exitCode: 1), .noURL, .attachFailed(issue: issue)] {
         check(!f.description.contains("XYZ-123") && !f.description.contains("件名"), "エラーの文に件名・本文が入らない: \(f.description.prefix(12))…")
     }
     try? FileManager.default.removeItem(at: logURL)

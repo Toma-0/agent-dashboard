@@ -35,6 +35,21 @@ if args[:1] == ["api"]:
         print(json.dumps({"number": 7, "html_url": "https://github.com/" + repo + "/issues/7"}))
     sys.exit(0)
 
+if args[:2] == ["issue", "edit"]:
+    # 問題報告・要望の画像（--feedback-mock-probe）。--help で --attach を知っているか、本体で本文と添付を受ける
+    if args[2:] == ["--help"]:
+        log({"args": args})
+        print("Flags:\n  -F, --body-file file" + ("" if sc == "attach-unsupported" else "\n  --attach path"))
+        sys.exit(0)
+    data = sys.stdin.read()
+    attached = [args[i + 1] for i, a in enumerate(args) if a == "--attach"]
+    log({"args": args, "body": data, "attached": [{"name": os.path.basename(p), "bytes": os.path.getsize(p)} for p in attached]})
+    if sc == "attach-fail":
+        print("HTTP 403", file=sys.stderr)
+        sys.exit(1)
+    print("https://github.com/o/r/issues/7")
+    sys.exit(0)
+
 if args[:2] in (["issue", "list"], ["issue", "view"]):
     # 残りの作業の issue（--issues-mock-probe、#21）。作り物の2件（親1と子2）
     log({"args": args})

@@ -1,5 +1,7 @@
 import SwiftUI
 import DashboardCore
+import UniformTypeIdentifiers
+import ImageIO
 
 private let accent = DashboardTheme.blue
 
@@ -1311,24 +1313,45 @@ private struct FeedbackForm: View {
     let kind: Feedback.Kind
     @Environment(\.dismiss) private var dismiss
     @State private var title = ""
-    @State private var bodyText = ""
+    @State private var answers: [String: String] = [:]
+    @State private var images: [URL] = []
+    /// 画像の縮小した見本。ファイルを読むのは画面の外（AGENTS.md 5）で、一度だけ
+    @State private var thumbnails: [URL: NSImage] = [:]
+    /// クリップボードから貼った画像の置き場（場所だけ先に決め、作るのは画面の外。閉じるときに消す）
+    @State private var pasteFolder = URL(fileURLWithPath: NSTemporaryDirectory())
+        .appendingPathComponent("agent-dashboard-feedback-paste-\(UUID().uuidString)")
+    @State private var dropTargeted = false
+    /// 読み込み中の画像（落とした画像・貼った画像）の数。終わるまで送らない（送る画像に入れそこねないように）
+    @State private var pendingImports = 0
+    /// 閉じたあとに貼り付けの保存が終わったら、その場で消す（一時フォルダを残さない）
+    @State private var closed = false
     @State private var submitting = false
     @State private var error: String?
     @State private var submittedURL: URL?
 
+    private var formBody: String { Feedback.formBody(kind, answers: answers) }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text(kind == .problem ? "問題報告" : "要望").font(.title2.bold())
-            Text("公開のリポジトリに載ります。秘密や個人の情報は書かないでください。")
+            Text("公開のリポジトリに載ります。秘密や個人の情報は書かないでください（画像も）。")
                 .foregroundStyle(DashboardTheme.warning)
             Text(verbatim: "GitHub · " + Feedback.repository).font(.caption)
-            TextField("件名", text: $title)
-            Text("内容").font(.headline)
-            TextEditor(text: $bodyText)
-                .accessibilityLabel("内容")
-                .frame(minHeight: 140)
-                .overlay(RoundedRectangle(cornerRadius: 5).stroke(DashboardTheme.line).allowsHitTesting(false))
-            Text("本文の末尾に macOS のバージョンが入ります。").font(.caption)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    fieldBlock(heading: "件名", required: true, hint: "") {
+                        TextField("件名", text: $title).accessibilityLabel("件名")
+                    }
+                    ForEach(kind.fields) { field in
+                        fieldBlock(heading: field.label ?? field.heading, required: field.required, hint: field.hint) {
+                            input(for: field)
+                        }
+                    }
+                    imagesBlock
+                }
+                .padding(.trailing, 8)
+            }
+            Text("書かなかった欄は「わからない」（または「なし」）になります。本文の末尾に macOS のバージョンが入ります。").font(.caption)
             if let error { Text(verbatim: error).foregroundStyle(DashboardTheme.warning) }
             HStack {
                 if submitting { ProgressView().controlSize(.small).accessibilityLabel("送信中") }
@@ -1340,29 +1363,195 @@ private struct FeedbackForm: View {
                 } else {
                     Button("GitHub に送信", action: submit)
                         .buttonStyle(DashboardButtonStyle(primary: true))
-                        .disabled(title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
-                                  bodyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .disabled(title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || formBody.isEmpty || pendingImports > 0)
                 }
             }
         }
-        .padding(20).frame(width: 500, height: 390)
+        .padding(20).frame(width: 560, height: 680)
         .disabled(submitting).interactiveDismissDisabled(submitting)
+        .onDisappear {
+            closed = true
+            let folder = pasteFolder
+            Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: folder) }
+        }
+    }
+
+    private func fieldBlock<Content: View>(heading: String, required: Bool, hint: String,
+                                           @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 4) {
+                Text(heading).font(.headline)
+                if required { Text("必須").font(.caption).foregroundStyle(DashboardTheme.warning) }
+            }
+            if !hint.isEmpty { Text(hint).font(.caption).foregroundStyle(DashboardTheme.muted) }
+            content()
+        }
+    }
+
+    @ViewBuilder
+    private func input(for field: Feedback.Field) -> some View {
+        let text = Binding(get: { answers[field.id] ?? "" }, set: { answers[field.id] = $0 })
+        if !field.choices.isEmpty {
+            Picker(field.label ?? field.heading, selection: text) {
+                Text("未選択").tag("")
+                ForEach(field.choices, id: \.self) { Text($0).tag($0) }
+            }
+            .labelsHidden().pickerStyle(.segmented)
+        } else if field.multiline {
+            TextEditor(text: text)
+                .accessibilityLabel(field.label ?? field.heading)
+                .frame(minHeight: field.required ? 90 : 60)
+                .overlay(RoundedRectangle(cornerRadius: 5).stroke(DashboardTheme.line).allowsHitTesting(false))
+        } else {
+            TextField(field.label ?? field.heading, text: text)
+        }
+    }
+
+    private var imagesBlock: some View {
+        fieldBlock(heading: "画像", required: false,
+                   hint: "PNG・JPEG・GIF・WebP、\(Feedback.maxImages)枚まで・1枚 10MB まで。ここに落とすか、ボタンで選ぶ・貼る") {
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(images, id: \.self) { url in
+                    HStack(spacing: 8) {
+                        Group {
+                            if let image = thumbnails[url] {
+                                Image(nsImage: image).resizable().scaledToFit()
+                            } else {
+                                RoundedRectangle(cornerRadius: 4).fill(DashboardTheme.line)
+                            }
+                        }
+                        .frame(width: 48, height: 48)
+                        Text(verbatim: url.lastPathComponent).lineLimit(1).truncationMode(.middle)
+                        Spacer()
+                        Button("外す") {
+                            images.removeAll { $0 == url }
+                            thumbnails[url] = nil
+                        }
+                    }
+                }
+                HStack {
+                    Button("画像を選ぶ…", action: chooseImages)
+                    Button("クリップボードから貼る", action: pasteImage)
+                }
+                .disabled(images.count >= Feedback.maxImages)
+            }
+            .padding(8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .overlay(RoundedRectangle(cornerRadius: 5)
+                .stroke(dropTargeted ? DashboardTheme.blue : DashboardTheme.line, style: StrokeStyle(lineWidth: 1, dash: [4]))
+                .allowsHitTesting(false))
+            .onDrop(of: [.fileURL], isTargeted: $dropTargeted) { providers in
+                for provider in providers {
+                    pendingImports += 1
+                    _ = provider.loadObject(ofClass: URL.self) { url, _ in
+                        Task { @MainActor in
+                            if let url { add([url]) }
+                            pendingImports -= 1
+                        }
+                    }
+                }
+                return true
+            }
+        }
+    }
+
+    private func add(_ urls: [URL]) {
+        error = nil
+        for url in urls where !images.contains(url) {
+            guard images.count < Feedback.maxImages else { error = Feedback.Failure.tooManyImages.description; return }
+            guard Feedback.imageExtensions.contains(url.pathExtension.lowercased()) else {
+                error = Feedback.Failure.imageUnsupported.description
+                continue
+            }
+            images.append(url)
+            loadThumbnail(url)
+        }
+    }
+
+    private func loadThumbnail(_ url: URL) {
+        Task {
+            let thumbnail = await Task.detached(priority: .utility) { () -> CGImage? in
+                guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+                let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true,
+                                                kCGImageSourceCreateThumbnailWithTransform: true,
+                                                kCGImageSourceThumbnailMaxPixelSize: 96]
+                return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+            }.value
+            // 待つあいだに外されていたら入れない
+            guard let thumbnail, images.contains(url) else { return }
+            thumbnails[url] = NSImage(cgImage: thumbnail, size: NSSize(width: thumbnail.width, height: thumbnail.height))
+        }
+    }
+
+    private func chooseImages() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = true
+        panel.allowedContentTypes = [.png, .jpeg, .gif, .webP]
+        if panel.runModal() == .OK { add(panel.urls) }
+    }
+
+    private func pasteImage() {
+        let board = NSPasteboard.general
+        let paths = ComposerTextView.imagePaths(from: board)
+        if !paths.isEmpty {
+            add(paths.map { URL(fileURLWithPath: $0) })
+            return
+        }
+        // クリップボードから取り出すのだけ画面の処理で。PNG にする・書くのは画面の外（AGENTS.md 5）
+        guard let data = [NSPasteboard.PasteboardType.png, .tiff].lazy.compactMap({ board.data(forType: $0) }).first else {
+            error = "クリップボードに画像がありません"
+            return
+        }
+        error = nil
+        let folder = pasteFolder
+        pendingImports += 1
+        Task {
+            defer { pendingImports -= 1 }
+            let saved = await Task.detached(priority: .userInitiated) { () -> URL? in
+                guard let image = NSBitmapImageRep(data: data),
+                      let png = image.representation(using: .png, properties: [:]) else { return nil }
+                do {
+                    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true,
+                                                            attributes: [.posixPermissions: 0o700])
+                    let url = folder.appendingPathComponent("pasted-\(UUID().uuidString.prefix(8)).png")
+                    try png.write(to: url, options: .atomic)
+                    return url
+                } catch {
+                    return nil
+                }
+            }.value
+            if closed {
+                Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: folder) }
+                return
+            }
+            guard let saved else {
+                error = "貼った画像を保存できませんでした"
+                return
+            }
+            add([saved])
+        }
     }
 
     private func submit() {
-        guard !submitting, submittedURL == nil else { return }
+        guard !submitting, submittedURL == nil, pendingImports == 0 else { return }
         submitting = true
         error = nil
-        let kind = kind, title = title, content = bodyText
+        let kind = kind, title = title, content = formBody, images = images
         Task {
             defer { submitting = false }
             do {
                 let url = try await Task.detached(priority: .userInitiated) {
-                    try Feedback.submit(kind, title: title, body: content)
+                    try Feedback.submit(kind, title: title, body: content, images: images)
                 }.value
                 submittedURL = url
                 if NSWorkspace.shared.open(url) { dismiss() }
                 else { error = "送信できました。作成した Issue を開いてください。" }
+            } catch Feedback.Failure.attachFailed(let url) {
+                // Issue はできている。送り直すと二重になるので、開く方だけ出す
+                submittedURL = url
+                error = Feedback.Failure.attachFailed(issue: url).description
             } catch let failure as Feedback.Failure {
                 error = failure.description
             } catch {
