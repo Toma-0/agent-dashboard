@@ -1,5 +1,5 @@
 #!/usr/bin/env -S python3 -I
-"""codex-merge-watch.py の試し（#39）。本物の GitHub は呼ばず、gh のふりをする小さな台本を使う。
+"""codex-merge-watch.py の試し（#39・#74）。本物の GitHub は呼ばず、gh のふりをする小さな台本を使う。
 使い方: python3 scripts/test-codex-merge-watch.py   （合格なら終わりの番号 0）"""
 import json, os, subprocess, sys, tempfile
 
@@ -7,6 +7,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 WATCH = os.path.join(HERE, "codex-merge-watch.py")
 REPO = "o/r"
 BOT = {"login": "chatgpt-codex-connector[bot]", "type": "Bot"}
+# 本物のリアクションの API では、同じ bot が type: User で返る（2026-12-10、PR #104 で確認）
+BOT_REACTOR = {"login": "chatgpt-codex-connector[bot]", "type": "User"}
 ME = {"login": "someone", "type": "User"}
 
 # gh のふり: 場面（state.json）を読み、呼ばれた引数を log に1行ずつ書く
@@ -32,13 +34,17 @@ def out(v):
 pr = "repos/o/r/pulls/5"
 if path == pr and method == "GET":
     heads = state["heads"]
-    out({"state": state.get("pr_state", "open"), "head": {"sha": heads[min(calls[path], len(heads)) - 1]}})
+    out({"state": state.get("pr_state", "open"), "draft": state.get("draft", False),
+         "head": {"sha": heads[min(calls[path], len(heads)) - 1]}})
 if path == pr + "/merge" and method == "PUT":
     if state.get("merge_fail"):
         print("HTTP 409", file=sys.stderr); sys.exit(1)
     out({"merged": True})
 if path == "repos/o/r/issues/5/comments" and method == "POST":
     out({"id": 99, "created_at": "2026-12-09T10:00:00Z", "body": "@codex review"})
+if path.startswith("repos/o/r/commits/") and path.endswith("/status") and method == "GET":
+    sha = path.split("/")[4]
+    out({"sha": sha, "statuses": state.get("statuses", {}).get(sha, [])})
 lists = {
     "repos/o/r/issues/5/comments": state.get("comments", []),
     "repos/o/r/issues/5/reactions": state.get("pr_reactions", []),
@@ -81,8 +87,8 @@ def run(state, *extra):
 
 REQUEST = {"id": 11, "created_at": "2026-12-09T10:00:00Z", "body": "@codex review\n\n---\nfooter", "user": ME}
 OLD_REQUEST = {"id": 10, "created_at": "2026-12-09T09:00:00Z", "body": "@codex review", "user": ME}
-THUMB = {"content": "+1", "user": BOT, "created_at": "2026-12-09T10:05:00Z"}
-OLD_THUMB = {"content": "+1", "user": BOT, "created_at": "2026-12-09T09:05:00Z"}
+THUMB = {"content": "+1", "user": BOT_REACTOR, "created_at": "2026-12-09T10:05:00Z"}
+OLD_THUMB = {"content": "+1", "user": BOT_REACTOR, "created_at": "2026-12-09T09:05:00Z"}
 
 
 def summary(sha, status="completed", updated="2026-12-09T10:06:00Z"):
@@ -177,6 +183,38 @@ check(code == 5 and merges == [],
 code, merges, _, _ = run(dict(base, heads=["bbbbbbb2"], comments=[summary("bbbbbbb2")], pr_reactions=[THUMB]), "--request", "--merge")
 check(code == 0 and len(merges) == 1 and "sha=bbbbbbb2" in merges[0],
       f"--request で、まとめが今の先頭のレビューなら PR の 👍 でマージする（{code} {merges}）")
+
+# #74: 👍 は login で見る。draft と Mac のビルドの印（--require-status）
+code, merges, _, _ = run(dict(base, pr_reactions=[dict(THUMB, user={"login": "codex-fan", "type": "User"})]), "--merge")
+check(code == 5 and merges == [], f"login に codex を含む人の 👍 は数えない（{code}）")
+
+code, merges, _, _ = run(dict(base, pr_reactions=[dict(THUMB, user=BOT)]), "--merge")
+check(code == 0 and len(merges) == 1, f"type: Bot で返った 👍 も数える（{code}）")
+
+code, merges, out, _ = run(dict(base, draft=True, pr_reactions=[THUMB]), "--merge")
+check(code == 8 and merges == [] and "draft" in out, f"draft の PR はマージしない（{code} {merges}）")
+
+code, merges, _, _ = run(dict(base, draft=True, pr_reactions=[THUMB]))
+check(code == 0 and merges == [], f"--merge が無ければ draft でも判定だけ 0 で終わる（{code}）")
+
+MAC = {"context": "mac-build", "state": "success"}
+code, merges, _, _ = run(dict(base, pr_reactions=[THUMB], statuses={"aaaaaaa1": [MAC]}),
+                         "--merge", "--require-status", "mac-build")
+check(code == 0 and len(merges) == 1 and "sha=aaaaaaa1" in merges[0],
+      f"先頭に mac-build の success があればマージする（{code} {merges}）")
+
+code, merges, out, _ = run(dict(base, pr_reactions=[THUMB]), "--merge", "--require-status", "mac-build")
+check(code == 8 and merges == [] and "mac-build" in out, f"mac-build の印が無ければマージしない（{code} {merges}）")
+
+for bad in ({"context": "mac-build", "state": "failure"}, {"context": "mac-build", "state": "pending"},
+            {"context": "other", "state": "success"}):
+    code, merges, _, _ = run(dict(base, pr_reactions=[THUMB], statuses={"aaaaaaa1": [bad]}),
+                             "--merge", "--require-status", "mac-build")
+    check(code == 8 and merges == [], f"mac-build が success でなければマージしない（{bad}: {code}）")
+
+code, merges, _, _ = run(dict(base, heads=["bbbbbbb2"], comments=[summary("bbbbbbb2"), REQUEST], pr_reactions=[THUMB],
+                              statuses={"aaaaaaa1": [MAC]}), "--merge", "--require-status", "mac-build")
+check(code == 8 and merges == [], f"前の commit に付いた mac-build の印は使わない（{code}）")
 
 print("合格" if not failures else f"不合格: {len(failures)} 件")
 sys.exit(0 if not failures else 1)

@@ -1,8 +1,9 @@
 #!/usr/bin/env -S python3 -I
-"""Codex のレビューの 👍 を見張り、指摘が無ければマージする（#39。親 #36）。
+"""Codex のレビューの 👍 を見張り、指摘が無ければマージする（#39・#74。親 #36）。
 
 決まり（#36 のコメント、2026-12-09）:
-- GitHub Actions は使わない。commit 役がこの台本で PR を見張り、自分でマージする。
+- commit 役がこの台本で PR を見張り、自分でマージする。#74 からは、Actions のワークフロー
+  （.github/workflows/codex-merge.yml）も --merge --require-status mac-build でこの台本を動かす。
 - PR に `@codex review` と書く（--request）か、すでに書いた一番新しい依頼を使う。
 - 名前に codex を含む bot が、その依頼より後に 👍 を付けた（PR か依頼のコメントに）。しかも、依頼より後に
   その bot からの指摘（行ごとの指摘・指摘を含むレビュー）が無い。このときを「アプルーブ扱い」にする。
@@ -13,17 +14,21 @@
 - --request のときも、PR に付いた 👍 は前の commit のレビューが遅れて付いたものかもしれない。今書いた依頼のコメントへの
   👍 でなければ、まとめのレビューした commit が今の先頭と同じになるまで待つ。
 - 指摘があればマージしない。決まった時間（既定 30 分）たっても何も無ければマージしない。
+- --merge のとき、draft の PR はマージしない。--require-status を付けたときは、先頭の commit にその名前の
+  status が success で付いているときだけマージする（Mac でのビルドが通った印。Actions では Swift を組み立てられないため）。
+- 本物の 👍 は、リアクションの API で送り主が type: User で返る（2026-12-10、PR #104 で確認）。なので 👍 は login で見る。
 
 使い方:
   codex-merge-watch.py OWNER/REPO 番号 [--request] [--merge] [--method squash|merge|rebase]
-                       [--timeout 秒] [--interval 秒]
+                       [--require-status 名前] [--timeout 秒] [--interval 秒]
   --merge を付けないときは、判定だけして終わる（マージしない）。
 
 終わりの番号:
   0 アプルーブ扱い（--merge ならマージした） / 2 指摘がある
   3 依頼が見つからない・前の依頼のレビューが今の先頭の commit のものと確かめられない
   4 先頭の commit が変わった（もう一度依頼する） / 5 時間切れ / 6 PR が開いていない
-  7 マージに失敗した / 1 gh の失敗など
+  7 マージに失敗した / 8 マージの条件がそろっていない（draft・--require-status の印が無い）
+  1 gh の失敗など
 
 試しは scripts/test-codex-merge-watch.py（本物の GitHub は呼ばない）。
 環境変数 CODEX_WATCH_GH で gh の代わりを渡せる（試し用）。
@@ -73,6 +78,18 @@ def is_codex_bot(user):
     return (user or {}).get("type") == "Bot" and "codex" in login.lower()
 
 
+def is_codex_reactor(user):
+    """リアクションの送り主。本物は type: User で返るので login で見る（人の login には [ ] を使えない）"""
+    login = (user or {}).get("login", "")
+    return login.endswith("[bot]") and "codex" in login.lower()
+
+
+def has_success_status(repo, sha, context):
+    """commit に、その名前の status が success で付いているか（同じ名前は一番新しいものだけを見る）"""
+    combined = gh(f"repos/{repo}/commits/{sha}/status?per_page=100") or {}
+    return any(s.get("context") == context and s.get("state") == "success" for s in combined.get("statuses") or [])
+
+
 def latest_request(repo, number):
     comments = pages(f"repos/{repo}/issues/{number}/comments")
     found = [c for c in comments if (c.get("body") or "").strip().startswith(REQUEST)]
@@ -103,7 +120,7 @@ def thumbs_up_after(repo, number, request):
     since = request["created_at"]
 
     def thumbs(path):
-        return any(r.get("content") == "+1" and is_codex_bot(r.get("user")) and r.get("created_at", "") >= since
+        return any(r.get("content") == "+1" and is_codex_reactor(r.get("user")) and r.get("created_at", "") >= since
                    for r in pages(path))
 
     return (thumbs(f"repos/{repo}/issues/{number}/reactions"),
@@ -128,6 +145,8 @@ def main(argv):
     p.add_argument("--request", action="store_true", help="PR に @codex review を書いてから見張る")
     p.add_argument("--merge", action="store_true", help="アプルーブ扱いになったらマージする")
     p.add_argument("--method", choices=["squash", "merge", "rebase"], default="squash")
+    p.add_argument("--require-status", metavar="名前",
+                   help="--merge のとき、先頭の commit にこの名前の status が success で付いているときだけマージする")
     p.add_argument("--timeout", type=float, default=1800)
     p.add_argument("--interval", type=float, default=30)
     a = p.parse_args(argv)
@@ -182,6 +201,12 @@ def main(argv):
         if not a.merge:
             print(f"PR #{number} は Codex の 👍 で、指摘はありません（アプルーブ扱い）。--merge が無いのでマージしません")
             return 0
+        if pr.get("draft"):
+            print(f"PR #{number} は draft なのでマージしません")
+            return 8
+        if a.require_status and not has_success_status(repo, head, a.require_status):
+            print(f"PR #{number}: 先頭の commit（{head[:7]}）に {a.require_status} の印（success）がありません。マージしません")
+            return 8
         try:
             # sha を渡すと、先頭が変わっていたらマージされない
             gh(f"repos/{repo}/pulls/{number}/merge", method="PUT", fields={"sha": head, "merge_method": a.method})

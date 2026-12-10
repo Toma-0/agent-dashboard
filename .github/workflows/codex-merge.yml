@@ -1,0 +1,93 @@
+# Codex のレビューが 👍（指摘なし）で、Mac でのビルドも通った PR を自動でマージする（#74。親 #36）。
+# 判定とマージは scripts/codex-merge-watch.py（--merge --require-status mac-build）。この台本だけを動かし、PR のコードは動かさない。
+#
+# きっかけ:
+#   - Codex の bot のまとめのコメント（codex-review-state）が作られた・書き換わったとき
+#   - commit に mac-build の status が success で付いたとき（👍 が先に付き、Mac のビルドがあとで通ったとき）
+#
+# マージする条件（全部そろったときだけ）:
+#   - 一番新しい「@codex review」の依頼より後に、Codex の bot が 👍 を付けた。そのあとの指摘が無い
+#   - Codex がレビューした commit が、今の PR の先頭と同じ
+#   - PR が draft でない
+#   - 先頭の commit に、context が mac-build の status が success で付いている
+#     （Actions では Swift を組み立てられないので、Mac で AGENTS.md の試しが通ったら、付けた人・AI が付ける）
+#       gh api -X POST repos/Toma-0/agent-dashboard-mac/statuses/<先頭の commit の sha> \
+#         -f state=success -f context=mac-build -f description='swift build と mock probe が Mac で通った'
+#
+# マージしなかったとき（指摘がある・印が無い・時間切れなど）は成功で終える。gh の失敗とマージの失敗だけを失敗にする。
+# アプルーブの印は付けない。リポジトリの設定は変えない。
+name: codex-merge
+
+on:
+  issue_comment:
+    types: [created, edited]
+  status:
+
+permissions:
+  contents: read
+
+jobs:
+  find:
+    # 公開リポジトリに写ったこのファイルでは動かさない
+    if: >-
+      github.repository == 'Toma-0/agent-dashboard-mac' && (
+        (github.event_name == 'issue_comment' && github.event.issue.pull_request &&
+         github.event.comment.user.login == 'chatgpt-codex-connector[bot]' &&
+         contains(github.event.comment.body, 'codex-review-state:v1')) ||
+        (github.event_name == 'status' && github.event.context == 'mac-build' && github.event.state == 'success'))
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+    outputs:
+      number: ${{ steps.pr.outputs.number }}
+    steps:
+      - name: PR の番号を決める
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          SHA: ${{ github.event.sha }}
+        run: |
+          if [ "$EVENT" = issue_comment ]; then
+            number="$ISSUE_NUMBER"
+          else
+            # その commit を先頭にした、開いている PR
+            number="$(gh api "repos/$REPO/commits/$SHA/pulls?per_page=100" \
+              --jq "[.[] | select(.state == \"open\" and .head.sha == \"$SHA\")][0].number // empty")"
+          fi
+          echo "number=$number" >> "$GITHUB_OUTPUT"
+          echo "PR: ${number:-（無し）}"
+
+  merge:
+    needs: find
+    if: needs.find.outputs.number != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # 同じ PR へのきっかけは1つずつ流す（先にマージした回のあとは、PR が閉じているので何もしない）
+    concurrency:
+      group: codex-merge-${{ needs.find.outputs.number }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      pull-requests: write
+      statuses: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 見張ってマージする
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          NUMBER: ${{ needs.find.outputs.number }}
+        run: |
+          set +e
+          # 👍 はまとめの書き換えの数秒あとに付くので、少しだけ待つ
+          python3 -I scripts/codex-merge-watch.py "$REPO" "$NUMBER" \
+            --merge --require-status mac-build --timeout 240 --interval 20
+          code=$?
+          case "$code" in
+            0|2|3|4|5|6|8) exit 0 ;;   # マージした・しなかった（指摘・依頼なし・先頭が変わった・時間切れ・閉じている・条件がそろわない）
+            *) exit "$code" ;;         # 1 gh の失敗 / 7 マージの失敗
+          esac
