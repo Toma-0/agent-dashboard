@@ -274,7 +274,7 @@ public enum PermissionTriage {
 
     /// git の config の [remote "origin"] の url から「持ち主/名前」を取る。github.com 以外・形が違うものは nil
     /// gh の既定のリポジトリ（gh repo set-default が書く gh-resolved）が origin 以外の remote にあるときも nil（PR #77 の指摘）
-    static func originRepo(config: String) -> String? {
+    public static func originRepo(config: String) -> String? {
         var inOrigin = false, inOtherRemote = false
         var found: String?, decided = false
         for raw in config.split(separator: "\n") {
