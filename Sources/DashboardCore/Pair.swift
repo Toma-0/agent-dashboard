@@ -72,6 +72,8 @@ public struct InputRequest: Identifiable, Equatable, Sendable {
         /// 選択肢。空のときは文章で答える質問
         public let options: [String]
         public let multiSelect: Bool
+        /// 選択肢のほかに、自分で書いた答えを返してよいか（Claude の AskUserQuestion・Codex の isOther）
+        public var allowsOther = false
     }
 
     public enum Origin: Equatable, Sendable {

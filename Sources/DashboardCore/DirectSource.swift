@@ -426,7 +426,7 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         case .question(let questions):
             kind = .question(questions.enumerated().map { index, q in
                 PendingRequest.QuestionItem(id: String(index), header: q.header, text: q.text, options: q.options,
-                                            multiSelect: q.multiSelect, allowsOther: false, isSecret: false)
+                                            multiSelect: q.multiSelect, allowsOther: q.allowsOther, isSecret: false)
             })
         case .permission(let tool, let command, let cwd, let detail):
             kind = .permission(tool: tool, command: command, cwd: cwd, detail: detail, allowable: request.allowable)
@@ -961,9 +961,12 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         var byText: [String: [String]] = [:]
         for (index, q) in questions.enumerated() {
             let chosen = answers[String(index)] ?? []
-            // 出した選択肢のどれか1つだけ。複数選べる質問は、出した選択肢から1つ以上（同じものを2回選ばない）
-            guard q.multiSelect ? (!chosen.isEmpty && Set(chosen).count == chosen.count) : chosen.count == 1,
-                  chosen.allSatisfy(q.options.contains) else { throw PairHubError.invalidAnswer }
+            // 出した選択肢のどれか1つだけ。複数選べる質問は、出した選択肢から1つ以上（同じものを2回選ばない）。
+            // 自分で書いてよい質問は、選択肢にない文1つだけでもよい（空白だけは断る。選択肢と混ぜない）
+            let freeText = q.allowsOther && chosen.count == 1 && !q.options.contains(chosen[0])
+                && !chosen[0].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            guard freeText || (q.multiSelect ? (!chosen.isEmpty && Set(chosen).count == chosen.count) : chosen.count == 1)
+                    && chosen.allSatisfy(q.options.contains) else { throw PairHubError.invalidAnswer }
             byText[q.text] = chosen
         }
         let generation = key.target.generation, requestId = key.requestId

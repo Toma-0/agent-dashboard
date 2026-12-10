@@ -190,9 +190,9 @@ elif sc == "approval-bad":
     got = collect_until_quiet(3)
     report([decision(g) for g in got])
     read(30)
-elif sc in ("question", "secret", "dup-qid"):
+elif sc in ("question", "secret", "dup-qid", "question-other"):
     handshake(); turn_start()
-    q1 = {"id": "q1", "header": "色", "question": "好きな色は？", "isOther": False, "isSecret": sc == "secret",
+    q1 = {"id": "q1", "header": "色", "question": "好きな色は？", "isOther": sc == "question-other", "isSecret": sc == "secret",
           "options": [{"label": "青", "description": ""}, {"label": "水色", "description": ""}]}
     q2 = {"id": "q1" if sc == "dup-qid" else "q2", "header": "大きさ", "question": "大きさは？", "isOther": False, "isSecret": False,
           "options": [{"label": "大", "description": ""}, {"label": "小", "description": ""}]}

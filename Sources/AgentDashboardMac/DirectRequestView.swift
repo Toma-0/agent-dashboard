@@ -70,10 +70,10 @@ struct DirectRequestView: View {
                         if q.allowsOther {
                             let binding = Binding(get: { other[q.id] ?? "" }, set: { other[q.id] = $0; selections[q.id] = nil })
                             if q.isSecret { SecureField("回答", text: binding) }
-                            else { TextField("回答", text: binding) }
+                            else { TextField(q.options.isEmpty ? "回答" : "選択肢のほかの答えを書く", text: binding) }
                         }
                     }
-                    let values = selections.merging(other.filter { !$0.value.isEmpty }.mapValues { [$0] }) { _, new in new }
+                    let values = selections.merging(other.filter { !$0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }.mapValues { [$0] }) { _, new in new }
                     Button("回答を送信") { run { try await answer(request.key, values) } }
                         .disabled(!questions.allSatisfy { values[$0.id]?.isEmpty == false })
                 }

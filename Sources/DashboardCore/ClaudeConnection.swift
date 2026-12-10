@@ -129,12 +129,18 @@ public final class ClaudeConnection: AgentConnection, @unchecked Sendable {
             guard case .question(let questions) = $0 else { return false }
             return questions.allSatisfy { q in q.multiSelect || answers[q.text].map { $0.count == 1 } ?? true }
         }
-        // 複数選べる質問は選んだ名前の配列、ほかは名前1つで渡す
+        // 複数選べる質問は選んだ名前の配列、ほかは名前1つで渡す。
+        // 選択肢にない答え（自分で書いた答え）は、複数選べる質問でも文1つで渡す（Agent SDK の「Support free-text input」）
         var multiSelect: Set<String> = []
-        if case .question(let questions) = entry.kind { multiSelect = Set(questions.filter(\.multiSelect).map(\.text)) }
+        var options: [String: [String]] = [:]
+        if case .question(let questions) = entry.kind {
+            multiSelect = Set(questions.filter(\.multiSelect).map(\.text))
+            options = Dictionary(questions.map { ($0.text, $0.options) }, uniquingKeysWith: { a, _ in a })
+        }
         var updated = entry.input
         updated["answers"] = Dictionary(uniqueKeysWithValues: answers.map { text, values -> (String, Any) in
-            (text, multiSelect.contains(text) ? values : values[0])
+            let freeText = values.count == 1 && !(options[text] ?? []).contains(values[0])
+            return (text, multiSelect.contains(text) && !freeText ? values : values[0])
         })
         try respond(requestId: requestId, ["behavior": "allow", "updatedInput": updated])
     }
@@ -454,7 +460,7 @@ public final class ClaudeConnection: AgentConnection, @unchecked Sendable {
             guard let text = q["question"] as? String else { return nil }
             let options = (q["options"] as? [[String: Any]] ?? []).compactMap { $0["label"] as? String }
             result.append(InputRequest.Question(header: q["header"] as? String, text: text, options: options,
-                                                multiSelect: q["multiSelect"] as? Bool ?? false))
+                                                multiSelect: q["multiSelect"] as? Bool ?? false, allowsOther: true))
         }
         return result
     }

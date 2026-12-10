@@ -708,11 +708,23 @@ if CommandLine.arguments.contains("--hub-mock-probe"), let index = CommandLine.a
         let q = await member(hub2, .claude)!.pending[0]
         await expectHub("番号の違う答え", .invalidAnswer) { try await hub2.answer(q.key, answers: ["1": ["青"]]) }
         await expectHub("答えが2つ", .invalidAnswer) { try await hub2.answer(q.key, answers: ["0": ["青", "水色"]]) }
-        await expectHub("選択肢にない答え", .invalidAnswer) { try await hub2.answer(q.key, answers: ["0": ["赤"]]) }
+        await expectHub("選択肢と自分で書いた答えを混ぜる", .invalidAnswer) { try await hub2.answer(q.key, answers: ["0": ["青", "赤"]]) }
         await expectHub("空の答え", .invalidAnswer) { try await hub2.answer(q.key, answers: ["0": [""]]) }
+        await expectHub("空白だけの答え", .invalidAnswer) { try await hub2.answer(q.key, answers: ["0": [" \n"]]) }
         try await hub2.answer(q.key, answers: ["0": ["青"]])
         check(await until(10) { await texts(hub2, pairId).contains(#"answer={"好きな色は？": "青"}"#) }, "Claude に質問の文で答えが届いた")
         check(await member(hub2, .claude)?.pending.isEmpty == true, "質問は片づいた")
+
+        // 選択肢のほかに、自分で書いた答えでも答えられる（Claude の質問はいつも書いてよい）
+        let c1b = await member(hub2, .claude)!.target
+        try await hub2.send("please ask", to: c1b)
+        check(await until(10) { await member(hub2, .claude)?.pending.isEmpty == false }, "Claude の質問がもう一度出た")
+        let qo = await member(hub2, .claude)!.pending[0]
+        if case .question(let items) = qo.kind { check(items.map(\.allowsOther) == [true], "Claude の質問は自分で書いてよい形") }
+        else { check(false, "質問として出なかった") }
+        try await hub2.answer(qo.key, answers: ["0": ["赤がいい"]])
+        check(await until(10) { await texts(hub2, pairId).contains(#"answer={"好きな色は？": "赤がいい"}"#) }, "Claude に自分で書いた答えが文で届いた")
+        check(await member(hub2, .claude)?.pending.isEmpty == true, "自分で書いて答えた質問は片づいた")
 
         let x0 = await member(hub2, .codex)!.target
         try await hub2.send("please approve", to: x0)
@@ -1220,6 +1232,13 @@ if CommandLine.arguments.contains("--hub-mock-probe"), let index = CommandLine.a
             try await hub2.answer(mq.key, answers: ["0": ["青", "水色"]])
             check(await until(10) { await texts(hub2, pairId).contains(#"answer={"好きな色は？": ["青", "水色"]}"#) }, "Claude に選んだ2つが配列で届いた")
             check(await member(hub2, .claude)?.pending.isEmpty == true, "複数選べる質問は片づいた")
+        }
+        try await hub2.send("askmulti", to: await member(hub2, .claude)!.target)
+        check(await until(10) { await member(hub2, .claude)?.pending.isEmpty == false }, "複数選べる質問がもう一度出た")
+        if let mq = await member(hub2, .claude)?.pending.last {
+            try await hub2.answer(mq.key, answers: ["0": ["ほかの色"]])
+            check(await until(10) { await texts(hub2, pairId).contains(#"answer={"好きな色は？": "ほかの色"}"#) }, "複数選べる質問でも、自分で書いた答えは文1つで届いた")
+            check(await member(hub2, .claude)?.pending.isEmpty == true, "自分で書いて答えた複数選べる質問は片づいた")
         }
 
         print("== 直接の組: 正しく戻せない質問には答えない（182番 必須3）")
@@ -1918,6 +1937,22 @@ if let index = CommandLine.arguments.firstIndex(of: "--codex-mock-probe"), index
             check(log.texts(from: 0) == [#"got={"answers": {"q1": {"answers": ["青"]}, "q2": {"answers": ["大"]}}}"#], "断ったあとに選び直せて、質問の ID で1回だけ届いた（\(log.texts(from: 0))）")
         } else { check(false, "質問が届かなかった") }
     } catch { check(false, "question: \(error)") }
+
+    print("== question-other: isOther の質問だけ、自分で書いた答えを user_note で返す")
+    do {
+        let (c, log, folder) = make("question-other")
+        try c.start(folder: folder, resume: nil)
+        try c.send("go")
+        if let r = await request(log), case .question(let qs) = r.kind {
+            check(qs.map(\.allowsOther) == [true, false], "1問目だけ自分で書いてよい（\(qs.map(\.allowsOther))）")
+            expectThrow("isOther でない質問に自分で書く", .wrongAnswerKind) { try c.answer(requestId: r.id, generation: r.generation, answers: [qs[0].text: ["赤"], qs[1].text: ["中"]]) }
+            expectThrow("空白だけ", .wrongAnswerKind) { try c.answer(requestId: r.id, generation: r.generation, answers: [qs[0].text: ["  "], qs[1].text: ["大"]]) }
+            expectThrow("2つ", .wrongAnswerKind) { try c.answer(requestId: r.id, generation: r.generation, answers: [qs[0].text: ["青", "赤"], qs[1].text: ["大"]]) }
+            try c.answer(requestId: r.id, generation: r.generation, answers: [qs[0].text: ["赤"], qs[1].text: ["大"]])
+            _ = await log.wait(from: 0, timeout: 10, isTurnEnd)
+            check(log.texts(from: 0) == [#"got={"answers": {"q1": {"answers": ["user_note: 赤"]}, "q2": {"answers": ["大"]}}}"#], "自分で書いた答えは user_note で、選んだ答えはそのまま1回だけ届いた（\(log.texts(from: 0))）")
+        } else { check(false, "質問が届かなかった") }
+    } catch { check(false, "question-other: \(error)") }
 
     print("== secret: 秘密の入力の質問は扱えない要求。拒否はエラーで返す")
     do {
