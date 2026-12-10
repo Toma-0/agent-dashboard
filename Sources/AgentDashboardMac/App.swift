@@ -222,8 +222,6 @@ struct DashboardView: View {
                 .buttonStyle(DashboardButtonStyle(primary: false))
                 .disabled(direct.selectedPair?.folder == nil)
                 .help("選んでいるワークスペースで変えたファイルの一覧と、足した行・消した行を、別のウィンドウで見る")
-                // 今日の貢献カード（#131）。判断の数（許可・拒否・承認は同じ1回）と、判断のあとに進んだ段階の数
-                TodayContributionCard(tally: direct.today)
                 Button {
                     showingInbox = true
                 } label: {
@@ -296,7 +294,8 @@ struct DashboardView: View {
         .overlay {
             // 許可・拒否を押した瞬間に弾ける（#131）。押した確認の画面は閉じるので、画面全体の上に出す
             if let burst = direct.decisionBurst {
-                DecisionBurstOverlay(title: "判断したよ！", subtitle: "今日 \(burst.today) 回目")
+                // 文と数は出さず、紙飛行機が飛んでいく（ユーザーさん 2026-12-10）
+                DecisionBurstOverlay()
                     .id(burst.id)
                     .allowsHitTesting(false)
             }
@@ -305,7 +304,7 @@ struct DashboardView: View {
             // 判断したワークスペースの進み具合が進んだとき（#131）。名前はユーザーさんが付けたワークスペースの名前
             if let burst = direct.progressBurst {
                 DecisionBurstOverlay(title: burst.reachedGoal ? "ゴール！" : "あなたの判断で進んだよ！",
-                                     subtitle: "\(burst.pairName)  \(burst.done)/\(burst.total)", big: burst.reachedGoal)
+                                     subtitle: burst.pairName, big: burst.reachedGoal)
                     .id(burst.id)
                     .allowsHitTesting(false)
             }

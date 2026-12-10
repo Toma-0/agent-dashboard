@@ -1,12 +1,14 @@
 import DashboardCore
 import SwiftUI
 
-/// 許可・拒否を押した瞬間に、粒がパッと弾けて「今日 N 回目」を出す（#131）。判断のあとに作業が進んだときも、同じ形で出す。
+/// 許可・拒否を押した瞬間に、粒がパッと弾けて、真ん中から紙飛行機が飛んでいく（#131。文と数は出さない: ユーザーさん 2026-12-10）。
+/// 判断のあとに作業が進んだときは、真ん中に文を出す（title を渡したとき）。
 /// 許可と拒否は同じ演出（許可をあおらない）。約1.2秒で消え、押す操作のじゃまをしない（呼ぶ側で allowsHitTesting(false)）。
-/// 動きを減らす設定のときは、粒を出さずに文だけを出す
+/// 動きを減らす設定のときは、粒を出さず、紙飛行機は動かさずに出して消す
 struct DecisionBurstOverlay: View {
-    let title: String
-    let subtitle: String
+    /// 真ん中の文。nil なら紙飛行機
+    var title: String? = nil
+    var subtitle: String? = nil
     /// ゴールに着いたときは、粒を多く・遠くまで飛ばし、長めに出す
     var big = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -22,14 +24,14 @@ struct DecisionBurstOverlay: View {
         Group {
             if !finished {
                 if reduceMotion {
-                    label(progress: 0.5)
+                    center(0.5, moving: false)
                 } else {
                     TimelineView(.animation(minimumInterval: 1.0 / 60)) { frame in
                         let t = min(1, frame.date.timeIntervalSince(start) / duration)
                         ZStack {
                             ring(t)
                             particles(t)
-                            label(progress: t)
+                            center(t, moving: true)
                         }
                     }
                 }
@@ -73,8 +75,53 @@ struct DecisionBurstOverlay: View {
         }
     }
 
+    /// 真ん中: 文があれば文、無ければ紙飛行機
+    @ViewBuilder private func center(_ t: Double, moving: Bool) -> some View {
+        if let title {
+            label(title: title, subtitle: subtitle ?? "", progress: t)
+        } else {
+            paperPlane(moving ? t : 0.1)
+        }
+    }
+
+    /// 紙飛行機の場所（真ん中からの、右上へ弧を描く道）。u は飛び始めからの 0〜1
+    private static func planeOffset(_ u: Double) -> CGSize {
+        CGSize(width: 300 * pow(u, 1.5) + 8 * sin(u * .pi * 3), height: -50 * u - 200 * u * u)
+    }
+
+    /// ポンと出てから、右上へ飛んでいって小さく消える紙飛行機。後ろに点の跡を残す
+    private func paperPlane(_ t: Double) -> some View {
+        // はじめの 2 割で弾んで出て、残りで飛ぶ
+        let pop = t < 0.2 ? 0.5 + 0.7 * (t / 0.2) : 1.2 - 0.2 * min(1, (t - 0.2) / 0.1)
+        let u = max(0, (t - 0.2) / 0.8)
+        let here = Self.planeOffset(u)
+        let ahead = Self.planeOffset(u + 0.02)
+        // 進む向き（画面の座標）。記号の紙飛行機は右上（-45°）を向いているので、その分を足す
+        let heading = atan2(ahead.height - here.height, ahead.width - here.width) * 180 / .pi + 45
+        let size = (big ? 44.0 : 34.0) * (1 - 0.55 * u)
+        return ZStack {
+            ForEach(1..<6, id: \.self) { k in
+                let back = Self.planeOffset(max(0, u - Double(k) * 0.05))
+                Circle()
+                    .fill(DashboardTheme.sky.opacity(u > 0 ? 0.5 * (1 - Double(k) / 6) * (1 - u) : 0))
+                    .frame(width: 5, height: 5)
+                    .offset(back)
+            }
+            Image(systemName: "paperplane.fill")
+                .font(.system(size: size, weight: .semibold))
+                .foregroundStyle(LinearGradient(colors: [DashboardTheme.ink, DashboardTheme.sky],
+                                                startPoint: .topLeading, endPoint: .bottomTrailing))
+                .shadow(color: DashboardTheme.sky.opacity(0.6), radius: 6)
+                .rotationEffect(.degrees(u > 0 ? heading : 0))
+                .scaleEffect(pop)
+                .offset(here)
+                .opacity(u < 0.7 ? 1 : max(0, 1 - (u - 0.7) / 0.3))
+        }
+        .accessibilityLabel("判断を送りました")
+    }
+
     /// 弾んで出て、ふわっと消える文
-    private func label(progress t: Double) -> some View {
+    private func label(title: String, subtitle: String, progress t: Double) -> some View {
         let pop = t < 0.25 ? 0.6 + 0.6 * (t / 0.25) : max(1, 1.2 - 0.8 * (t - 0.25))
         let fade = t < 0.7 ? 1 : max(0, 1 - (t - 0.7) / 0.3)
         return VStack(spacing: 2) {
@@ -88,34 +135,5 @@ struct DecisionBurstOverlay: View {
         .overlay(Capsule().strokeBorder(DashboardTheme.sky.opacity(0.7)))
         .scaleEffect(pop)
         .opacity(fade)
-    }
-}
-
-/// 今日の貢献カード（#131）。今日の判断の数と、判断のあとに進んだ段階の数を出す。
-/// 判断の数は許可・拒否・予定の承認を同じ1回に数える（許可をあおらない）
-struct TodayContributionCard: View {
-    let tally: DecisionTally
-
-    var body: some View {
-        // 日をまたいだあとに古い数を出さないよう、1分ごとに今の日で読み直す（判断が無くても日が変われば 0 に戻す）
-        TimelineView(.everyMinute) { context in
-            card(now: context.date)
-        }
-    }
-
-    private func card(now: Date) -> some View {
-        let decisions = tally.count(on: now), steps = tally.steps(on: now)
-        return HStack(spacing: 8) {
-            Image(systemName: "sparkles").foregroundStyle(DashboardTheme.sky)
-            VStack(alignment: .leading, spacing: 0) {
-                Text("今日の判断 \(decisions)").font(.system(size: 12, weight: .semibold)).monospacedDigit()
-                Text("進んだ段階 \(steps)").font(.system(size: 11)).foregroundStyle(DashboardTheme.muted).monospacedDigit()
-            }
-        }
-        .padding(.horizontal, 10)
-        .frame(minHeight: 36)
-        .dashboardSurface(radius: 8)
-        .help("今日あなたが判断した数（許可・拒否・予定の承認はどれも同じ1回）と、判断したワークスペースで AI の作業が進んだ段階の数")
-        .accessibilityElement(children: .combine)
     }
 }
