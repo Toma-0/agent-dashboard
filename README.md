@@ -12,6 +12,8 @@ Claude Code と Codex を2人1組で動かし、様子を一覧で見て、送�
 
 AI に任せるなら、その Mac の Claude Code などに「`SETUP-FOR-AI.md` を読んで初期設定して」と渡す（確かめ・`scripts/setup.sh`・案内まで進めて報告する）。
 
+自分で進めるなら、組み立て済みの zip（2）をその Mac で開く（3）だけでよい。アプリの「準備」の画面（初めて開いたとき・必須のものがそろうまでは、起動のたびに出る。下の「準備」でいつでも開ける）が、1 の表の claude・codex（ログインしているかも）・jq・python3・台本・gh・cmux を確かめ、足りないものの入れ方とコマンドを出す。台本（`notify.sh`・`set-task.sh`・`board.sh`）は、zip の中のアプリに入っているので、画面の「台本を置く」で `~/.claude/cmux/scripts/` に置ける（`scripts/setup.sh` と同じ決まり: 同じ中身なら何もしない・違えば日時付きの控えを作ってから置く・リンクなら触らない）。
+
 ### 1. その Mac に要るもの
 
 | もの | 確かめ方 | 備考 |
@@ -40,6 +42,10 @@ ditto -c -k --keepParent "Agent Dashboard.app" AgentDashboard.zip   # 送ると�
   xattr -dr com.apple.quarantine "/Applications/Agent Dashboard.app"
   ```
   （この手順は、別の Mac ではまだ試していない）
+
+### アップデート
+
+リポジトリの写しがある Mac で、`git pull` → アプリを閉じる → `scripts/setup.sh --replace-app` → アプリを開き直す。同じ手順は、アプリの「準備」の画面の「アップデートするとき」にも出す。
 
 ## 保存するもの（リポジトリの外）
 
@@ -77,6 +83,7 @@ swift build
 .build/debug/dashboard-dump --claude-mock-probe "$PWD/scripts/mock-claude.py"
 .build/debug/dashboard-dump --codex-mock-probe "$PWD/scripts/mock-codex.py"
 .build/debug/dashboard-dump --hub-dump        # 本物の cmux を読むだけ
+.build/debug/dashboard-dump --onboarding-probe   # 準備の画面の、台本の確かめと配置（一時フォルダだけを使う）
 ```
 
 `--claude-probe`・`--codex-probe`・`--relay-real-probe`（本物の子が `notify.sh` を動かせるか）・`--image-real-probe <空のフォルダ>`（Codex が生成した画像を、直接の組の履歴から Claude に渡して読めるか）・`--partner-real-probe <空のフォルダ>`（`Factory.live` の形で起動し、送り方を言わずに「相方に ping とだけ伝えて」と頼んで、相方宛ての1件ができるか。`PARTNER_PROBE_ONLY=claude|codex` で片方だけ）は本物を動かし、それぞれの利用枠を少し使う。

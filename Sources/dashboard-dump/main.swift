@@ -2705,6 +2705,13 @@ if let index = CommandLine.arguments.firstIndex(of: "--board-mock-probe"), index
     exit(probeFailures.isEmpty ? 0 : 1)
 }
 
+// --onboarding-probe: 初回のセットアップ画面の、台本の確かめと配置（OnboardingProbe.swift）。一覧を出す前に分かれる
+if CommandLine.arguments.contains("--onboarding-probe") {
+    onboardingProbe()
+    print(probeFailures.isEmpty ? "合格" : "不合格: \(probeFailures.count) 件")
+    exit(probeFailures.isEmpty ? 0 : 1)
+}
+
 // --role-presets-probe: 役の型（RolePresets）の読み取りの試し（RolePresetsProbe.swift）。一覧を出す前に分かれる
 if CommandLine.arguments.contains("--role-presets-probe") {
     rolePresetsProbe()

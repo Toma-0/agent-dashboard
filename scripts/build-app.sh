@@ -11,6 +11,11 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/AgentDashboardMac"
 cp "$KIT_DIR/Resources/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
+# 初回のセットアップ画面の「台本を置く」が使う（Sources/DashboardCore/Onboarding.swift の scriptNames と合わせる）
+mkdir -p "$APP/Contents/Resources/agent-scripts"
+for f in notify.sh set-task.sh board.sh; do
+  cp "$KIT_DIR/scripts/agent-scripts/$f" "$APP/Contents/Resources/agent-scripts/$f"
+done
 cat > "$APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

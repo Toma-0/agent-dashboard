@@ -111,6 +111,9 @@ struct DashboardView: View {
     @State private var showingIssues = false
     /// ワークスペースをまたぐ作業表（#66）
     @State private var showingWorkBoard = false
+    /// 起動までの準備（初回のセットアップ画面）。必須のものがそろうまでは、起動のたびに出す
+    @State private var showingOnboarding = false
+    @AppStorage("onboardingCompleted") private var onboardingCompleted = false
     @State private var directReview: DirectSendReview?
     @State private var directSheet: DirectSheet?
     @State private var openedImage: ConversationImageSelection?
@@ -207,6 +210,15 @@ struct DashboardView: View {
                     Text(closeError).foregroundStyle(DashboardTheme.warning)
                 }
                 Spacer()
+                Button {
+                    showingOnboarding = true
+                } label: {
+                    Text("準備")
+                        .font(.system(size: 14, weight: .semibold))
+                        .frame(minWidth: 62, minHeight: 36)
+                }
+                .buttonStyle(DashboardButtonStyle(primary: false))
+                .help("起動までの準備（要るものがそろっているか）を確かめる")
                 Button {
                     showingIssues = true
                 } label: {
@@ -387,6 +399,12 @@ struct DashboardView: View {
         }
         .sheet(isPresented: $showingWorkBoard) {
             WorkBoardSheet()
+        }
+        .sheet(isPresented: $showingOnboarding) {
+            OnboardingSheet { onboardingCompleted = true }
+        }
+        .onAppear {
+            if !onboardingCompleted { showingOnboarding = true }
         }
         .sheet(item: $directReview, onDismiss: focusComposer) { review in
             confirmationPanel(title: "この文章を送信しますか？", destination: "\(review.name) / \(review.recipient)",
