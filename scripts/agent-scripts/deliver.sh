@@ -4,15 +4,15 @@
 # Usage: deliver.sh <ファイルの場所> ["<ひとこと>"]
 #   ファイルは、ワークスペースのフォルダの中の .html・.htm・.swift（5MB まで）。確かめるのはアプリ（外のファイル・リンクで外を指すものは出さない）
 #
-# Agent Dashboard の直接の組だけで動く。アプリが渡した場所の deliveries/ に1件1ファイルで置き、アプリが拾って確かめ、拾ったら消す。
+# Agent Dashboard のワークスペースの中だけで動く。アプリが渡した場所の deliveries/ に1件1ファイルで置き、アプリが拾って確かめ、拾ったら消す。
 
 set -euo pipefail
 
 FILE="${1:?Usage: $0 <ファイルの場所> [\"<ひとこと>\"]}"
 NOTE="${2:-}"
 
-if [[ -z "${AGENT_DASHBOARD_DIR:-}" || -n "${CMUX_WORKSPACE_ID:-}" ]]; then
-  echo "ERROR: deliver.sh は Agent Dashboard の直接の組の中でだけ使える" >&2
+if [[ -z "${AGENT_DASHBOARD_DIR:-}" ]]; then
+  echo "ERROR: deliver.sh は Agent Dashboard のワークスペースの中でだけ使える" >&2
   exit 1
 fi
 if [[ ! -f "$FILE" ]]; then

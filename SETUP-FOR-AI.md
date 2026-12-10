@@ -7,7 +7,7 @@
 - **ログインは AI がしない。** ユーザーさん本人に、ターミナルで `claude`（起動してログイン）・`codex login` をしてもらう。
 - **認証情報は読まない・出さない。** `~/.claude/.credentials*`・`~/.codex/auth.json`・キーチェーンなどは開かない。ログインの確かめは、終了コードだけを見て、出力は捨てる（出力にアカウントの情報が出ることがある）。
 - **本物の Claude・Codex を動かす試し**（利用枠を使う。例: `dashboard-dump --claude-probe`・`--codex-probe`・`--relay-real-probe`・`--image-real-probe`）は、**ユーザーさんに聞いてから**。この手順書の中では動かさない。
-- **すでにある `~/.claude/cmux/scripts/` のファイルを、控えを取らずに上書きしない。** 置くのは `scripts/setup.sh` に任せる（違う中身なら、日時付きの控えを作ってから置く）。
+- **すでにある `~/.claude/agent-dashboard/scripts/` のファイルを、控えを取らずに上書きしない。** 置くのは `scripts/setup.sh` に任せる（違う中身なら、日時付きの控えを作ってから置く）。
 - **この手順書の外の設定は変えない。** `~/.claude/CLAUDE.md`・`~/.codex/AGENTS.md`・`~/.claude/settings.json` などに書き足さない。2人への「相方への送り方」は、アプリが起動時に渡す。
 - 足りないものを AI が勝手に入れない（`brew install` など）。何が足りないかをユーザーさんに伝え、入れてもらう。
 
@@ -55,7 +55,7 @@ scripts/setup.sh --app-zip <zip の場所>   # 組み立て済みの zip を渡�
 すること:
 
 - 要るもの（macOS 14 以上・arm64・claude・codex・jq・python3、組み立てるなら swift）を確かめる。足りなければ、何も変えずに止める。
-- `scripts/agent-scripts/` の `notify.sh`・`set-task.sh` を `~/.claude/cmux/scripts/` に置く。
+- `scripts/agent-scripts/` の `notify.sh`・`set-task.sh` を `~/.claude/agent-dashboard/scripts/` に置く。
   - 同じ中身なら何もしない。
   - 違う中身なら、`<名前>.YYYYMMDD-HHMMSS.bak` の控えを作ってから置く。
   - 置き先がリンク（別の場所で管理している）なら、リンクもリンク先も書き換えない。
@@ -74,11 +74,9 @@ scripts/setup.sh --app-zip <zip の場所>   # 組み立て済みの zip を渡�
 | 5 | アプリの組み立て・展開・配置に失敗（台本は置いた。前の版のアプリは残している） | 出力をユーザーさんに伝える |
 | 6 | 置き先の台本がリンクで、中身が違うので置かなかった（ほかは済んだ） | リンクとリンク先は触っていない。リンク先を新しい中身にするか、ユーザーさんに聞く（AI がリンク先を書き換えない） |
 
-写さない台本について:
+前の置き場所 `~/.claude/cmux/scripts/` について:
 
-- 元の Mac の `~/.claude/cmux/scripts/` には `get-surface.sh`・`instance-dir.sh` もある。
-- これらは `notify.sh` の cmux の分かれ道だけが使う。cmux の外の直接の組では、その分かれ道を通らない。なので、このリポジトリには入れていない。
-- cmux の組も使うときは、元の Mac から写してもらう。
+- 台本の置き場所は `~/.claude/agent-dashboard/scripts/` に変わった。前の `~/.claude/cmux/scripts/` は、アプリも `setup.sh` も読まず、消しもしない（ユーザーさんのほかの使い方を壊さないため）。要らなければユーザーさんが消す。
 
 ## 4. アプリを開いて、直接の組を1つ作る（ユーザーさんに案内する）
 

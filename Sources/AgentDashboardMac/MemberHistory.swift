@@ -3,7 +3,6 @@ import SwiftUI
 
 struct MemberHistoryButton: View {
     let kind: AgentKind
-    var panes: [Agent] = []
     var path: String?
     var messages: [PairMessage]? = nil
     /// 直接の組の人（役で絞り込む。#27）
@@ -17,23 +16,13 @@ struct MemberHistoryButton: View {
 
     var body: some View {
         Group {
-            if panes.count > 1 {
-                Menu("History") {
-                    ForEach(panes) { pane in
-                        Button("\(pane.surfaceTitle) · \(pane.surfaceRef)") {
-                            history = PaneHistory(kind: kind, title: kindName(kind), path: pane.historyPath, messages: nil, pairID: nil)
-                        }
-                    }
-                }.fixedSize()
-            } else {
-                Button("History") {
-                    let memberMessages = messages?.filter { message in
-                        target.map { message.involves($0) }
-                            ?? (message.source == kind || message.from == .agent(kind) || message.to == .agent(kind))
-                    }
-                    history = PaneHistory(kind: kind, title: title ?? kindName(kind), path: path, messages: memberMessages,
-                                          pairID: memberMessages == nil ? nil : direct.selectedPairID, sameKind: sameKind)
+            Button("History") {
+                let memberMessages = messages?.filter { message in
+                    target.map { message.involves($0) }
+                        ?? (message.source == kind || message.from == .agent(kind) || message.to == .agent(kind))
                 }
+                history = PaneHistory(kind: kind, title: title ?? kindName(kind), path: path, messages: memberMessages,
+                                      pairID: memberMessages == nil ? nil : direct.selectedPairID, sameKind: sameKind)
             }
         }
         .buttonStyle(.borderless)

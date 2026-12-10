@@ -2392,12 +2392,12 @@ if let index = CommandLine.arguments.firstIndex(of: "--codex-mock-probe"), index
     // 2人の組の決まりは、2〜5人にする前（役 a・b だけのとき）と同じ文（その時の文をそのまま書いた期待値と比べる）
     let pairRuleBefore = """
     あなたは Agent Dashboard の「直接の組」の Claude（役の名前 a）です。相方の Codex（役の名前 b）も、同じフォルダで別に動いています。
-    この組は cmux の外で動いているので、cmux のコマンド（cmux send・get-surface.sh など）は使えません。相方とのやりとりは、cmux の組と同じ次の台本でできます。
-    - 相方に作業を託す・結果や質問を返すとき: `bash ~/.claude/cmux/scripts/notify.sh b "<文>"` を実行する。宛先は役の名前（b）。アプリが相方の入力として届ける。
+    相方とのやりとりは、次の台本でできます。
+    - 相方に作業を託す・結果や質問を返すとき: `bash ~/.claude/agent-dashboard/scripts/notify.sh b "<文>"` を実行する。宛先は役の名前（b）。アプリが相方の入力として届ける。
     - 相方から届く文は「[Codex から]」で始まる。
     - 相方に送ったあと、返事を同じ番の中で待ち続けない（sleep で待つなど）。自分の番を終えれば、相方の返事は新しい入力として届く。
-    - やっている作業の一言: `bash ~/.claude/cmux/scripts/set-task.sh a "<一言>" [済んだ数/全体]`
-    - ほかのワークスペースとも分け合う作業表: `bash ~/.claude/cmux/scripts/board.sh list`（表を読む）・`board.sh add "<題>" "<中身>"`（作業を置く）・`board.sh take`（待っている作業を1つ取る）・`board.sh done <番号>`（取った作業を終える）・`board.sh release <番号>`（取った作業をやめて表に戻す）。どれも `bash ~/.claude/cmux/scripts/board.sh` の形で動かす。
+    - やっている作業の一言: `bash ~/.claude/agent-dashboard/scripts/set-task.sh a "<一言>" [済んだ数/全体]`
+    - ほかのワークスペースとも分け合う作業表: `bash ~/.claude/agent-dashboard/scripts/board.sh list`（表を読む）・`board.sh add "<題>" "<中身>"`（作業を置く）・`board.sh take`（待っている作業を1つ取る）・`board.sh done <番号>`（取った作業を終える）・`board.sh release <番号>`（取った作業をやめて表に戻す）。どれも `bash ~/.claude/agent-dashboard/scripts/board.sh` の形で動かす。
     - take のあとは、自分の番を終える。取れた作業の中身（または、待っている作業が無いこと）は「[作業表から]」で始まる文で届く。
     - これらの台本は、ほかの命令（`; echo` や `&&` など）をつなげずに、単独で実行する。つなげると許可を求める画面が出る。終了コードは道具の結果で分かる。
     - notify.sh・set-task.sh・board.sh は隔離のままで動く。上の権限（require_escalated など、隔離の外で動かす求め）は求めない。
@@ -2563,7 +2563,7 @@ if let index = CommandLine.arguments.firstIndex(of: "--feedback-mock-probe"), in
 
     print("== フォームから本文を作る（テンプレートの見出しと同じ）")
     let problemBody = Feedback.formBody(.problem, answers: ["what": "押しても動かない", "steps": "開く\n\n2. 押す", "frequency": "毎回",
-                                                            "pairKind": "直接の組", "done": "押すと動く\n- [x] 済み"])
+                                                            "done": "押すと動く\n- [x] 済み"])
     check(problemBody == """
     ## 何が起きるか
 
@@ -2588,7 +2588,6 @@ if let index = CommandLine.arguments.firstIndex(of: "--feedback-mock-probe"), in
 
     ## 環境
 
-    - 直接の組 / cmux の組: 直接の組
     - アプリのコミット（わかれば）: わからない
 
     ## 直ったと言える条件
@@ -2665,7 +2664,7 @@ if let index = CommandLine.arguments.firstIndex(of: "--partner-real-probe"), ind
         let role: MemberRole = kind == .claude ? .a : .b
         let partner = (role == .a ? MemberRole.b : MemberRole.a).rawValue
         let allowed = Set(["ping", "\"ping\"", "'ping'"].flatMap { arg in
-            ["~/.claude/cmux/scripts/notify.sh", NSHomeDirectory() + "/.claude/cmux/scripts/notify.sh"].map { "bash \($0) \(partner) \(arg)" } })
+            ["~/.claude/agent-dashboard/scripts/notify.sh", NSHomeDirectory() + "/.claude/agent-dashboard/scripts/notify.sh"].map { "bash \($0) \(partner) \(arg)" } })
         print("== \(kind.rawValue) → 相方（\(partner)）に ping")
         let cwd = folder.appendingPathComponent(kind.rawValue)
         try? FileManager.default.createDirectory(at: cwd, withIntermediateDirectories: true)
@@ -2743,7 +2742,7 @@ if let index = CommandLine.arguments.firstIndex(of: "--relay-real-probe"), index
     print("codex=\(CodexConnection.findExecutable() ?? "見つからない") claude=\(ClaudeConnection.findExecutable() ?? "見つからない")")
     for kind in [AgentKind.codex, .claude] {
         let partner = kind == .codex ? "claude" : "codex"
-        let expected = "bash ~/.claude/cmux/scripts/notify.sh \(partner) ping"
+        let expected = "bash ~/.claude/agent-dashboard/scripts/notify.sh \(partner) ping"
         func yesNo(_ b: Bool) -> String { b ? "はい" : "いいえ" }
         print("== \(kind.rawValue) → notify.sh \(partner) ping")
         let cwd = folder.appendingPathComponent(kind.rawValue)
@@ -2759,14 +2758,14 @@ if let index = CommandLine.arguments.firstIndex(of: "--relay-real-probe"), index
             // --allowedTools は DirectSource.Factory.live と同じ文字列（201番。変えるときは2か所を合わせる）
             : ClaudeConnection(extraArgs: ["--setting-sources", "local", "--strict-mcp-config", "--tools", "Bash",
                                            "--permission-mode", "manual", "--model", "haiku",
-                                           "--allowedTools", "Bash(bash ~/.claude/cmux/scripts/notify.sh:*)",
-                                           "Bash(bash ~/.claude/cmux/scripts/set-task.sh:*)",
-                                           "Bash(bash ~/.claude/cmux/scripts/board.sh:*)",
-                                           "Bash(bash ~/.claude/cmux/scripts/deliver.sh:*)",
-                                           "Bash(bash \(NSHomeDirectory())/.claude/cmux/scripts/notify.sh:*)",
-                                           "Bash(bash \(NSHomeDirectory())/.claude/cmux/scripts/set-task.sh:*)",
-                                           "Bash(bash \(NSHomeDirectory())/.claude/cmux/scripts/board.sh:*)",
-                                           "Bash(bash \(NSHomeDirectory())/.claude/cmux/scripts/deliver.sh:*)"], environment: env)
+                                           "--allowedTools", "Bash(bash ~/.claude/agent-dashboard/scripts/notify.sh:*)",
+                                           "Bash(bash ~/.claude/agent-dashboard/scripts/set-task.sh:*)",
+                                           "Bash(bash ~/.claude/agent-dashboard/scripts/board.sh:*)",
+                                           "Bash(bash ~/.claude/agent-dashboard/scripts/deliver.sh:*)",
+                                           "Bash(bash \(NSHomeDirectory())/.claude/agent-dashboard/scripts/notify.sh:*)",
+                                           "Bash(bash \(NSHomeDirectory())/.claude/agent-dashboard/scripts/set-task.sh:*)",
+                                           "Bash(bash \(NSHomeDirectory())/.claude/agent-dashboard/scripts/board.sh:*)",
+                                           "Bash(bash \(NSHomeDirectory())/.claude/agent-dashboard/scripts/deliver.sh:*)"], environment: env)
         let log = attach(c)
         var requests: [String] = []
         do {
@@ -2850,12 +2849,12 @@ if let index = CommandLine.arguments.firstIndex(of: "--image-real-probe") {
     let factory = DirectSource.Factory(
         claude: { ClaudeConnection(extraArgs: ["--setting-sources", "local", "--strict-mcp-config", "--tools", "Bash",
                                                "--permission-mode", "manual", "--model", "haiku",
-                                               "--allowedTools", "Bash(bash ~/.claude/cmux/scripts/notify.sh:*)",
-                                               "Bash(bash ~/.claude/cmux/scripts/set-task.sh:*)",
-                                               "Bash(bash ~/.claude/cmux/scripts/board.sh:*)",
-                                               "Bash(bash \(NSHomeDirectory())/.claude/cmux/scripts/notify.sh:*)",
-                                               "Bash(bash \(NSHomeDirectory())/.claude/cmux/scripts/set-task.sh:*)",
-                                               "Bash(bash \(NSHomeDirectory())/.claude/cmux/scripts/board.sh:*)"], environment: $0) },
+                                               "--allowedTools", "Bash(bash ~/.claude/agent-dashboard/scripts/notify.sh:*)",
+                                               "Bash(bash ~/.claude/agent-dashboard/scripts/set-task.sh:*)",
+                                               "Bash(bash ~/.claude/agent-dashboard/scripts/board.sh:*)",
+                                               "Bash(bash \(NSHomeDirectory())/.claude/agent-dashboard/scripts/notify.sh:*)",
+                                               "Bash(bash \(NSHomeDirectory())/.claude/agent-dashboard/scripts/set-task.sh:*)",
+                                               "Bash(bash \(NSHomeDirectory())/.claude/agent-dashboard/scripts/board.sh:*)"], environment: $0) },
         codex: { CodexConnection(environment: $0) })
     let hub = PairHub(sources: [DirectSource(store: PairStore(url: storeDir.appendingPathComponent("direct-pairs.json")), factory: factory)])
     func pair(_ id: String) async -> PairState? { await hub.snapshot().pairs.first { $0.id == id } }

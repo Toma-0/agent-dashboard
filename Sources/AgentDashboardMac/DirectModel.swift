@@ -3,7 +3,7 @@ import SwiftUI
 import DashboardCore
 
 /// 直接の組（アプリが Claude と Codex を子として動かす組）の画面用のモデル（186番 追記3）。
-/// cmux の組は今までどおり DashboardModel が扱う。こちらは PairHub(sources: [DirectSource()]) だけを見る。
+/// PairHub(sources: [DirectSource()]) だけを見る。
 /// - 宛先（TargetKey）は覚えておかず、送る直前の最新の様子から取る（会話の ID が決まると、前の宛先は staleTarget になるため）
 /// - 失敗は PairHubError のまま投げる（部品が description を出す）。送る本文は記録に残さない
 @MainActor

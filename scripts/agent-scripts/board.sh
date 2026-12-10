@@ -9,7 +9,7 @@
 #   board.sh release <番号>        自分が取った作業をやめて、表に戻す
 #   board.sh list                  表を読む（アプリが組の作業用の場所に写した board.json）
 #
-# Agent Dashboard の直接の組（CMUX_WORKSPACE_ID が無く AGENT_DASHBOARD_DIR がある）だけで使える。
+# Agent Dashboard のワークスペース（AGENT_DASHBOARD_DIR がある）の中だけで使える。
 # add・take・done・release は、組の作業用の場所の board/ に1件1ファイル（{op, from, ...}）で頼みを置く。
 # アプリが拾って表に入れ、片づける。表そのもの（~/Library/Application Support/AgentDashboard/work-board.json）は、
 # この台本からは書かない（Codex の隔離の外にあるため。置く場所は一時フォルダの中なので、隔離のままで書ける）
@@ -20,8 +20,8 @@ usage() {
   exit 2
 }
 
-if [[ -n "${CMUX_WORKSPACE_ID:-}" || -z "${AGENT_DASHBOARD_DIR:-}" ]]; then
-  echo "ERROR: 作業表は Agent Dashboard の直接の組の中だけで使える" >&2
+if [[ -z "${AGENT_DASHBOARD_DIR:-}" ]]; then
+  echo "ERROR: 作業表は Agent Dashboard のワークスペースの中だけで使える" >&2
   exit 1
 fi
 FROM="${AGENT_DASHBOARD_AGENT:-}"

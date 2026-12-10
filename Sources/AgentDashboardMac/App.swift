@@ -43,6 +43,23 @@ struct AgentDashboardMacApp: App {
 
     init() {
         _ = Self.instance
+        Self.carryOverDefaults()
+    }
+
+    /// 前の bundle id（cmux の名前が入っていた）。設定はこの名前の置き場にある
+    private static let previousBundleID = "local.cmux.agent-dashboard-mac"
+
+    /// bundle id を変えたので、前の置き場の設定（準備の済み・左右の入れ替え）を、1回だけ今の置き場に写す。
+    /// 今の置き場にもう値があるものは上書きしない。写したかどうかに関わらず、2回目からは何もしない
+    private static func carryOverDefaults() {
+        let defaults = UserDefaults.standard
+        let done = "carriedOverFromPreviousBundleID"
+        guard Bundle.main.bundleIdentifier != previousBundleID, !defaults.bool(forKey: done),
+              let previous = UserDefaults(suiteName: previousBundleID) else { return }
+        for key in ["onboardingCompleted", "conversationCodexOnLeft"] where defaults.object(forKey: key) == nil {
+            if let value = previous.object(forKey: key) { defaults.set(value, forKey: key) }
+        }
+        defaults.set(true, forKey: done)
     }
 
     var body: some Scene {
@@ -56,8 +73,7 @@ struct AgentDashboardMacApp: App {
 }
 
 struct DashboardView: View {
-    @StateObject private var model = DashboardModel()
-    /// 直接の組（186番 追記3）。cmux の組は model のまま
+    /// 直接の組（186番 追記3）
     @StateObject private var direct = DirectModel()
     private enum DirectSheet: Identifiable {
         case create
@@ -70,27 +86,16 @@ struct DashboardView: View {
         }
     }
     private enum WorkspaceToClose {
-        case cmux(Pair)
         case direct(PairState)
-
-        var canClose: Bool {
-            switch self {
-            case .cmux(let pair): pair.members.first?.workspaceId.flatMap(UUID.init(uuidString:)) != nil
-            case .direct: true
-            }
-        }
 
         var title: String {
             switch self {
-            case .cmux(let pair):
-                return pair.name.isEmpty ? pair.id : "\(pair.name)（\(pair.members.first?.workspaceRef ?? pair.id)）"
             case .direct(let pair): return pair.name
             }
         }
 
         var consequence: String {
             switch self {
-            case .cmux: "このワークスペースのすべての端末を閉じます。そこで動いている Claude や Codex も終了します。"
             case .direct: "このワークスペースの Claude と Codex の接続を終了します。ワークスペースは一覧に残り、後から開き直せます。"
             }
         }
@@ -123,37 +128,10 @@ struct DashboardView: View {
     @State private var openedImage: ConversationImageSelection?
     /// 成果物の一覧から開いた HTML のモック（役の作り替えの段階4の2）
     @State private var openedFile: DeliverableFileSelection?
-    @State private var collectionErrorHidden = false
     @State private var focusRequest = 0
-    @State private var pairID: String?
-    @State private var threads: [PairMessage] = []
-    @State private var paneThreads: [String: [PairMessage]] = [:]
-    @State private var requests: [InputRequest] = []
-    @State private var loadedPairID: String?
-    @State private var drafts: [String: [String: String]] = [:]
-    private struct QuestionKey: Hashable {
-        let pairID: String
-        let requestID: String
-
-        init(_ request: InputRequest) {
-            pairID = request.pairId
-            requestID = request.id
-        }
-    }
-
     @State private var openDirectQuestion: RequestKey?
     @State private var dismissedDirectQuestions: Set<RequestKey> = []
     private var activeDirectQuestion: PendingRequest? { direct.pending.first { $0.key == openDirectQuestion } }
-    @State private var rejectedQuestions: Set<QuestionKey> = []
-    @State private var expiredQuestion: InputRequest?
-    @State private var openQuestion: QuestionKey?
-    @State private var dismissedQuestions: Set<QuestionKey> = []
-    @State private var answerFocus = 0
-    @State private var recordDrafts: [QuestionKey: [Int: RecordAnswerDraft]] = [:]
-    @State private var recordReview: [QuestionKey: [[String]]] = [:]
-    @State private var showingScreen = false
-    @State private var answerComposing = false
-    @State private var chosenOptions: [String: [String: Int]] = [:]
 
     @AppStorage("conversationCodexOnLeft") private var codexOnLeft = false
 
@@ -171,40 +149,17 @@ struct DashboardView: View {
         .help("Claude と Codex の会話の列を入れ替える")
     }
 
-    private var pairs: [Pair] { Pairs.group(model.agents) }
-    private var pair: Pair? { pairs.first { $0.id == pairID } }
-    private var pending: [InputRequest] {
-        requests.filter { $0.pairId == pairID && (pair?.hasRepeatedKind != true || $0.agent == model.target?.kind) }
-    }
-    private var activeQuestion: InputRequest? { expiredQuestion ?? requests.first { QuestionKey($0) == openQuestion } }
     @State private var successGlow = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var dashboardContent: some View {
         GeometryReader { geometry in
             VStack(alignment: .leading, spacing: 12) {
-                pairList.frame(height: min(28 + CGFloat(max(3, pairs.count + direct.pairs.count)) * 23,
+                pairList.frame(height: min(28 + CGFloat(max(3, direct.pairs.count)) * 23,
                                            geometry.size.height * 0.34))
                 if let directPair = direct.selectedPair {
                     directPairView(directPair)
                         .id(directPair.id)
-                } else if let pair {
-                    if showingScreen {
-                        screenPreview
-                    } else {
-                        conversation(pair)
-                    }
-                    if !model.composing && !pending.isEmpty {
-                        pendingQuestions(pair)
-                    } else if !model.composing && loadedPairID == pair.id && waitingWithoutQuestion(in: pair) {
-                        Text("表示できる質問がありません。元のペインで確認してください。")
-                            .foregroundStyle(DashboardTheme.muted)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(12).dashboardSurface()
-                    } else if loadedPairID == pair.id || model.composing {
-                        // 変換の開始・確定をまたいで同じ NSTextView に入力を続ける。
-                        composer
-                    }
                 }
             }
             .padding(.horizontal, 20)
@@ -279,8 +234,8 @@ struct DashboardView: View {
 
     var body: some View {
         dashboardContent
-        .disabled(activeQuestion != nil || activeDirectQuestion != nil)
-        .accessibilityHidden(activeQuestion != nil || activeDirectQuestion != nil)
+        .disabled(activeDirectQuestion != nil)
+        .accessibilityHidden(activeDirectQuestion != nil)
         .overlay {
             if let request = activeDirectQuestion, let pair = direct.selectedPair {
                 ZStack {
@@ -294,17 +249,10 @@ struct DashboardView: View {
                     }
                     .id(request.key).padding(16)
                 }
-            } else if let question = activeQuestion, let pair = pairs.first(where: { $0.id == question.pairId }) {
-                ZStack {
-                    DashboardTheme.canvas.opacity(0.68).ignoresSafeArea()
-                    questionWindow(question, pair: pair)
-                        .id(QuestionKey(question))
-                        .padding(16)
-                }
             }
         }
         .overlay {
-            if model.sending || direct.sending {
+            if direct.sending {
                 SendingOverlay()
                     .allowsHitTesting(false)
             }
@@ -317,14 +265,6 @@ struct DashboardView: View {
             if let openDirectQuestion, !keys.contains(openDirectQuestion) { self.openDirectQuestion = nil }
             showNextQuestion()
         }
-        .onChange(of: model.rejectedReply) { _, reply in
-            guard let reply else { return }
-            let key = QuestionKey(reply)
-            if key == openQuestion { expiredQuestion = reply }
-            rejectedQuestions.insert(key)
-            requests.removeAll { QuestionKey($0) == key }
-        }
-        .onChange(of: model.collectionError) { _, _ in collectionErrorHidden = false }
         .background(DraftCloseGuard(hasDraft: hasDraft))
         .sheet(item: $directSheet) { sheet in
             switch sheet {
@@ -339,66 +279,20 @@ struct DashboardView: View {
             }
         }
         .task { await direct.poll() }
-        .task { await model.poll(showQuestions: false) }
-        .task(id: pairID) {
-            guard let id = pairID else { return }
-            while !Task.isCancelled, let snapshot = pairs.first(where: { $0.id == id }) {
-                let (combined, perPane) = await Task.detached(priority: .utility) { () -> ([PairMessage], [String: [PairMessage]]) in
-                    guard snapshot.hasRepeatedKind else { return (Pairs.messages(for: snapshot), [:]) }
-                    var messages: [String: [PairMessage]] = [:]
-                    for pane in snapshot.members {
-                        if let single = Pairs.group([pane]).first { messages[pane.id] = Pairs.messages(for: single) }
-                    }
-                    return ([], messages)
-                }.value
-                guard !Task.isCancelled, pairID == id else { return }
-                threads = combined
-                paneThreads = perPane
-                loadedPairID = id
-                try? await Task.sleep(for: .seconds(2))
-            }
-        }
         .task {
+            // 送信中・書きかけのあいだに来た質問を、あとから開く（cmux の組の見回りが 2 秒ごとに呼んでいたのと同じ間隔）
             while !Task.isCancelled {
-                let snapshot = model.agents
-                let waiting = Pairs.group(snapshot).filter { $0.members.contains { $0.status == .waiting } }
-                let found = await Task.detached(priority: .utility) { waiting.flatMap { pair in
-                    Pairs.requests(for: pair).filter { !pair.isAmbiguous($0.agent) }
-                } }.value
-                guard !Task.isCancelled else { return }
-                if model.collectionError == nil && model.agents == snapshot {
-                    let live = Set(found.map(QuestionKey.init))
-                    let previous = activeQuestion
-                    rejectedQuestions.formIntersection(live)
-                    requests = found.filter { !rejectedQuestions.contains(QuestionKey($0)) }
-                    if let previous, !pairs.contains(where: { $0.id == previous.pairId }) {
-                        recordReview[QuestionKey(previous)] = nil
-                        expiredQuestion = nil
-                        openQuestion = nil
-                        answerComposing = false
-                    } else if let previous, !live.contains(QuestionKey(previous)) {
-                        expiredQuestion = previous
-                    }
-                    dismissedQuestions.formIntersection(live)
-                }
                 showNextQuestion()
                 try? await Task.sleep(for: .seconds(2))
             }
         }
-        .onChange(of: pairs.map(\.id)) { _, ids in
-            if direct.selectedPairID == nil, !ids.contains(pairID ?? "") { selectPair(pairs.first) }
-        }
-        .onChange(of: model.selection) { _, _ in focusComposer() }
-        .task(id: model.sentLetters + direct.sentLetters) {
-            guard model.sentLetters + direct.sentLetters > 0 else { return }
+        .task(id: direct.sentLetters) {
+            guard direct.sentLetters > 0 else { return }
             successGlow = true
             try? await Task.sleep(for: .milliseconds(450))
             if !Task.isCancelled { successGlow = false }
         }
         .animation(reduceMotion ? nil : .easeOut(duration: 0.28), value: successGlow)
-        .onChange(of: model.sending) { _, sending in
-            if !sending { focusComposer() }
-        }
         .alert("「\(workspaceToClose?.title ?? "")」を閉じますか？",
                isPresented: Binding(get: { workspaceToClose != nil },
                                     set: { if !$0 { workspaceToClose = nil } }),
@@ -430,6 +324,15 @@ struct DashboardView: View {
         .onAppear {
             if !onboardingCompleted { showingOnboarding = true }
         }
+        .task {
+            // 済んだあとでも、台本が置き場所（~/.claude/agent-dashboard/scripts）に無い・古いときは準備の画面を出す
+            // （置き場所を ~/.claude/cmux/scripts から変えたため。ファイルを読むので画面の外で確かめる）
+            guard onboardingCompleted else { return }
+            let check = await Task.detached(priority: .utility) {
+                Onboarding.scriptsCheck(source: Onboarding.bundledScripts, destination: Onboarding.scriptsDestination)
+            }.value
+            if check.state != .ok && check.state != .unknown { showingOnboarding = true }
+        }
         .sheet(item: $directReview, onDismiss: focusComposer) { review in
             confirmationPanel(title: "この文章を送信しますか？", destination: "\(review.name) / \(review.recipient)",
                               text: review.text, cancel: { directReview = nil }) {
@@ -438,38 +341,15 @@ struct DashboardView: View {
                 Task { await direct.send(review.text, to: review.target) }
             }
         }
-        .sheet(item: $model.confirmation, onDismiss: focusComposer) { request in
-            sendConfirmation(request)
-        }
     }
 
-    /// cmux の組・直接の組の下書きが残っているか（閉じるときの確認）
-    private var hasDraft: Bool {
-        let filled = { (text: String) in !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-        return filled(model.draft) || drafts.values.contains { $0.values.contains(where: filled) }
-            || recordDrafts.values.contains { $0.values.contains { filled($0.custom) || !$0.options.isEmpty } }
-            || direct.hasDraft
-    }
+    /// 下書きが残っているか（閉じるときの確認）
+    private var hasDraft: Bool { direct.hasDraft }
 
-    /// 直接の組を選ぶ（cmux の組の選択は外す。cmux の下書きは残す）
+    /// 直接の組を選ぶ
     private func selectDirect(_ id: String?) {
         guard let id else { return }
-        if let pairID { drafts[pairID, default: [:]]["regular"] = model.draft }
-        pairID = nil
-        model.selection = nil
-        model.draft = ""
-        model.clearFeedback()
         direct.select(id)
-    }
-
-    private func selectPair(_ next: Pair?) {
-        if direct.selectedPairID != nil { direct.select(nil) }
-        guard next?.id != pairID else { return }
-        if let pairID { drafts[pairID, default: [:]]["regular"] = model.draft }
-        pairID = next?.id
-        model.selection = next.flatMap { $0.hasRepeatedKind ? nil : ($0.agent(.claude) ?? $0.agent(.codex)) }?.id
-        model.draft = next.flatMap { drafts[$0.id]?.removeValue(forKey: "regular") } ?? ""
-        model.clearFeedback()
     }
 
     private var pairList: some View {
@@ -491,53 +371,15 @@ struct DashboardView: View {
             .font(.system(size: 11, weight: .semibold))
             .foregroundStyle(DashboardTheme.muted)
             .background(DashboardTheme.surface)
-            if let error = model.collectionError, !collectionErrorHidden {
-                HStack(spacing: 6) {
-                    Text(error).font(.caption).foregroundStyle(DashboardTheme.warning)
-                    Button { collectionErrorHidden = true } label: {
-                        Image(systemName: "xmark").font(.caption).padding(3)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("cmux のエラーを隠す")
-                    .help("このエラーを隠す")
-                }
-            }
             if let error = direct.sourceErrors[.direct] {
                 Text(error).font(.caption).foregroundStyle(DashboardTheme.warning)
             }
             ScrollView {
                 LazyVStack(spacing: 0) {
-                    ForEach(pairs) { pair in
-                        Button { selectPair(pair) } label: {
-                            pairRow {
-                                Text(pair.name.isEmpty ? pair.id : pair.name).lineLimit(1)
-                                if pairs.filter({ $0.name == pair.name }).count > 1,
-                                   let ref = pair.members.first?.workspaceRef {
-                                    Text(ref).font(.caption2.monospaced()).foregroundStyle(DashboardTheme.muted)
-                                        .lineLimit(1)
-                                }
-                            } claude: {
-                                pairStatus(pair, .claude)
-                            } codex: {
-                                pairStatus(pair, .codex)
-                            } count: {
-                                let count = pair.members.filter { $0.status == .waiting }.count
-                                Text(count == 0 ? "—" : "\(count) 件")
-                                    .monospacedDigit()
-                                    .foregroundStyle(count == 0 ? DashboardTheme.muted : DashboardTheme.pink)
-                            }
-                            .background(pair.id == pairID ? DashboardTheme.blueTint : DashboardTheme.paper)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityAddTraits(pair.id == pairID ? .isSelected : [])
-                        .disabled(model.sending || model.confirmation != nil || model.composing || answerComposing || direct.composing || direct.sending)
-                    }
                     ForEach(direct.pairs) { pair in
                         Button { selectDirect(pair.id) } label: {
                             pairRow {
                                 Text(pair.name).lineLimit(1)
-                                Text("直接").font(.caption2).foregroundStyle(DashboardTheme.sky)
                             } claude: {
                                 directStatus(pair, .claude)
                             } codex: {
@@ -553,8 +395,7 @@ struct DashboardView: View {
                         }
                         .buttonStyle(.plain)
                         .accessibilityAddTraits(pair.id == direct.selectedPairID ? .isSelected : [])
-                        .disabled(model.sending || model.confirmation != nil || model.composing || answerComposing
-                                  || direct.sending || direct.composing)
+                        .disabled(direct.sending || direct.composing)
                     }
                 }
             }
@@ -565,7 +406,7 @@ struct DashboardView: View {
     @ViewBuilder private func directStatus(_ pair: PairState, _ kind: AgentKind) -> some View {
         let members = pair.members.filter { $0.target.agent == kind }
         if members.count > 1 {
-            // 同じ種類が2人（#27）: cmux の組と同じく、猫を重ねて人数を出す
+            // 同じ種類が2人（#27）: 猫を重ねて人数を出す
             HStack(spacing: -14) {
                 ForEach(members, id: \.target) { member in PaneCat(kind: kind, status: member.status) }
             }
@@ -676,9 +517,8 @@ struct DashboardView: View {
         }
         .buttonStyle(.borderless)
         .accessibilityLabel("「\(target.title)」を閉じる")
-        .help(target.canClose ? "ワークスペースを閉じる" : "ワークスペースの識別番号を確認できません")
-        .disabled(!target.canClose || closingWorkspace || model.sending || model.sendingKeys || direct.sending ||
-                  model.composing || direct.composing || answerComposing)
+        .help("ワークスペースを閉じる")
+        .disabled(closingWorkspace || direct.sending || direct.composing)
     }
 
     @MainActor private func closeWorkspace(_ target: WorkspaceToClose) async {
@@ -687,18 +527,11 @@ struct DashboardView: View {
         defer { closingWorkspace = false }
         do {
             switch target {
-            case .cmux(let pair):
-                try await model.closeWorkspace(pair)
-                if pairID == pair.id { selectPair(pairs.first { $0.id != pair.id }) }
-                drafts[pair.id] = nil
-                recordDrafts = recordDrafts.filter { $0.key.pairID != pair.id }
-                recordReview = recordReview.filter { $0.key.pairID != pair.id }
-                chosenOptions[pair.id] = nil
             case .direct(let pair):
                 try await direct.close(pair.id)
             }
         } catch {
-            let reason = (error as? CmuxError)?.description ?? (error as? PairHubError)?.description
+            let reason = (error as? PairHubError)?.description
             closeError = "「\(target.title)」を閉じられませんでした。" + (reason ?? "")
         }
     }
@@ -709,32 +542,6 @@ struct DashboardView: View {
         case .open: direct.run { try await direct.open(pair.id) }
         case .remove: direct.run { try await direct.remove(pair.id) }
         }
-    }
-
-    private func conversationColumns(messages: [PairMessage], emptyText: String,
-                                     openImage: ((PairImage) -> Void)? = nil) -> some View {
-        HStack(alignment: .top, spacing: 10) {
-            ForEach(conversationOrder, id: \.self) { kind in
-                conversationColumn(kind, messages: messages.filter { $0.from == .agent(kind) || $0.to == .agent(kind) },
-                                   emptyText: emptyText, openImage: openImage)
-            }
-        }
-    }
-
-    private func conversationColumn(_ kind: AgentKind, messages: [PairMessage], emptyText: String,
-                                    openImage: ((PairImage) -> Void)?) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(kindName(kind)).font(.subheadline.weight(.semibold))
-                .accessibilityAddTraits(.isHeader)
-            if messages.isEmpty {
-                Text(emptyText).foregroundStyle(DashboardTheme.muted)
-            } else {
-                ConversationTranscript(messages: messages, participant: participant, openImage: openImage)
-            }
-        }
-        .padding(12)
-        .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .dashboardSurface()
     }
 
     private func pairRow<Name: View, Claude: View, Codex: View, Count: View>(
@@ -751,128 +558,8 @@ struct DashboardView: View {
         .overlay(alignment: .bottom) { DashboardTheme.line.opacity(0.45).frame(height: 1) }
     }
 
-    @ViewBuilder private func pairStatus(_ pair: Pair, _ kind: AgentKind) -> some View {
-        if let agent = pair.agent(kind) {
-            HStack(spacing: 4) {
-                PaneCat(kind: kind, status: agent.status)
-                status(agent)
-            }
-        } else if pair.isAmbiguous(kind) {
-            let members = pair.members.filter { $0.kind == kind }
-            HStack(spacing: 3) {
-                HStack(spacing: -14) {
-                    ForEach(members.prefix(4)) { member in
-                        PaneCat(kind: kind, status: member.status)
-                    }
-                }
-                if members.count > 4 {
-                    Text("+\(members.count - 4)")
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(DashboardTheme.muted)
-                }
-            }
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel("\(kindName(kind)) \(members.count)人")
-        } else {
-            Text("—").foregroundStyle(DashboardTheme.muted)
-        }
-    }
-
-    private func conversation(_ pair: Pair) -> some View {
-        VStack(alignment: .leading, spacing: 7) {
-            HStack {
-                Text("会話 · \(pair.name)").font(.headline)
-                Spacer()
-                if !pair.hasRepeatedKind { swapColumnsButton }
-                Button("画面の末尾") { showingScreen = true }
-                    .buttonStyle(DashboardButtonStyle(primary: false))
-                closeButton(.cmux(pair))
-            }
-            if pair.hasRepeatedKind {
-                GeometryReader { geometry in
-                    let width = max(260, (geometry.size.width - 10 * CGFloat(pair.members.count - 1)) / CGFloat(pair.members.count))
-                    ScrollView(.horizontal) {
-                        HStack(alignment: .top, spacing: 10) {
-                            ForEach(pair.members) { pane in
-                                VStack(spacing: 7) {
-                                    paneCard(pane.kind, pane: pane, name: paneLabel(pane))
-                                    conversationColumn(pane.kind, messages: loadedPairID == pair.id ? paneThreads[pane.id] ?? [] : [],
-                                                       emptyText: "表示できる会話はありません", openImage: nil)
-                                }
-                                .frame(width: width, height: geometry.size.height)
-                            }
-                        }
-                    }
-                }
-            } else {
-                HStack(alignment: .top, spacing: 10) {
-                    ForEach(conversationOrder, id: \.self) { kind in
-                        paneCard(kind, pane: pair.agent(kind), name: nil)
-                    }
-                }
-                if loadedPairID == pair.id {
-                    conversationColumns(messages: threads, emptyText: "表示できる会話はありません")
-                        .id(pair.id)
-                } else {
-                    ProgressView("会話を読み込み中…")
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                }
-            }
-        }
-    }
-
-    private func paneCard(_ kind: AgentKind, pane: Agent?, name: String?) -> some View {
-        PairMemberCard(kind: kind, name: name, status: pane?.status,
-                       selected: pane != nil && pane?.id == model.selection,
-                       selectable: pane != nil && !model.sending && !model.composing && !model.sendingKeys,
-                       context: pane?.ctx, fiveHour: pane?.fiveHour, sevenDay: pane?.sevenDay,
-                       progress: pane?.taskProgress) {
-            model.selection = pane?.id
-            focusComposer()
-        } history: {
-            if let pane { MemberHistoryButton(kind: kind, path: pane.historyPath) }
-        } activity: {
-            if let task = pane?.task { Text(task).font(.callout) }
-            if pane == nil { Text("端末なし").foregroundStyle(DashboardTheme.muted) }
-        }
-    }
-
-    private func participant(_ participant: PairMessage.Participant) -> String {
-        switch participant {
-        case .user: "あなた"
-        case .unknown: "送信元不明"
-        case .agent(let kind): kindName(kind)
-        }
-    }
-
-    private var screenPreview: some View {
-        VStack(spacing: 4) {
-            HStack {
-                Spacer()
-                Button("会話に戻る") { showingScreen = false }
-                    .buttonStyle(DashboardButtonStyle(primary: false))
-                if let pair { closeButton(.cmux(pair)) }
-            }
-            WorkspacePreview(title: pair?.name, agents: pair?.members ?? [], selection: model.selection,
-                             preview: model.preview(for:)) { id in
-                guard !model.sending, !model.composing, let pair,
-                      !model.sendingKeys, pair.members.contains(where: { $0.id == id }) else { return }
-                model.selection = id
-            } updateLineCount: { model.requestedTailLines = $0 }
-        }
-    }
-
-    private func waitingWithoutQuestion(in pair: Pair) -> Bool {
-        if pair.hasRepeatedKind {
-            guard let pane = model.target, !pair.isAmbiguous(pane.kind) else { return false }
-            return pane.status == .waiting
-        }
-        return pair.members.contains { $0.status == .waiting }
-    }
-
     private func showNextQuestion() {
-        guard workspaceToClose == nil, !closingWorkspace, openQuestion == nil, model.confirmation == nil, directReview == nil, !direct.composing, !direct.sending, !model.composing,
-              !answerComposing, !model.sending, !model.sendingKeys else { return }
+        guard workspaceToClose == nil, !closingWorkspace, directReview == nil, !direct.composing, !direct.sending else { return }
         guard openDirectQuestion == nil else { return }
         if let next = direct.pending.first(where: { request in
             !dismissedDirectQuestions.contains(request.key) &&
@@ -880,33 +567,6 @@ struct DashboardView: View {
                     && $0.key.target.role == request.key.target.role })?.key == request.key
         }) {
             openDirectQuestion = next.key
-            return
-        }
-        guard model.collectionError == nil else { return }
-        let remaining = requests.filter { !dismissedQuestions.contains(QuestionKey($0)) }
-        if let next = remaining.first(where: { $0.pairId == pairID }) ?? remaining.first {
-            openQuestion = QuestionKey(next)
-        }
-    }
-
-    private func dismissQuestion(_ request: InputRequest) {
-        guard openQuestion == QuestionKey(request) else { return }
-        expiredQuestion = nil
-        dismissedQuestions.insert(QuestionKey(request))
-        recordReview[QuestionKey(request)] = nil
-        openQuestion = nil
-        answerComposing = false
-        focusComposer()
-    }
-
-    private func pendingQuestions(_ pair: Pair) -> some View {
-        pendingBar(pair.name) {
-            ForEach(pending) { request in
-                requestButton(kindName(request.agent)) {
-                    model.clearFeedback()
-                    openQuestion = QuestionKey(request)
-                }.disabled(model.sending || model.confirmation != nil || model.composing)
-            }
         }
     }
 
@@ -933,265 +593,48 @@ struct DashboardView: View {
         .padding(20).frame(width: 550).dashboardSurface().accessibilityElement(children: .contain)
     }
 
-    private func questionWindow(_ reply: InputRequest, pair: Pair) -> some View {
-        questionFrame(pair.name, recipient: kindName(reply.agent)) {
-            if expiredQuestion != nil && !answerComposing {
-                Text("この質問には、もう回答できません。端末側で回答されたか、質問の内容が変わりました。")
-                    .foregroundStyle(DashboardTheme.warning)
-                let draft = drafts[pair.id]?[reply.id] ?? ""
-                let saved = reply.questions.enumerated().flatMap { index, question in
-                    recordDrafts[QuestionKey(reply)]?[index]?.answers(for: question) ?? []
-                }
-                let text = ([draft] + saved).filter { !$0.isEmpty }.joined(separator: "\n")
-                if !text.isEmpty {
-                    Text("書きかけの回答").font(.caption)
-                    ScrollView { Text(verbatim: text).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }
-                        .frame(maxHeight: 130)
-                }
-            } else if reply.origin == .claudeRecord {
-                recordReplyContents(reply, pair: pair)
-            } else {
-                replyContents(reply, pair: pair)
-            }
-            Button("閉じる (Esc)") { dismissQuestion(reply) }
-                .buttonStyle(DashboardButtonStyle(primary: false))
-                .disabled(model.sending || answerComposing)
-        }
-        .background {
-            ConfirmationKeys(confirm: nil, cancel: {
-                guard !model.sending, !answerComposing else { return }
-                let key = QuestionKey(reply)
-                if expiredQuestion == nil && recordReview[key] != nil { recordReview[key] = nil }
-                else { dismissQuestion(reply) }
-            }, canCancel: { !answerComposing })
-        }
-        .onAppear { answerFocus += 1 }
-    }
-
-    private func recordReplyContents(_ reply: InputRequest, pair: Pair) -> some View {
-        let key = QuestionKey(reply)
-        let editable = !model.sending && model.collectionError == nil && pair.agent(.claude) != nil
-        let answers = reply.questions.enumerated().map { index, question in
-            (recordDrafts[key]?[index] ?? RecordAnswerDraft()).answers(for: question)
-        }
-        return VStack(alignment: .leading, spacing: 8) {
-            if let reviewed = recordReview[key] {
-                Text("この回答を送信しますか？").font(.headline)
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 5) {
-                        Text("質問への答え")
-                        ForEach(reply.questions.indices, id: \.self) { index in
-                            let question = reply.questions[index]
-                            let title = question.header.flatMap { $0.isEmpty ? nil : $0 } ?? question.text
-                            Text(verbatim: "\(title): \(reviewed[index].joined(separator: "、"))")
-                        }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .textSelection(.enabled)
-                }
-                .frame(height: 130)
-                Text("元の質問を閉じ、上の内容を文章として送ります。").foregroundStyle(DashboardTheme.muted)
-                HStack {
-                    Button("回答を編集") { recordReview[key] = nil }
-                        .buttonStyle(DashboardButtonStyle(primary: false)).disabled(model.sending)
-                    Spacer()
-                    Button("回答を送信") {
-                        Task {
-                            if await model.sendRecordAnswer(reviewed, reply: reply, pair: pair) {
-                                recordDrafts[key] = nil
-                                dismissQuestion(reply)
-                            }
-                        }
-                    }
-                    .buttonStyle(DashboardButtonStyle(primary: true)).disabled(!editable)
-                    .overlay { successOutline(showUnlitBorder: false) }
-                }
-            } else {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 12) {
-                        ForEach(reply.questions.indices, id: \.self) { index in
-                            recordQuestion(reply.questions[index], index: index, key: key)
-                        }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .frame(height: 210)
-                .disabled(!editable)
-                Button("回答を確認") { recordReview[key] = answers }
-                    .buttonStyle(DashboardButtonStyle(primary: true))
-                    .disabled(!editable || answers.isEmpty || answers.contains(where: \.isEmpty))
-                    .frame(maxWidth: .infinity, alignment: .trailing)
-            }
-            if let feedback = model.sendFeedback {
-                Text(feedback).font(.caption).foregroundStyle(model.sendFailed ? DashboardTheme.warning : DashboardTheme.muted)
-            }
-        }
-    }
-
-    private func recordQuestion(_ question: InputRequest.Question, index: Int, key: QuestionKey) -> some View {
-        let draft = recordDrafts[key]?[index] ?? RecordAnswerDraft()
-        let customIsEmpty = draft.custom.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        return VStack(alignment: .leading, spacing: 5) {
-            Text(verbatim: question.text).font(.headline)
-            Text(question.multiSelect ? "複数選択可" : "1つ選択または自由記入")
-                .font(.caption).foregroundStyle(DashboardTheme.muted)
-            ForEach(question.options.indices, id: \.self) { option in
-                let selected = draft.options.contains(option) && (question.multiSelect || customIsEmpty)
-                Button {
-                    var next = recordDrafts[key]?[index] ?? RecordAnswerDraft()
-                    next.choose(option, multiple: question.multiSelect)
-                    recordDrafts[key, default: [:]][index] = next
-                } label: {
-                    Label(question.options[option], systemImage: selected
-                          ? (question.multiSelect ? "checkmark.square.fill" : "largecircle.fill.circle")
-                          : (question.multiSelect ? "square" : "circle"))
-                }
-                .buttonStyle(DashboardButtonStyle(primary: false))
-                .accessibilityAddTraits(selected ? .isSelected : [])
-            }
-            TextField("自分で書く", text: Binding(
-                get: { recordDrafts[key]?[index]?.custom ?? "" },
-                set: {
-                    var next = recordDrafts[key]?[index] ?? RecordAnswerDraft()
-                    next.custom = $0
-                    recordDrafts[key, default: [:]][index] = next
-                }
-            ), axis: .vertical)
-            .textFieldStyle(.roundedBorder)
-            .lineLimit(1...3)
-        }
-    }
-
-    private func replyContents(_ reply: InputRequest, pair: Pair) -> some View {
-        let editable = !model.sending && model.collectionError == nil && pair.agent(reply.agent) != nil
-        let binding = Binding<String>(get: { drafts[pair.id]?[reply.id] ?? "" },
-                                      set: { drafts[pair.id, default: [:]][reply.id] = $0 })
-        let choice = model.pairChoice(reply, pair: pair)
-        return VStack(alignment: .leading, spacing: 6) {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 7) {
-                    ForEach(reply.questions.indices, id: \.self) { index in
-                        let question = reply.questions[index]
-                        if let header = question.header { Text(header).font(.caption.bold()).foregroundStyle(DashboardTheme.sky) }
-                        Text(verbatim: question.text).textSelection(.enabled)
-                        ForEach(question.options.indices, id: \.self) { option in
-                            if choice != nil {
-                                Button {
-                                    chosenOptions[pair.id, default: [:]][reply.id] = option
-                                } label: {
-                                    Label(question.options[option], systemImage: chosenOptions[pair.id]?[reply.id] == option
-                                          ? "largecircle.fill.circle" : "circle")
-                                }
-                                .buttonStyle(DashboardButtonStyle(primary: false)).disabled(!editable)
-                            } else {
-                                Text("・" + question.options[option])
-                            }
-                        }
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .frame(height: reply.isChoice ? 170 : 112)
-            if reply.origin != .textQuestion {
-                if choice != nil {
-                    Button("選んだ回答を送信") {
-                        guard let option = chosenOptions[pair.id]?[reply.id] else { return }
-                        Task {
-                            if await model.sendPairReply(reply, pair: pair, choice: option) {
-                                chosenOptions[pair.id]?[reply.id] = nil
-                                dismissQuestion(reply)
-                            }
-                        }
-                    }
-                    .buttonStyle(DashboardButtonStyle(primary: true))
-                    .disabled(!editable || chosenOptions[pair.id]?[reply.id] == nil)
-                    .overlay { successOutline(showUnlitBorder: false) }
-                } else {
-                    Text("この質問は元のペインで回答してください。").foregroundStyle(DashboardTheme.muted)
-                }
-            } else {
-                Composer(text: binding, composing: $answerComposing, enabled: editable, focusRequest: answerFocus,
-                         onSubmit: { sendTextReply(binding, reply: reply, pair: pair) }, onKey: { _ in })
-                    .frame(height: 54)
-                    .background(DashboardTheme.surface, in: RoundedRectangle(cornerRadius: 8))
-                    .overlay { successOutline(showUnlitBorder: true) }
-                Button("返信 (Enter)") { sendTextReply(binding, reply: reply, pair: pair) }
-                    .buttonStyle(DashboardButtonStyle(primary: true))
-                    .disabled(!editable || answerComposing || binding.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    .overlay { successOutline(showUnlitBorder: false) }
-                    .frame(maxWidth: .infinity, alignment: .trailing)
-            }
-            if let feedback = model.sendFeedback {
-                Text(feedback).font(.caption).foregroundStyle(model.sendFailed ? DashboardTheme.warning : DashboardTheme.muted)
-            }
-        }
-    }
-
-    private func sendTextReply(_ binding: Binding<String>, reply: InputRequest, pair: Pair) {
-        guard expiredQuestion == nil, !answerComposing else { return }
-        let text = binding.wrappedValue
-        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        Task {
-            if await model.sendPairReply(reply, pair: pair, text: text), binding.wrappedValue == text {
-                binding.wrappedValue = ""
-                dismissQuestion(reply)
-            }
-        }
-    }
-
     private var composer: some View {
         let directPair = direct.selectedPair
-        let isDirect = directPair != nil
         let member = direct.member(direct.selectedRole)
-        let target = model.target.flatMap { pane in pair?.members.contains(where: { $0.id == pane.id }) == true ? pane : nil }
-        let draft = isDirect ? $direct.draft : $model.draft
-        let composing = isDirect ? $direct.composing : $model.composing
+        let draft = $direct.draft
+        let composing = $direct.composing
         let empty = draft.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let terminalReady = target != nil && model.collectionError == nil
-        let canReview = isDirect ? direct.canSend && !direct.composing && !empty : terminalReady && model.canReview
-        let enabled = isDirect ? member?.connection == .connected && !direct.sending : target != nil && model.canEdit
-        let feedback = isDirect ? direct.feedback : model.sendFeedback
-        let failed = isDirect ? direct.failed : model.sendFailed
+        let canReview = direct.canSend && !direct.composing && !empty
+        let enabled = member?.connection == .connected && !direct.sending
+        let feedback = direct.feedback
+        let failed = direct.failed
         let rows = draft.wrappedValue.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).count
         let review = {
-            if isDirect {
-                guard direct.canSend, !direct.composing, directReview == nil,
-                      !direct.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                      let selected = direct.selectedPair, let recipient = direct.member(direct.selectedRole) else { return }
-                directReview = DirectSendReview(name: selected.name, target: recipient.target,
-                                                recipient: selected.displayName(recipient.target), text: direct.draft)
-            } else if terminalReady {
-                model.requestSend()
-            }
+            guard direct.canSend, !direct.composing, directReview == nil,
+                  !direct.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  let selected = direct.selectedPair, let recipient = direct.member(direct.selectedRole) else { return }
+            directReview = DirectSendReview(name: selected.name, target: recipient.target,
+                                            recipient: selected.displayName(recipient.target), text: direct.draft)
         }
         return VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 7) {
-                if let name = directPair?.name ?? target.map(workspaceName),
-                   let recipient = isDirect ? member.flatMap({ m in directPair?.displayName(m.target) }) : target.map({ kindName($0.kind) }) {
-                    let pane = !isDirect && pair?.hasRepeatedKind == true ? target.map { " / " + paneLabel($0) } ?? "" : ""
-                    Label("\(name) / \(recipient)\(pane)", systemImage: "paperplane")
+                if let name = directPair?.name,
+                   let recipient = member.flatMap({ m in directPair?.displayName(m.target) }) {
+                    Label("\(name) / \(recipient)", systemImage: "paperplane")
                         .font(.subheadline.weight(.semibold)).foregroundStyle(accent).lineLimit(1)
                 } else {
                     Text("送信先を選んでください").foregroundStyle(.secondary)
                 }
                 Spacer()
-                if !isDirect { inputKeys.disabled(!terminalReady) }
                 Button(action: review) {
-                    Label(!isDirect && empty ? "Enter を確認" : "送信を確認", systemImage: "paperplane")
+                    Label("送信を確認", systemImage: "paperplane")
                 }
                 .buttonStyle(DashboardButtonStyle(primary: true)).disabled(!canReview)
                 .overlay { successOutline(showUnlitBorder: false) }
             }
-            Composer(text: draft, composing: composing, enabled: enabled && activeQuestion == nil,
-                     focusRequest: focusRequest, onSubmit: review, onKey: { key in
-                         if !isDirect && terminalReady { model.requestKey(key) }
-                     })
+            Composer(text: draft, composing: composing, enabled: enabled,
+                     focusRequest: focusRequest, onSubmit: review, onKey: { _ in })
                 .frame(height: 16 + 18 * CGFloat(min(4, max(1, rows))))
                 .background(DashboardTheme.surface, in: RoundedRectangle(cornerRadius: 8))
                 .overlay { successOutline(showUnlitBorder: true) }
                 .overlay(alignment: .topLeading) {
                     if draft.wrappedValue.isEmpty && !composing.wrappedValue {
-                        Text(isDirect && member?.connection != .connected ? "つながっていません" : "送信する文章")
+                        Text(member?.connection != .connected ? "つながっていません" : "送信する文章")
                             .foregroundStyle(.secondary).padding(.leading, 12).padding(.top, 8)
                             .allowsHitTesting(false).accessibilityHidden(true)
                     }
@@ -1202,57 +645,20 @@ struct DashboardView: View {
                         .foregroundStyle(failed ? DashboardTheme.warning : DashboardTheme.muted)
                     Spacer(minLength: 4)
                 }
-                Text(isDirect ? "Enter で確認 · Shift+Enter で改行" : "Enter で確認 · Shift+Enter で改行 · 空欄では矢印・Tab・Esc を宛先へ")
+                Text("Enter で確認 · Shift+Enter で改行")
                     .foregroundStyle(.secondary)
             }.font(.caption)
         }.padding(7).dashboardSurface()
     }
 
     private func successOutline(showUnlitBorder: Bool) -> some View {
-        let lit = successGlow && !(direct.selectedPairID == nil ? model.sendFailed : direct.failed)
+        let lit = successGlow && !direct.failed
         return RoundedRectangle(cornerRadius: 8)
             .strokeBorder(lit ? DashboardTheme.sky : showUnlitBorder ? DashboardTheme.line : .clear,
                           lineWidth: lit ? 2 : 1)
             .shadow(color: lit && !reduceMotion ? DashboardTheme.sky.opacity(0.72) : .clear, radius: 5)
             .allowsHitTesting(false)
             .accessibilityHidden(true)
-    }
-
-    private var inputKeys: some View {
-        HStack(spacing: 6) {
-            ForEach(["/compact", "/clear"], id: \.self) { command in
-                Button(command) { model.requestCommand(command) }
-                    .buttonStyle(DashboardButtonStyle(primary: false))
-                    .disabled(!model.canReview)
-            }
-        }
-        .fixedSize()
-    }
-
-    private func sendConfirmation(_ request: SendRequest) -> some View {
-        let title: String
-        let text: String?
-        let caution: String?
-        switch request.operation {
-        case .draft(let body):
-            title = request.force ? "確認の画面が開いています" : "この文章を送信しますか？"
-            text = body
-            caution = nil
-        case .command(let command):
-            title = "\(command) を送信しますか？"
-            text = command
-            caution = command == "/clear" ? "現在の会話の文脈が消去される場合があります。" : nil
-        case .key(let key):
-            title = "\(key.label) を送りますか？"
-            text = nil
-            caution = key == .escape ? "実行中の作業が中断される場合があります。" : nil
-        }
-        let agent = request.agent
-        let destination = "\(workspaceName(agent)) / \(kindName(agent.kind)) / \(paneLabel(agent))"
-        return confirmationPanel(title: title, destination: destination, text: text, caution: caution,
-                                 force: request.force, cancel: { model.confirmation = nil }) {
-            Task { await model.confirm(request) }
-        }
     }
 
     private func confirmationPanel(title: String, destination: String, text: String?, caution: String? = nil,
@@ -1304,8 +710,7 @@ struct DashboardView: View {
     }
 
     private func focusComposer() {
-        let editable = direct.selectedPairID == nil ? model.canEdit && pending.isEmpty : direct.canSend && direct.pending.isEmpty
-        if editable && activeQuestion == nil { focusRequest += 1 }
+        if direct.canSend && direct.pending.isEmpty { focusRequest += 1 }
     }
 }
 
@@ -1620,38 +1025,12 @@ private struct SendingOverlay: View {
     }
 }
 
-private func workspaceName(_ agent: Agent) -> String {
-    agent.workspaceTitle.isEmpty ? agent.workspaceRef : agent.workspaceTitle
-}
-
 func kindName(_ kind: AgentKind) -> String {
     switch kind {
     case .claude: "Claude"
     case .codex: "Codex"
     case .watcher: "見張り"
     }
-}
-
-func watchNotes(_ agent: Agent) -> String {
-    var notes: [String] = []
-    if let watcher = agent.watchedBy { notes.append("← \(watcher)") }
-    if agent.monitors > 0 { notes.append("見張り \(agent.monitors)") }
-    return notes.joined(separator: " / ")
-}
-
-private func rowColor(_ agent: Agent) -> Color {
-    agent.kind == .watcher || agent.watchedBy != nil || agent.monitors > 0 ? DashboardTheme.muted : DashboardTheme.ink
-}
-
-private func cell(_ title: String, color: Color) -> some View {
-    Text(verbatim: title)
-        .foregroundStyle(color)
-        .lineLimit(1)
-        .help(title)
-}
-
-func status(_ agent: Agent) -> some View {
-    AgentStatusLabel(kind: agent.kind, state: agent.status)
 }
 
 struct AgentStatusLabel: View {
@@ -1721,13 +1100,4 @@ struct UsageMeter: View {
         .accessibilityLabel(label)
         .accessibilityValue(percent.map { $0.formatted(.percent.scale(1)) } ?? "不明")
     }
-}
-
-private extension Pair {
-    var hasRepeatedKind: Bool { isAmbiguous(.claude) || isAmbiguous(.codex) }
-}
-
-func paneLabel(_ agent: Agent) -> String {
-    agent.surfaceTitle.isEmpty || agent.surfaceTitle == agent.surfaceRef
-        ? agent.surfaceRef : "\(agent.surfaceTitle) · \(agent.surfaceRef)"
 }

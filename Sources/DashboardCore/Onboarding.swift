@@ -10,7 +10,7 @@ public enum Onboarding {
     public static let scriptNames = ["notify.sh", "set-task.sh", "board.sh", "deliver.sh"]
     /// 台本の置き先（scripts/setup.sh の SCRIPTS_DEST と同じ）
     public static var scriptsDestination: URL {
-        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude/cmux/scripts")
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude/agent-dashboard/scripts")
     }
     /// アプリに入れた台本の場所（scripts/build-app.sh が Contents/Resources/agent-scripts/ に入れる）。
     /// swift run などで、アプリの形でないときは nil
@@ -86,7 +86,6 @@ public enum Onboarding {
             python3Check(),
             scriptsCheck(source: bundledScripts, destination: destination),
             ghCheck(),
-            cmuxCheck(),
         ]
     }
 
@@ -163,16 +162,6 @@ public enum Onboarding {
         }
     }
 
-    static func cmuxCheck() -> Check {
-        let purpose = "cmux のワークスペースを使うときだけ"
-        // Cmux.executable は起動時に1回だけ探すので、ここでは毎回探し直す（入れたあとの「もう一度確かめる」で見つけられるように）
-        if LineProcess.find("cmux", knownPaths: Cmux.knownPaths) != nil {
-            return Check(id: "cmux", title: "cmux", purpose: purpose, need: .optional, state: .ok, fix: nil, command: nil)
-        }
-        return Check(id: "cmux", title: "cmux", purpose: purpose, need: .optional, state: .missing,
-                     fix: "cmux のワークスペースを使うときだけ、/Applications に入れてください。入れたあとは、このアプリを開き直してください。", command: nil)
-    }
-
     enum LoginStatus { case ok, notLoggedIn, unknown }
 
     /// 終了コードだけを見る。出力は捨てる。子は Finder から開いたときも道具を見つけられるよう、子に渡す PATH で動かす
@@ -231,7 +220,7 @@ public enum Onboarding {
                          command: nil)
         }
         return Check(id: "scripts", title: title, purpose: purpose, need: .required, state: .notPlaced,
-                     fix: "「台本を置く」で ~/.claude/cmux/scripts/ に置けます。違う中身があれば、日時付きの控えを作ってから置きます。",
+                     fix: "「台本を置く」で ~/.claude/agent-dashboard/scripts/ に置けます。違う中身があれば、日時付きの控えを作ってから置きます。",
                      command: nil)
     }
 

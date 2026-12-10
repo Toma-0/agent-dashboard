@@ -7,107 +7,6 @@ private let paneHeader = DashboardTheme.terminalHeader
 private let selectedHeading = DashboardTheme.marine
 private let panelBorder = DashboardTheme.line
 
-struct WorkspacePreview: View {
-    let title: String?
-    let agents: [Agent]
-    let selection: String?
-    let preview: (Agent) -> ScreenSections?
-    let select: (String) -> Void
-    let updateLineCount: (Int) -> Void
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            HStack(spacing: 10) {
-                Text("画面の末尾")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(DashboardTheme.ink)
-                if let title {
-                    Rectangle().fill(DashboardTheme.line).frame(width: 1, height: 13)
-                    Text(title)
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(DashboardTheme.muted)
-                        .lineLimit(1)
-                }
-            }
-            .accessibilityElement(children: .combine)
-            .accessibilityAddTraits(.isHeader)
-            GeometryReader { geometry in
-                if agents.isEmpty {
-                    Text("一覧で行を選ぶと、ここに画面の末尾が表示されます。")
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .background(DashboardTheme.paper, in: RoundedRectangle(cornerRadius: 14))
-                        .overlay(RoundedRectangle(cornerRadius: 13).strokeBorder(panelBorder))
-                } else {
-                    paneGrid(in: geometry.size)
-                }
-            }
-        }
-        .frame(minHeight: 112, maxHeight: .infinity)
-    }
-
-    private func paneGrid(in size: CGSize) -> some View {
-        let spacing: CGFloat = 8
-        let minimumCardWidth: CGFloat = 380
-        let columns = max(1, min(agents.count, Int((size.width + spacing) / (minimumCardWidth + spacing))))
-        let rows = (agents.count + columns - 1) / columns
-        let rowHeight = rows <= 1 ? size.height : max(240, (size.height - CGFloat(rows - 1) * spacing) / CGFloat(rows))
-        let tracks = Array(repeating: GridItem(.flexible(minimum: 0), spacing: spacing), count: columns)
-
-        return ScrollViewReader { scroll in
-            ScrollView(.vertical) {
-                LazyVGrid(columns: tracks, spacing: spacing) {
-                    ForEach(agents) { agent in
-                        pane(for: agent)
-                            .frame(minWidth: 0, maxWidth: .infinity)
-                            .frame(height: rowHeight)
-                            .id(PaneIdentity(agent))
-                    }
-                }
-            }
-            .onChange(of: selection, initial: true) {
-                if let agent = agents.first(where: { $0.id == selection }) {
-                    scroll.scrollTo(PaneIdentity(agent))
-                }
-            }
-        }
-        .onChange(of: PreviewTypography.requestedLines(for: rowHeight), initial: true) { _, lines in
-            updateLineCount(lines)
-        }
-    }
-
-    private func pane(for agent: Agent) -> some View {
-        let refreshed = preview(agent)
-        let sections = refreshed ?? agent.sections
-        let name = agents.filter { $0.kind == agent.kind }.count > 1
-            ? paneLabel(agent) : (agent.surfaceTitle.isEmpty ? agent.surfaceRef : agent.surfaceTitle)
-        let notes = watchNotes(agent)
-        return PanePreview(kind: agent.kind, status: agent.status, selected: agent.id == selection,
-                           titleDetail: notes.isEmpty ? name : "\(notes) / \(name)",
-                           watched: agent.kind == .watcher || agent.watchedBy != nil || agent.monitors > 0,
-                           ctx: agent.ctx, fiveHour: agent.fiveHour, sevenDay: agent.sevenDay,
-                           progress: agent.taskProgress,
-                           chat: sections == .empty ? PreviewTypography.lines(for: agent, refreshed: refreshed == nil ? nil : []) : sections.chat,
-                           sections: sections, select: { select(agent.id) }) {
-            MemberHistoryButton(kind: agent.kind, path: agent.historyPath)
-        }
-    }
-}
-
-private struct PaneIdentity: Hashable {
-    let workspace: String
-    let surface: String
-    let tty: String
-    let kind: AgentKind
-
-    init(_ agent: Agent) {
-        workspace = agent.workspaceId ?? agent.workspaceRef
-        surface = agent.surfaceRef
-        tty = agent.tty
-        kind = agent.kind
-    }
-}
-
 struct PaneColumns<Content: View>: View {
     let count: Int
     let size: CGSize
@@ -633,16 +532,6 @@ enum PreviewTypography {
             (#"← for agents\s*·\s*\? for shortcuts\s*$"#, .info),
         ]),
     ]
-
-    static func requestedLines(for height: CGFloat) -> Int {
-        max(12, Int(max(0, height - 31 - 2 * inset.height) / lineHeight))
-    }
-
-    static func lines(for agent: Agent, refreshed: [String]? = nil) -> [String] {
-        if refreshed == nil && agent.status == .unknown { return ["画面を取得できませんでした"] }
-        let lines = refreshed ?? agent.screenTail
-        return lines.isEmpty ? ["画面に表示する内容がありません"] : lines
-    }
 
     private static func compile(_ entries: [(String, Tone)]) -> [(NSRegularExpression, Tone)] {
         entries.compactMap { pattern, tone in

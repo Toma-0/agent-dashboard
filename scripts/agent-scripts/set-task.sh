@@ -4,9 +4,8 @@
 #   例: set-task.sh claude "画面のつなぎ替え" 3/7
 #   Agent Dashboard の直接の組では、自分の役の名前（a〜e）を使う（#26）
 #   3つ目を省くと、その人の進み具合は消す（前の作業の数を残さない）
-# 書く先: ~/.claude/cmux/task/<CMUX_WORKSPACE_ID>.json（{"claude": ..., "claude_done": 3, "claude_total": 7, "codex": ..., "updated_at": ...}）
-# Agent Dashboard の直接の組（CMUX_WORKSPACE_ID が無く AGENT_DASHBOARD_DIR がある）では $AGENT_DASHBOARD_DIR/task.json に書く。
-# どちらも無いときは、何もせずに終わる。
+# 書く先: $AGENT_DASHBOARD_DIR/task.json（{"<役の名前>": ..., "<役の名前>_done": 3, "<役の名前>_total": 7, "updated_at": ...}）
+# AGENT_DASHBOARD_DIR が無い（Agent Dashboard のワークスペースの外）ときは、何もせずに終わる。
 set -euo pipefail
 
 if [[ ( $# -ne 2 && $# -ne 3 ) || ! "$1" =~ ^(claude|codex|a|b|c|d|e)$ || -z "$2" ]]; then
@@ -20,16 +19,10 @@ if [[ -n "$PROGRESS" ]]; then
     exit 2
   fi
 fi
-# Agent Dashboard の直接の組（cmux の外）: アプリが渡した場所の task.json に書く（一時フォルダの中。Codex の隔離でも書ける）
-if [[ -z "${CMUX_WORKSPACE_ID:-}" && -n "${AGENT_DASHBOARD_DIR:-}" ]]; then
-  mkdir -p "$AGENT_DASHBOARD_DIR"
-  TARGET="$AGENT_DASHBOARD_DIR/task.json"
-else
-  [[ -n "${CMUX_WORKSPACE_ID:-}" ]] || exit 0
-  DIR="$HOME/.claude/cmux/task"
-  mkdir -p "$DIR"
-  TARGET="$DIR/${CMUX_WORKSPACE_ID}.json"
-fi
+# アプリが渡した場所の task.json に書く（一時フォルダの中。Codex の隔離でも書ける）
+[[ -n "${AGENT_DASHBOARD_DIR:-}" ]] || exit 0
+mkdir -p "$AGENT_DASHBOARD_DIR"
+TARGET="$AGENT_DASHBOARD_DIR/task.json"
 python3 - "$TARGET" "$1" "$2" "$PROGRESS" <<'PY'
 import fcntl, json, os, sys, tempfile, time
 path, kind, text, progress = sys.argv[1], sys.argv[2], " ".join(sys.argv[3].split()), sys.argv[4]

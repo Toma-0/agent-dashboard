@@ -62,20 +62,20 @@ elif sc == "pair":
             to = re.search(r"notify\.sh (\w+) 'ping", content).group(1)
             back = re.search(r'notify\.sh (\w+) "pong', content).group(1)
             if not os.environ.get("MOCK_NO_PING"):
-                subprocess.run(["bash", os.path.expanduser("~/.claude/cmux/scripts/notify.sh"), to,
-                                f'ping {tok}: これはつながりの確かめです。 bash ~/.claude/cmux/scripts/notify.sh {back} "pong {tok}"'],
+                subprocess.run(["bash", os.path.expanduser("~/.claude/agent-dashboard/scripts/notify.sh"), to,
+                                f'ping {tok}: これはつながりの確かめです。 bash ~/.claude/agent-dashboard/scripts/notify.sh {back} "pong {tok}"'],
                                stdout=subprocess.DEVNULL)
             emit(text("pinged")); result()
         elif "relay" in m["message"]["content"]:
             # 本物の notify.sh を通す（outbox に置き、アプリが Codex に取り次ぐ。190番）
             import os, subprocess
-            rc = subprocess.run(["bash", os.path.expanduser("~/.claude/cmux/scripts/notify.sh"), "codex", "from-claude"],
+            rc = subprocess.run(["bash", os.path.expanduser("~/.claude/agent-dashboard/scripts/notify.sh"), "codex", "from-claude"],
                                 stdout=subprocess.DEVNULL).returncode
             emit(text(f"relay={rc}")); result()
         elif "settask" in m["message"]["content"]:
             # 本物の set-task.sh を通す（直接の組の作業用の場所に書けるか）
             import os, subprocess
-            rc = subprocess.run(["bash", os.path.expanduser("~/.claude/cmux/scripts/set-task.sh"), "claude", "調べもの", "3/7"]).returncode
+            rc = subprocess.run(["bash", os.path.expanduser("~/.claude/agent-dashboard/scripts/set-task.sh"), "claude", "調べもの", "3/7"]).returncode
             emit(text(f"settask={rc}")); result()
         elif "env" in m["message"]["content"]:
             import os

@@ -3,6 +3,35 @@ import SwiftUI
 import DashboardCore
 import UniformTypeIdentifiers
 
+/// 空欄で押したキー（今は送る先が無く、打ち込みに入らないよう受け止めるだけ）
+enum DashboardKey: String, CaseIterable, Sendable {
+    case up, down, left, right, enter, escape, tab
+
+    var label: String {
+        switch self {
+        case .up: "↑"
+        case .down: "↓"
+        case .left: "←"
+        case .right: "→"
+        case .enter: "Enter"
+        case .escape: "Esc"
+        case .tab: "Tab"
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .up: "上矢印"
+        case .down: "下矢印"
+        case .left: "左矢印"
+        case .right: "右矢印"
+        default: label
+        }
+    }
+
+    var requiresConfirmation: Bool { self == .enter || self == .escape }
+}
+
 class ComposerTextView: NSTextView {
     var submit: (() -> Void)?
     var sendKey: ((DashboardKey) -> Void)?

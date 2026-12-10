@@ -32,7 +32,6 @@ public enum Feedback {
                     Field(id: "expected", heading: "期待する動き"),
                     Field(id: "actual", heading: "実際の動き"),
                     Field(id: "frequency", heading: "起きる頻度", choices: ["毎回", "ときどき", "一度だけ", "わからない"]),
-                    Field(id: "pairKind", heading: "環境", label: "直接の組 / cmux の組", choices: ["直接の組", "cmux の組", "わからない"]),
                     Field(id: "commit", heading: "環境", label: "アプリのコミット（わかれば）", multiline: false),
                     Field(id: "done", heading: "直ったと言える条件", hint: "1行に1つ（チェックの形になります）", format: .checklist),
                     Field(id: "related", heading: "親・関係", hint: "子の issue なら「親: #N」。関係する issue・PR", multiline: false),

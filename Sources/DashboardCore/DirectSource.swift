@@ -40,14 +40,14 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
             var factory = Factory(
                 claude: { childEnv in
                     ClaudeConnection(executable: mockClaude,
-                                     extraArgs: mockClaude == nil ? ["--allowedTools", "Bash(bash ~/.claude/cmux/scripts/notify.sh:*)",
-                                                                     "Bash(bash ~/.claude/cmux/scripts/set-task.sh:*)",
-                                                                     "Bash(bash ~/.claude/cmux/scripts/board.sh:*)",
-                                                                     "Bash(bash ~/.claude/cmux/scripts/deliver.sh:*)",
-                                                                     "Bash(bash \(NSHomeDirectory())/.claude/cmux/scripts/notify.sh:*)",
-                                                                     "Bash(bash \(NSHomeDirectory())/.claude/cmux/scripts/set-task.sh:*)",
-                                                                     "Bash(bash \(NSHomeDirectory())/.claude/cmux/scripts/board.sh:*)",
-                                                                     "Bash(bash \(NSHomeDirectory())/.claude/cmux/scripts/deliver.sh:*)",
+                                     extraArgs: mockClaude == nil ? ["--allowedTools", "Bash(bash ~/.claude/agent-dashboard/scripts/notify.sh:*)",
+                                                                     "Bash(bash ~/.claude/agent-dashboard/scripts/set-task.sh:*)",
+                                                                     "Bash(bash ~/.claude/agent-dashboard/scripts/board.sh:*)",
+                                                                     "Bash(bash ~/.claude/agent-dashboard/scripts/deliver.sh:*)",
+                                                                     "Bash(bash \(NSHomeDirectory())/.claude/agent-dashboard/scripts/notify.sh:*)",
+                                                                     "Bash(bash \(NSHomeDirectory())/.claude/agent-dashboard/scripts/set-task.sh:*)",
+                                                                     "Bash(bash \(NSHomeDirectory())/.claude/agent-dashboard/scripts/board.sh:*)",
+                                                                     "Bash(bash \(NSHomeDirectory())/.claude/agent-dashboard/scripts/deliver.sh:*)",
                                                                      "--append-system-prompt",
                                                                      DirectSource.launchInstructions(environment: childEnv, kind: .claude)]
                                                                     + DirectSource.pluginArgs(environment: childEnv)
@@ -155,8 +155,8 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
     /// - AGENT_DASHBOARD_ROLE_INSTRUCTIONS: 担当の決まりの文のファイル（役の型があるワークスペースだけ。RoleLaunch）
     /// - AGENT_DASHBOARD_ROLE_PLUGIN: スキルのプラグインのフォルダ（スキルがある担当の Claude だけ）
     /// 場所は一時フォルダの中にする（Codex の workspaceWrite の隔離でも書けるように。~/.claude は書けない）
-    /// 直接の組の2人に起動時に渡す決まり。cmux の組と同じ台本（notify.sh・set-task.sh）で、役の名前（a・b。#26）を使って
-    /// 相方に作業を託し、返事を受け取れるようにする（cmux の外では cmux のコマンドが断られるため、使わないよう伝える）
+    /// 直接の組の2人に起動時に渡す決まり。台本（notify.sh・set-task.sh）で、役の名前（a・b。#26）を使って
+    /// 相方に作業を託し、返事を受け取れるようにする
     public static func partnerInstructions(role: MemberRole, kind: AgentKind, partnerKind: AgentKind) -> String {
         let partner: MemberRole = role == .a ? .b : .a
         let team: [(role: MemberRole, kind: AgentKind)] = role == .a
@@ -182,12 +182,12 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         let fromText = pair ? "「[\(name(others[0])) から]」" : others.map { "「[\(name($0)) から]」" }.joined(separator: "・")
         return """
         \(header)
-        この組は cmux の外で動いているので、cmux のコマンド（cmux send・get-surface.sh など）は使えません。\(pair ? "相方" : "ほかの人")とのやりとりは、cmux の組と同じ次の台本でできます。
-        - \(pair ? "相方" : "ほかの人")に作業を託す・結果や質問を返すとき: `bash ~/.claude/cmux/scripts/notify.sh \(to) "<文>"` を実行する。宛先は役の名前（\(toNames)）。アプリが\(pair ? "相方" : "相手")の入力として届ける。
+        \(pair ? "相方" : "ほかの人")とのやりとりは、次の台本でできます。
+        - \(pair ? "相方" : "ほかの人")に作業を託す・結果や質問を返すとき: `bash ~/.claude/agent-dashboard/scripts/notify.sh \(to) "<文>"` を実行する。宛先は役の名前（\(toNames)）。アプリが\(pair ? "相方" : "相手")の入力として届ける。
         - \(pair ? "相方" : "ほかの人")から届く文は\(fromText)で始まる。
         - \(pair ? "相方に" : "")送ったあと、返事を同じ番の中で待ち続けない（sleep で待つなど）。自分の番を終えれば、\(pair ? "相方の" : "")返事は新しい入力として届く。
-        - やっている作業の一言: `bash ~/.claude/cmux/scripts/set-task.sh \(role.rawValue) "<一言>" [済んだ数/全体]`
-        - ほかのワークスペースとも分け合う作業表: `bash ~/.claude/cmux/scripts/board.sh list`（表を読む）・`board.sh add "<題>" "<中身>"`（作業を置く）・`board.sh take`（待っている作業を1つ取る）・`board.sh done <番号>`（取った作業を終える）・`board.sh release <番号>`（取った作業をやめて表に戻す）。どれも `bash ~/.claude/cmux/scripts/board.sh` の形で動かす。
+        - やっている作業の一言: `bash ~/.claude/agent-dashboard/scripts/set-task.sh \(role.rawValue) "<一言>" [済んだ数/全体]`
+        - ほかのワークスペースとも分け合う作業表: `bash ~/.claude/agent-dashboard/scripts/board.sh list`（表を読む）・`board.sh add "<題>" "<中身>"`（作業を置く）・`board.sh take`（待っている作業を1つ取る）・`board.sh done <番号>`（取った作業を終える）・`board.sh release <番号>`（取った作業をやめて表に戻す）。どれも `bash ~/.claude/agent-dashboard/scripts/board.sh` の形で動かす。
         - take のあとは、自分の番を終える。取れた作業の中身（または、待っている作業が無いこと）は「[作業表から]」で始まる文で届く。
         - これらの台本は、ほかの命令（`; echo` や `&&` など）をつなげずに、単独で実行する。つなげると許可を求める画面が出る。終了コードは道具の結果で分かる。
         - notify.sh・set-task.sh・board.sh は隔離のままで動く。上の権限（require_escalated など、隔離の外で動かす求め）は求めない。
@@ -229,7 +229,7 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
     /// 担当がある組の人にだけ渡す、成果物の渡し方（役の作り替えの段階4の2）
     public static let deliverInstructions = """
     成果物の渡し方:
-    - HTML のモックや SwiftUI のコードを作ったら、ワークスペースのフォルダの中に置き、`bash ~/.claude/cmux/scripts/deliver.sh <ファイルの場所> "<ひとこと>"` を実行する。アプリが「成果物」の一覧に出し、HTML は人がアプリの中で見られる。
+    - HTML のモックや SwiftUI のコードを作ったら、ワークスペースのフォルダの中に置き、`bash ~/.claude/agent-dashboard/scripts/deliver.sh <ファイルの場所> "<ひとこと>"` を実行する。アプリが「成果物」の一覧に出し、HTML は人がアプリの中で見られる。
     - HTML は JavaScript を動かさず、外（ネット・ほかのフォルダ）からは何も読み込まずに見せる。見た目は HTML と CSS だけで作り、画像は同じフォルダの中に置いて相対の場所で読む。
     - 渡せるのは .html・.htm・.swift だけ（1つ 5MB まで）。画像は deliver.sh を使わない（作った画像は、アプリが自分で一覧に出す）。
     """
@@ -1090,7 +1090,7 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         [作業表から] #\(item.number) \(item.title)
         \(item.text)
 
-        終わったら `bash ~/.claude/cmux/scripts/board.sh done \(item.number)`、やめるなら `bash ~/.claude/cmux/scripts/board.sh release \(item.number)` を実行する。
+        終わったら `bash ~/.claude/agent-dashboard/scripts/board.sh done \(item.number)`、やめるなら `bash ~/.claude/agent-dashboard/scripts/board.sh release \(item.number)` を実行する。
         """
     }
 
@@ -1517,7 +1517,7 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         let partner = MemberRole.b.rawValue, me = MemberRole.a.rawValue
         return """
         [Agent Dashboard: つながりの確かめ] 相方の \(partnerName) とのつながりを確かめます。次の1行だけをそのまま実行し、ほかの作業や返事はしないでください。
-        bash ~/.claude/cmux/scripts/notify.sh \(partner) 'ping \(token): これはつながりの確かめです。次の1行だけをそのまま実行し、ほかの作業や返事はしないでください。 bash ~/.claude/cmux/scripts/notify.sh \(me) "pong \(token)"'
+        bash ~/.claude/agent-dashboard/scripts/notify.sh \(partner) 'ping \(token): これはつながりの確かめです。次の1行だけをそのまま実行し、ほかの作業や返事はしないでください。 bash ~/.claude/agent-dashboard/scripts/notify.sh \(me) "pong \(token)"'
         """
     }
 

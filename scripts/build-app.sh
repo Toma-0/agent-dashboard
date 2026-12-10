@@ -23,7 +23,7 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 <dict>
   <key>CFBundleName</key><string>Agent Dashboard</string>
   <key>CFBundleDisplayName</key><string>Agent Dashboard</string>
-  <key>CFBundleIdentifier</key><string>local.cmux.agent-dashboard-mac</string>
+  <key>CFBundleIdentifier</key><string>local.agent-dashboard-mac</string>
   <key>CFBundleIconFile</key><string>AppIcon.icns</string>
   <key>CFBundleExecutable</key><string>AgentDashboardMac</string>
   <key>CFBundlePackageType</key><string>APPL</string>

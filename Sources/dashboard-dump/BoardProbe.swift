@@ -65,7 +65,6 @@ func boardMockProbe(mockClaude: String, mockCodex: String) async {
         p.executableURL = URL(fileURLWithPath: "/bin/bash")
         p.arguments = [script] + args
         var env = ProcessInfo.processInfo.environment
-        env["CMUX_WORKSPACE_ID"] = nil
         env["AGENT_DASHBOARD_DIR"] = shDir.path
         env["AGENT_DASHBOARD_AGENT"] = "b"
         for (key, value) in extra { env[key] = value }
@@ -119,9 +118,7 @@ func boardMockProbe(mockClaude: String, mockCodex: String) async {
         check(r.code == 2 && requests().isEmpty, "\(label) → 終了コード 2・頼みを置かない（\(r.code)）")
     }
     r = runBoard(["take"], env: ["AGENT_DASHBOARD_DIR": nil])
-    check(r.code == 1 && requests().isEmpty, "直接の組の外（AGENT_DASHBOARD_DIR が無い）→ 終了コード 1")
-    r = runBoard(["take"], env: ["CMUX_WORKSPACE_ID": "ws"])
-    check(r.code == 1 && requests().isEmpty, "cmux の中 → 終了コード 1")
+    check(r.code == 1 && requests().isEmpty, "ワークスペースの外（AGENT_DASHBOARD_DIR が無い）→ 終了コード 1")
     r = runBoard(["take"], env: ["AGENT_DASHBOARD_AGENT": "claude"])
     check(r.code == 1 && requests().isEmpty, "役の名前が a〜e でない → 終了コード 1")
     r = runBoard(["list"])

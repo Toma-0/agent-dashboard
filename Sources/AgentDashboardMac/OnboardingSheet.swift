@@ -57,7 +57,7 @@ struct OnboardingSheet: View {
                     Button("台本を置く") { Task { await placeScripts() } }
                         .buttonStyle(DashboardButtonStyle(primary: true))
                         .disabled(loading || placing)
-                        .help("~/.claude/cmux/scripts/ に置きます。違う中身があれば、日時付きの控えを作ってから置きます")
+                        .help("~/.claude/agent-dashboard/scripts/ に置きます。違う中身があれば、日時付きの控えを作ってから置きます")
                 }
                 Spacer()
                 Button("閉じる") { dismiss() }
