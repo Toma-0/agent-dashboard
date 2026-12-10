@@ -408,6 +408,12 @@ struct DashboardView: View {
                         .buttonStyle(.plain)
                         .accessibilityAddTraits(pair.id == direct.selectedPairID ? .isSelected : [])
                         .disabled(direct.sending || direct.composing)
+                        // 一覧の右クリックからも名前を変えられるようにする（#120。見出しの「ワークスペース設定」だけだと見つけにくい）
+                        .contextMenu {
+                            if pair.capabilities.contains(.manage) {
+                                Button("名前を変更") { manage(.rename, pair) }
+                            }
+                        }
                     }
                 }
             }

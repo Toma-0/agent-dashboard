@@ -305,6 +305,18 @@ if let index = CommandLine.arguments.firstIndex(of: "--claude-mock-probe"), inde
         try await ask("Skill 名前なし", "Skill", ["args": "x"], allowable: false, command: nil, detail: "x")
         try await ask("Skill 名前が空白だけ", "Skill", ["skill": " "], allowable: false, command: " ", detail: nil)
         try await ask("Skill 引数が文字でない", "Skill", ["skill": "pdf", "args": 3], allowable: false, command: "pdf", detail: nil)
+        // #121: Bash は待つ上限・裏で動かすが付いても許可でき、画面の一言に出す。型が合わない・知らない項目は拒否だけ
+        try await ask("Bash 命令と説明", "Bash", ["command": "ls", "description": "一覧"], allowable: true, command: "ls", detail: "一覧")
+        try await ask("Bash 待つ上限つき", "Bash", ["command": "swift build", "description": "組み立て", "timeout": 600000],
+                      allowable: true, command: "swift build", detail: "組み立て （待つ上限: 600000 ミリ秒）")
+        try await ask("Bash 裏で動かす", "Bash", ["command": "sleep 5", "run_in_background": true], allowable: true,
+                      command: "sleep 5", detail: "（裏で動かします）")
+        try await ask("Bash 裏で動かさない", "Bash", ["command": "ls", "description": "一覧", "run_in_background": false],
+                      allowable: true, command: "ls", detail: "一覧")
+        try await ask("Bash 待つ上限が文字", "Bash", ["command": "ls", "timeout": "600000"], allowable: false, command: "ls", detail: nil)
+        try await ask("Bash 裏で動かすが数", "Bash", ["command": "ls", "run_in_background": 1], allowable: false, command: "ls", detail: nil)
+        try await ask("Bash 砂場の外", "Bash", ["command": "ls", "dangerouslyDisableSandbox": true], allowable: false,
+                      command: "ls", detail: nil)
         // MCP の道具は許可でき、許可したら届いた中身をそのまま返す。画面には項目ごとに、短い1行の値はそのまま、
         // 長い文・改行を含む文・入れ子は大きさだけ出す（送る本文を画面に出さない。AGENTS.md 10）
         let mcpDetail = "この中身をそのまま渡します（長い文・入れ子は大きさだけ出します）"

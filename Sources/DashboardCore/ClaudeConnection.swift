@@ -12,7 +12,9 @@ public final class ClaudeConnection: AgentConnection, @unchecked Sendable {
         "/usr/local/bin/claude",
     ]
     /// 許可してよい Bash の要求の、届いた中身の項目（試して確かめた形。すべて画面に出せる）
-    static let allowableBashKeys: Set<String> = ["command", "description"]
+    static let allowableBashKeys: Set<String> = Set(["command", "description"]).union(bashExtraKeys.keys)
+    /// Bash の中身で、画面の一言に出して許可できる項目と型（#121。待つ上限〔ミリ秒〕・裏で動かす）。型が合わなければ拒否だけ
+    static let bashExtraKeys: [String: FileValue] = ["timeout": .int, "run_in_background": .bool]
     /// 許可してよい Skill の要求の、届いた中身の項目（#72。すべて画面に出せる）
     static let allowableSkillKeys: Set<String> = ["skill", "args"]
 
@@ -303,9 +305,10 @@ public final class ClaudeConnection: AgentConnection, @unchecked Sendable {
             let fileTool = Self.fileToolKeys[tool]
             let command = input[fileTool == nil ? "command" : "file_path"] as? String
             kind = .permission(tool: tool, command: command, cwd: nil,
-                               detail: fileTool == nil ? input["description"] as? String : Self.fileToolDetail(tool, input))
+                               detail: fileTool != nil ? Self.fileToolDetail(tool, input)
+                                   : tool == "Bash" ? Self.bashDetail(input) : input["description"] as? String)
             // 試して確かめた形だけ許可できる。ほかは拒否だけ
-            // - Bash で、中身が命令と説明だけ
+            // - Bash で、中身が命令・説明と、画面に出せる項目（待つ上限・裏で動かす。#121）だけ。足した項目は決まった型
             // - Read・Write・Edit で、中身がその道具の決まった項目だけ、欠かせない項目がそろい、どの項目も決まった型（#45）
             //   画面に出した場所・一言と、許可して返す中身がずれないように、空の場所や型の合わない項目は拒否だけ
             if let fileTool {
@@ -313,6 +316,7 @@ public final class ClaudeConnection: AgentConnection, @unchecked Sendable {
                     && fileTool.allSatisfy { key, spec in input[key].map { spec.type.matches($0) } ?? !spec.required }
             } else {
                 allowable = command != nil && tool == "Bash" && Set(input.keys).isSubset(of: Self.allowableBashKeys)
+                    && Self.bashExtraKeys.allSatisfy { key, type in input[key].map { type.matches($0) } ?? true }
             }
         }
         pending[id] = Pending(kind: kind, input: input, allowable: allowable)
@@ -422,6 +426,15 @@ public final class ClaudeConnection: AgentConnection, @unchecked Sendable {
         default:
             return nil
         }
+    }
+
+    /// Bash の画面に出す一言（#121）。説明のうしろに、待つ上限・裏で動かすことを足す。どれも無ければ nil
+    static func bashDetail(_ input: [String: Any]) -> String? {
+        var parts: [String] = []
+        if let description = input["description"] as? String { parts.append(description) }
+        if let timeout = input["timeout"].flatMap(intValue) { parts.append("（待つ上限: \(timeout) ミリ秒）") }
+        if input["run_in_background"].flatMap(boolValue) == true { parts.append("（裏で動かします）") }
+        return parts.isEmpty ? nil : parts.joined(separator: " ")
     }
 
     private static func questions(_ input: [String: Any]) -> [InputRequest.Question]? {
