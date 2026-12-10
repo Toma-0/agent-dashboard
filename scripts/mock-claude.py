@@ -25,7 +25,21 @@ def result(err=False): emit({"type": "result", "subtype": "success", "is_error":
 def request(rid, tool, inp, subtype="can_use_tool"):
     emit({"type": "control_request", "request_id": rid, "request": {"subtype": subtype, "tool_name": tool, "input": inp}})
 
-if sc == "pair":
+if sc == "judge":
+    # 許可の求めを AI に見てもらう1回だけの呼び出し（PermissionJudge.live）のふり。標準入力の文を全部読み、
+    # 本物の --output-format json の形（result に AI の答えの文）で返す。旗がそろっていなければ is_error。
+    # 文に allow-me があれば「許可してよい・edit」、無ければ「人に回す」と答える
+    need = [["-p"], ["--output-format", "json"], ["--tools", ""], ["--strict-mcp-config"], ["--no-session-persistence"],
+            ["--disable-slash-commands"], ["--max-turns", "1"], ["--system-prompt"]]
+    ok = all(any(args[i:i + len(n)] == n for i in range(len(args))) for n in need)
+    prompt = sys.stdin.read()
+    ok = ok and "<untrusted>" in prompt and "</untrusted>" in prompt
+    allow = "allow-me" in prompt
+    answer = {"decision": "allow" if allow else "human", "category": "edit" if allow else "other",
+              "why": "ふりの答え", "pros": ["進む"], "cons": ["ふり"]}
+    emit({"type": "result", "subtype": "success", "is_error": not ok, "result": "```json\n" + json.dumps(answer, ensure_ascii=False) + "\n```"})
+    sys.exit(0)
+elif sc == "pair":
     # 直接の組の試し（178番）: 送られるたびに答える。"ask" を含むと選択肢の質問を出し、届いた答えを発言にする。
     n = 0
     while True:

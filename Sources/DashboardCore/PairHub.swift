@@ -113,6 +113,8 @@ public struct PendingRequest: Identifiable, Equatable, Sendable {
     public let cmuxOrigin: InputRequest.Origin?
     /// 直接のワークスペースの許可の求めだけ。持ち主に回した理由（PermissionTriage）。画面に出す決まった文
     public internal(set) var triage: PermissionTriage.Verdict? = nil
+    /// 直接のワークスペースの許可の求めだけ。AI の説明（PermissionJudge）。AI の文なので「開く」の中だけに出す
+    public internal(set) var advice: PermissionAdvice? = nil
 }
 
 public enum MemberConnection: Equatable, Sendable {

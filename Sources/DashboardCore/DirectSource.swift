@@ -18,6 +18,9 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         /// 「実行してよいか」のうち、読むだけと分かるもの（PermissionTriage）を、アプリが許可する。
         /// ほかは今までどおり持ち主に回す。アプリが拒否を決めることはない
         public var autoAllowReadOnly = false
+        /// 規則で持ち主に回した許可の求めを、AI に見てもらう（PermissionJudge）。どれにも説明を付け、
+        /// PermissionTriage.aiMayAllow に当たるものは、AI が許可してよいと答えたらアプリが「今回だけ許可」を送る。nil なら使わない
+        public var judge: PermissionJudge?
         /// 使っていない組を自動で閉じるまでの長さ（子のメモリを空けるため）。nil なら閉じない
         public var idleClose: Duration? = .seconds(30 * 60)
 
@@ -60,6 +63,8 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
             // ふりは ping・pong の頼みを知らないので、本物のときだけ
             factory.pingOnOpen = mockClaude == nil && mockCodex == nil
             factory.autoAllowReadOnly = true
+            // 本物の Claude を使うときだけ（ふりのときは利用枠を使わないよう、AI に見てもらわない）
+            factory.judge = mockClaude == nil ? PermissionJudge.live() : nil
             return factory
         }
 
@@ -90,6 +95,10 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         /// 持ち主が、読むだけと言い切れない命令（cd を含むかもしれない）を許可した。Claude の命令は実行場所が届かないので、
         /// このあとは作業フォルダで動くと決められず、自動の許可をしない（つなぎ直すと子は作業フォルダから始まるので戻る）
         var cwdMayHaveMoved = false
+        /// 要求ごとの AI の説明（PermissionJudge）
+        var advice: [String: PermissionAdvice] = [:]
+        /// AI が見ていて、許可してよいと答えたらアプリが許可を送ってよい要求。持ち主が答えたら外す（二度送らないため）
+        var judging: Set<String> = []
     }
 
     private struct Runtime {
@@ -357,7 +366,7 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
             let target = TargetKey(pairId: pairId, agent: m.kind, generation: m.generation, conversation: m.conversation, pane: nil,
                                    role: role.rawValue)
             let pending = m.pending.map { Self.pending($0, target: target, date: m.pendingDates[$0.id], folder: runtime.stored.folder,
-                                                       cwdMayHaveMoved: m.cwdMayHaveMoved) }
+                                                       cwdMayHaveMoved: m.cwdMayHaveMoved, advice: m.advice[$0.id]) }
             // 役の名前で一言が書かれていれば、前の形（種類の名前）の進み具合は古いので読まない
             let roleTask = tasks[role.rawValue]
             let task = roleTask ?? (unique ? tasks[m.kind.rawValue] : nil)
@@ -374,7 +383,7 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
 
     /// つなぎの要求を PendingRequest に移しかえる。質問の ID は並び順の番号
     static func pending(_ request: ConnectionRequest, target: TargetKey, date: Date?, folder: String,
-                        cwdMayHaveMoved: Bool = false) -> PendingRequest {
+                        cwdMayHaveMoved: Bool = false, advice: PermissionAdvice? = nil) -> PendingRequest {
         let kind: PendingRequest.Kind
         var triage: PermissionTriage.Verdict?
         switch request.kind {
@@ -392,6 +401,7 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         }
         var result = PendingRequest(key: RequestKey(target: target, requestId: request.id), kind: kind, date: date, cmuxOrigin: nil)
         result.triage = triage
+        result.advice = triage == nil ? nil : advice
         return result
     }
 
@@ -779,6 +789,8 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
     public func decide(_ key: RequestKey, allow: Bool) async throws {
         let (id, role, connection) = try current(key.target)
         let generation = key.target.generation, requestId = key.requestId
+        // 持ち主が答えたので、AI からは送らない（二度送らないため）
+        pairs[id]?.members[role]?.judging.remove(requestId)
         // 送る前に印を付ける（届いたか分からない失敗でも、場所が変わったかもしれないとみなす）。
         // 読むだけと言い切れない Bash は、引用・展開を経て cd しているかもしれないので、すべて印を付ける（PR #77 の指摘）
         if allow, let request = pairs[id]?.members[role]?.pending.first(where: { $0.id == requestId }),
@@ -1634,10 +1646,34 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
             } else {
                 member.pending.append(request)
                 member.pendingDates[request.id] = Date()
+                // 持ち主に回したものは、AI に説明してもらう。許可してよい範囲のものは、AI が許可を送ることもある
+                if let judge = factory.judge, case .permission(let tool, let command, let cwd, let detail) = request.kind,
+                   let folder = pairs[id]?.stored.folder {
+                    let verdict = PermissionTriage.classify(tool: tool, command: command, cwd: cwd, allowable: request.allowable,
+                                                            folder: folder, cwdMayHaveMoved: member.cwdMayHaveMoved)
+                    if case .human(let reason, _) = verdict {
+                        let mayAllow = PermissionTriage.aiMayAllow(tool: tool, command: command, cwd: cwd, allowable: request.allowable,
+                                                                   folder: folder, cwdMayHaveMoved: member.cwdMayHaveMoved)
+                        let input = PermissionJudge.Input(tool: tool, target: command, change: request.change, detail: detail, cwd: cwd,
+                                                          folder: folder, mayAllow: mayAllow, ruleReason: reason)
+                        member.advice[request.id] = PermissionAdvice(state: .judging)
+                        if input.effectiveMayAllow { member.judging.insert(request.id) }
+                        let requestId = request.id
+                        Task.detached(priority: .utility) { [weak self] in
+                            // 順番が来るまでに、持ち主が答えた・閉じた・開き直したものは、claude を起動しない
+                            let answer = await judge.judge(input) { [weak self] in
+                                await self?.awaitsJudgment(id: id, role: role, generation: generation, requestId: requestId) ?? false
+                            }
+                            await self?.judged(id: id, role: role, generation: generation, requestId: requestId, answer: answer)
+                        }
+                    }
+                }
             }
         case .requestResolved(let requestId, _):
             member.pending.removeAll { $0.id == requestId }
             member.pendingDates[requestId] = nil
+            member.advice[requestId] = nil
+            member.judging.remove(requestId)
         case .usage(let usage):
             if let percent = usage.contextPercent { member.contextPercent = percent }
             // 使用率は % で届く（Claude は ClaudeConnection で unifiedWindows の 0〜1 を 100 倍、Codex は usedPercent）
@@ -1652,6 +1688,8 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
             member.connection = nil
             member.pending.removeAll()
             member.pendingDates.removeAll()
+            member.advice.removeAll()
+            member.judging.removeAll()
             switch member.state {
             case .connected, .connecting: member.state = .disconnected(reason)
             default: break
@@ -1666,6 +1704,39 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         guard pairs[id]?.members[role]?.generation == generation else { return }
         _ = addScreen(id, role, mark: ok ? "✓" : "✗",
                       ok ? "\(label)を自動で許可しました（\(reason)）" : "\(label)の自動の許可を送れませんでした")
+    }
+
+    /// AI の答えが届いた。説明を入れ、許可してよいと答えたもので、まだ持ち主が答えていなければ、許可を1回だけ送る（送り直さない）
+    /// まだ AI に見てもらう意味があるか（同じつなぎで、持ち主に回したまま答えが出ていない）
+    private func awaitsJudgment(id: String, role: MemberRole, generation: Int, requestId: String) -> Bool {
+        guard let runtime = pairs[id], !runtime.closed, let member = runtime.members[role], member.generation == generation else { return false }
+        return member.pending.contains { $0.id == requestId } && member.advice[requestId]?.state == .judging
+    }
+
+    private func judged(id: String, role: MemberRole, generation: Int, requestId: String, answer: PermissionJudge.Answer?) {
+        // 待つあいだに、閉じた・開き直した・答えた・取り消されたことがある（AGENTS.md 1・2）
+        guard var member = pairs[id]?.members[role], member.generation == generation,
+              let request = member.pending.first(where: { $0.id == requestId }),
+              case .permission(let tool, let command, let cwd, _) = request.kind,
+              let folder = pairs[id]?.stored.folder else { return }
+        // 待つあいだに、ほかの命令の許可で場所が変わったかもしれない。今の様子で範囲を確かめ直す（PR #100 の指摘）
+        let mayStillAllow = member.judging.remove(requestId) != nil
+            && PermissionTriage.aiMayAllow(tool: tool, command: command, cwd: cwd, allowable: request.allowable, folder: folder,
+                                           cwdMayHaveMoved: member.cwdMayHaveMoved)
+        member.advice[requestId] = answer?.advice ?? PermissionAdvice(state: .failed)
+        if mayStillAllow, let category = answer?.allow, let connection = member.connection, member.state == .connected {
+            // 読むだけと言い切れない Bash を許可するので、このあとは場所が変わったかもしれないとみなす（持ち主の許可と同じ）
+            if tool == "Bash" { member.cwdMayHaveMoved = true }
+            pairs[id]?.members[role] = member
+            let label = tool == "Write" || tool == "Edit" ? "ファイルの書き換え" : "命令"
+            Task.detached(priority: .userInitiated) { [weak self] in
+                let ok = (try? connection.decide(requestId: requestId, generation: generation, allow: true)) != nil
+                await self?.autoAllowed(id: id, role: role, generation: generation, ok: ok,
+                                        reason: "AI の判断: " + category.label, label: label)
+            }
+            return
+        }
+        pairs[id]?.members[role] = member
     }
 
     /// 作業中 → 待機中に変わった1回につき、そのとき作業中のほかの人にだけ知らせる。

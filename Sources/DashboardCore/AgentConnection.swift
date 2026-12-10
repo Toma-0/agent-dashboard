@@ -177,6 +177,8 @@ public struct ConnectionRequest: Sendable {
     public let kind: Kind
     /// 許可してよい形か。試して確かめた形で、届いた中身をすべて画面に出せるものだけ true。false なら拒否だけできる
     public let allowable: Bool
+    /// ファイルを書き換える求め（Claude の Write・Edit）の、書く中身。AI の判断（PermissionJudge）に渡すだけで、画面には出さない
+    public var change: String? = nil
 }
 
 /// 使用率の知らせ（利用上限・会話の記憶）。取れない値は nil

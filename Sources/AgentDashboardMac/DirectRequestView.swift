@@ -38,6 +38,8 @@ struct DirectRequestView: View {
                             .font(.caption)
                             .foregroundStyle(highRisk ? DashboardTheme.pink : DashboardTheme.muted)
                     }
+                    // AI の説明（PermissionJudge）。AI の文なので、一覧には出さず、ここだけに出す
+                    if let advice = request.advice { AdviceView(advice: advice) }
                     HStack {
                         Button("拒否") { run { try await decide(request.key, false) } }
                         Button("今回だけ許可") { run { try await decide(request.key, true) } }.disabled(!allowable)
@@ -86,6 +88,34 @@ struct DirectRequestView: View {
                 defer { busy = false }
                 do { try await action(); submitted = true; other.removeAll() }
                 catch { failure = (error as? PairHubError)?.description ?? "要求に回答できませんでした。" }
+            }
+        }
+    }
+}
+
+/// AI の説明（なぜ持ち主に回したか・許可したときのよいところと気をつけるところ）
+private struct AdviceView: View {
+    let advice: PermissionAdvice
+
+    var body: some View {
+        switch advice.state {
+        case .judging:
+            Label("AI が見ています…", systemImage: "sparkles").font(.caption).foregroundStyle(DashboardTheme.muted)
+        case .failed:
+            Label("AI の説明を得られませんでした", systemImage: "sparkles").font(.caption).foregroundStyle(DashboardTheme.muted)
+        case .done:
+            VStack(alignment: .leading, spacing: 4) {
+                Label("AI の説明（AI が書いた文です。うのみにしないでください）", systemImage: "sparkles")
+                    .font(.caption).foregroundStyle(DashboardTheme.muted)
+                if let why = advice.why { Text(verbatim: why) }
+                if !advice.pros.isEmpty {
+                    Text("許可したときのよいところ").font(.caption.bold())
+                    ForEach(Array(advice.pros.enumerated()), id: \.offset) { Text(verbatim: "・" + $0.element).font(.caption) }
+                }
+                if !advice.cons.isEmpty {
+                    Text("許可したときに気をつけるところ").font(.caption.bold()).foregroundStyle(DashboardTheme.pink)
+                    ForEach(Array(advice.cons.enumerated()), id: \.offset) { Text(verbatim: "・" + $0.element).font(.caption) }
+                }
             }
         }
     }

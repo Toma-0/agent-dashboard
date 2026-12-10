@@ -308,7 +308,8 @@ public final class ClaudeConnection: AgentConnection, @unchecked Sendable {
             }
         }
         pending[id] = Pending(kind: kind, input: input, allowable: allowable)
-        continuation.yield(.request(ConnectionRequest(id: id, generation: generation, kind: kind, allowable: allowable)))
+        continuation.yield(.request(ConnectionRequest(id: id, generation: generation, kind: kind, allowable: allowable,
+                                                      change: Self.fileToolChange(tool, input))))
         continuation.yield(.status(.waiting))
     }
 
@@ -346,6 +347,19 @@ public final class ClaudeConnection: AgentConnection, @unchecked Sendable {
     }
 
     /// 画面に出す、何をするかの一言（#45）
+    /// Write・Edit の書く中身（AI の判断に渡すだけ。画面には出さない）。ほかの道具は nil
+    static func fileToolChange(_ tool: String, _ input: [String: Any]) -> String? {
+        switch tool {
+        case "Write":
+            return input["content"] as? String
+        case "Edit":
+            guard let old = input["old_string"] as? String, let new = input["new_string"] as? String else { return nil }
+            return "[置き換える前]\n" + old + "\n[置き換えた後]\n" + new
+        default:
+            return nil
+        }
+    }
+
     static func fileToolDetail(_ tool: String, _ input: [String: Any]) -> String? {
         switch tool {
         case "Write":

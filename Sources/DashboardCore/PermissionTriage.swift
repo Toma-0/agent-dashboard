@@ -308,6 +308,89 @@ public enum PermissionTriage {
         return nil
     }
 
+    // MARK: - AI に任せてよいか
+
+    /// 規則で持ち主に回したもののうち、AI（PermissionJudge）が「今回だけ許可」を押してよいものか。
+    /// ここで false のものは、AI には説明だけさせ、許可は必ず持ち主が決める（持ち主が決めた・2026-12-10）。
+    /// - 許可できる形（allowable）で、規則が特に気をつけてほしいもの（highRisk）としていない
+    /// - Write・Edit: 作業フォルダの中の、隠しファイルでない場所
+    /// - 命令: 長すぎず、展開（$ `）・作業フォルダの外・隠しファイル・送る・消す・入れる・gh などの言葉が、どこにも無い
+    public static func aiMayAllow(tool: String, command: String?, cwd: String?, allowable: Bool, folder: String,
+                                  cwdMayHaveMoved: Bool = false) -> Bool {
+        guard allowable, case .human(_, false) = classify(tool: tool, command: command, cwd: cwd, allowable: allowable,
+                                                         folder: folder, cwdMayHaveMoved: cwdMayHaveMoved) else { return false }
+        switch tool {
+        case "Write", "Edit":
+            guard let path = command else { return false }
+            // 相対の場所は Claude の今の場所から読まれる。場所が変わったかもしれないときは決められない
+            if !path.hasPrefix("/"), cwdMayHaveMoved { return false }
+            return isInside(path, folder: folder)
+        case "Bash", "command":
+            guard let command, !command.isEmpty, command.count <= aiCommandLimit else { return false }
+            if let cwd { guard isInside(cwd, folder: folder) || realPath(cwd) == realPath(folder) else { return false } }
+            else if cwdMayHaveMoved { return false }
+            return commandStaysHome(command, folder: folder, cwd: cwd)
+        default:
+            return false
+        }
+    }
+
+    /// AI に任せてよい命令の長さの上限（文字）
+    static let aiCommandLimit = 2000
+
+    /// どこにあっても AI に任せない言葉（送る・つなぐ・消す・権限・設定・ほかの命令を動かす・外から入れる）
+    static let aiBlockedWords: Set<String> = riskyHeads.union([
+        "gh", "nc", "ncat", "netcat", "telnet", "ftp", "sftp", "open", "osascript", "security", "launchctl", "crontab",
+        "defaults", "eval", "exec", "source", "npx", "bunx", "brew", "pip", "pip3", "gem", "truncate", "shred", "unlink",
+        "pkill", "env", "export", "alias", "nohup", "disown",
+    ])
+    /// git の後ろにあれば AI に任せない言葉（書き換える・送る・取ってくる・設定を変える）
+    static let aiBlockedGit: Set<String> = riskyGit.union(["pull", "fetch", "clone", "config", "remote", "submodule",
+                                                           "worktree", "tag", "branch", "update-ref", "notes", "init", "am", "apply"])
+    /// 入れる・消す・出す の動き。npm などの後ろにあれば AI に任せない
+    static let aiBlockedPackageActions: Set<String> = ["install", "i", "add", "ci", "publish", "update", "upgrade", "remove",
+                                                       "uninstall", "rm", "link", "exec", "dlx", "x", "get", "login", "logout"]
+    static let packageManagers: Set<String> = ["npm", "yarn", "pnpm", "bun", "cargo", "go", "swift", "pod", "bundle", "poetry", "uv"]
+
+    /// 命令の言葉が、作業フォルダの中だけで済み、送る・消す・入れる・権限の言葉を含まないか（AI に任せる前の決まった確かめ）
+    /// cwd: 命令を動かす場所（届かないときは作業フォルダ）。相対の場所はここから読み、リンクをたどって作業フォルダの中かを確かめる
+    static func commandStaysHome(_ command: String, folder: String, cwd: String? = nil) -> Bool {
+        // 展開（$・`）・家（~）・改行は持ち主へ
+        guard !command.contains("$"), !command.contains("`"), !command.contains("~"), !command.contains("\n"),
+              !command.contains("\r") else { return false }
+        let wordCharacters = Set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_./:@,=+%")
+        let words = command.split { !wordCharacters.contains($0) }.map(String.init)
+        guard !words.isEmpty else { return false }
+        for (index, word) in words.enumerated() {
+            let name = (word as NSString).lastPathComponent
+            if aiBlockedWords.contains(name) { return false }
+            let next = words.dropFirst(index + 1)
+            if name == "git", next.contains(where: aiBlockedGit.contains) { return false }
+            if packageManagers.contains(name), next.contains(where: aiBlockedPackageActions.contains) { return false }
+            if word.contains("..") || word.contains("://") { return false }
+            // 隠しファイル（. で始まる区切り。. だけの区切りは今の場所なのでよい）
+            if word.split(separator: "/").contains(where: { $0.hasPrefix(".") && $0 != "." }) { return false }
+            if word.hasPrefix("/"), word != "/dev/null", !isInside(word, folder: folder) { return false }
+            // 相対の場所（/ を含む・今あるファイルやリンクの名前。--out=x の = の後ろも）は、動かす場所から読んで、
+            // リンクをたどった先が作業フォルダの中の隠しファイルでない場所か（道具のない AI には確かめられない。PR #100 の指摘）
+            for part in word.split(separator: "=").map(String.init) {
+                // 旗に場所をくっつけた形（-I/x・-ofoo/x）は、どこからが場所か決められないので持ち主へ
+                if part.hasPrefix("-") { if part.contains("/") { return false } else { continue } }
+                // 旗の値の絶対の場所（--x=/y）も、リンクをたどって中かを確かめる（PR #100 の指摘）
+                if part.hasPrefix("/") {
+                    if part != "/dev/null", !isInside(part, folder: folder) { return false }
+                    continue
+                }
+                guard let base = cwd ?? realPath(folder) else { return false }
+                let absolute = (base as NSString).appendingPathComponent(part)
+                var info = stat()
+                let exists = lstat(absolute, &info) == 0
+                if (exists || part.contains("/")) && !isInside(absolute, folder: folder) { return false }
+            }
+        }
+        return true
+    }
+
     // MARK: - 場所
 
     /// 作業フォルダの中で、どの区切りも隠しファイル（. で始まる名前）でない場所か。

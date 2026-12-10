@@ -57,10 +57,14 @@ public enum CmuxError: Error, Equatable, CustomStringConvertible {
 
 /// プロセスを動かして待つ。時間切れなら止めて CmuxError.timedOut。
 /// input: 標準入力に書いて閉じる中身（引数に載せたくない本文を渡すため。ほかのプロセスから引数は見える）
-func runProcess(_ path: String, _ args: [String], timeout: TimeInterval = 5, input: Data? = nil) throws -> String {
+/// directory: 動かす場所（無ければアプリの今の場所）。environment: 渡す環境（無ければアプリの環境のまま）
+func runProcess(_ path: String, _ args: [String], timeout: TimeInterval = 5, input: Data? = nil,
+                directory: URL? = nil, environment: [String: String]? = nil) throws -> String {
     let process = Process()
     process.executableURL = URL(fileURLWithPath: path)
     process.arguments = args
+    if let directory { process.currentDirectoryURL = directory }
+    if let environment { process.environment = environment }
     let out = Pipe()
     let err = Pipe()
     process.standardOutput = out
