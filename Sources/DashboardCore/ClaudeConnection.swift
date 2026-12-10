@@ -154,6 +154,16 @@ public final class ClaudeConnection: AgentConnection, @unchecked Sendable {
         }
     }
 
+    public func deny(requestId: String, generation: Int, reason: String) throws {
+        _ = try reserve(requestId: requestId, generation: generation, allow: false) {
+            switch $0 {
+            case .permission, .unsupported: return true
+            case .question: return false
+            }
+        }
+        try respond(requestId: requestId, ["behavior": "deny", "message": reason])
+    }
+
     /// 作業を止める（SDK の作りから読んだ形。まだ試していない）
     public func interrupt() throws {
         try proc.queue.sync { guard proc.accepting else { throw ConnectionError.notRunning } }

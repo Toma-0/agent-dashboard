@@ -343,6 +343,86 @@ public enum PermissionTriage {
         }
     }
 
+    // MARK: - オートモード
+
+    /// オートモード（ワークスペースごとの切り替え。#130）で、アプリが「今回だけ許可」を押してよいか。
+    /// ユーザーさんが決めた範囲（2026-12-10）: 許可できる形なら全部。ただし注意（highRisk）と作業フォルダの外は、今までどおり持ち主へ。
+    /// - 許可できる形（allowable）で、規則が注意（highRisk）としていない
+    /// - Read・Write・Edit・fileChange: 作業フォルダの中の、隠しファイルでない場所
+    /// - 命令: 動く場所が作業フォルダの中。命令のどこにも、注意の言葉（消す・送る・権限・git の push や commit など）・
+    ///   作業フォルダの外や隠しファイルの場所・展開（$ `）・家（~）が無い（つないだ命令の後ろに注意の言葉を隠す形も持ち主へ）
+    /// - ほかの道具（MCP など）: どこに働くか決められないので持ち主へ
+    public static func autoModeMayAllow(tool: String, command: String?, cwd: String?, allowable: Bool, folder: String,
+                                        cwdMayHaveMoved: Bool = false) -> Bool {
+        guard allowable else { return false }
+        let verdict = classify(tool: tool, command: command, cwd: cwd, allowable: allowable, folder: folder,
+                               cwdMayHaveMoved: cwdMayHaveMoved)
+        if case .human(_, true) = verdict { return false }
+        switch tool {
+        case "Read", "Write", "Edit":
+            guard let path = command else { return false }
+            if !path.hasPrefix("/"), cwdMayHaveMoved { return false }
+            return isInside(path, folder: folder)
+        case "fileChange":
+            // Codex のファイル変更。場所は「追加: 場所」「更新: 場所 → 移し先」の行（CodexConnection.fileChangeSummary）。
+            // どの場所も（移し先も）作業フォルダの中のときだけ
+            guard let command, !command.isEmpty else { return false }
+            let paths = command.split(separator: "\n").flatMap { line -> [String] in
+                guard let colon = line.range(of: ": ") else { return [""] }
+                return line[colon.upperBound...].components(separatedBy: " → ")
+            }
+            return !paths.isEmpty && paths.allSatisfy { $0.hasPrefix("/") && isInside($0, folder: folder) }
+        case "Bash", "command":
+            guard let command, !command.isEmpty else { return false }
+            if let cwd { guard isInside(cwd, folder: folder) || realPath(cwd) == realPath(folder) else { return false } }
+            else if cwdMayHaveMoved { return false }
+            return commandStaysHome(command, folder: folder, cwd: cwd, blockedWords: riskyHeads, blockedGit: riskyGit,
+                                    blockPackageActions: false)
+        default:
+            return false
+        }
+    }
+
+    /// 「このワークスペースでは許可」で覚える種類（#130）。nil なら覚えられない（ボタンを出さない）。
+    /// ユーザーさんが決めた範囲（2026-12-10）: 同じ種類の命令（引数がちがってもよい）。注意と作業フォルダの外のものは除く。
+    /// - オートモードと同じ範囲（autoModeMayAllow）に入るものだけ。覚えたあとに来た確認も、来た場所でもう一度確かめる
+    /// - 命令: つなぐ・書き出す・引用の記号が無い形（plainCharacters だけ）。種類は頭の命令の名前と、続く言葉が
+    ///   ふつうの言葉（旗・場所でない）ならそれも（例: swift build・git status・ls）
+    /// - ファイル: 道具ごと（作業フォルダの中の Write・Edit・Codex のファイル変更）
+    public static func workspaceRuleKey(tool: String, command: String?, cwd: String?, allowable: Bool, folder: String,
+                                        cwdMayHaveMoved: Bool = false) -> String? {
+        guard autoModeMayAllow(tool: tool, command: command, cwd: cwd, allowable: allowable, folder: folder,
+                               cwdMayHaveMoved: cwdMayHaveMoved) else { return nil }
+        switch tool {
+        case "Write": return "ファイルの書き換え（Write）"
+        case "Edit": return "ファイルの書き換え（Edit）"
+        case "fileChange": return "ファイルの書き換え（Codex）"
+        case "Bash", "command":
+            guard let command, command.allSatisfy(plainCharacters.contains) else { return nil }
+            let words = command.split(separator: " ").map(String.init)
+            guard let first = words.first else { return nil }
+            let head = (first as NSString).lastPathComponent
+            guard !head.isEmpty else { return nil }
+            if words.count > 1, let second = words[1].first, second.isLetter,
+               words[1].allSatisfy({ $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }) {
+                return "命令: \(head) \(words[1])"
+            }
+            return "命令: \(head)"
+        default:
+            return nil
+        }
+    }
+
+    /// 予定の命令（#132）を、先に承認してよい形か。オートモードと同じ範囲（注意・作業フォルダの外は、その時に聞く）を、
+    /// 作業フォルダで動く命令として確かめる。実際に確認が来たときは、来た場所でもう一度 autoModeMayAllow で確かめる。
+    /// 画面で1件ずつ見てもらうので、改行・制御文字・見えない書式の文字（Unicode の Cf）を含むもの・長すぎるものは承認させない
+    public static func planMayApprove(_ command: String, folder: String) -> Bool {
+        guard !command.isEmpty, command.count <= aiCommandLimit,
+              !command.unicodeScalars.contains(where: { $0.properties.generalCategory == .format
+                  || $0.properties.generalCategory == .control }) else { return false }
+        return autoModeMayAllow(tool: "Bash", command: command, cwd: folder, allowable: true, folder: folder)
+    }
+
     /// AI に任せてよい命令の長さの上限（文字）
     static let aiCommandLimit = 2000
 
@@ -362,7 +442,9 @@ public enum PermissionTriage {
 
     /// 命令の言葉が、作業フォルダの中だけで済み、送る・消す・入れる・権限の言葉を含まないか（AI に任せる前の決まった確かめ）
     /// cwd: 命令を動かす場所（届かないときは作業フォルダ）。相対の場所はここから読み、リンクをたどって作業フォルダの中かを確かめる
-    static func commandStaysHome(_ command: String, folder: String, cwd: String? = nil) -> Bool {
+    static func commandStaysHome(_ command: String, folder: String, cwd: String? = nil,
+                                 blockedWords: Set<String> = aiBlockedWords, blockedGit: Set<String> = aiBlockedGit,
+                                 blockPackageActions: Bool = true) -> Bool {
         // 展開（$・`）・家（~）・改行は持ち主へ
         guard !command.contains("$"), !command.contains("`"), !command.contains("~"), !command.contains("\n"),
               !command.contains("\r") else { return false }
@@ -371,10 +453,10 @@ public enum PermissionTriage {
         guard !words.isEmpty else { return false }
         for (index, word) in words.enumerated() {
             let name = (word as NSString).lastPathComponent
-            if aiBlockedWords.contains(name) { return false }
+            if blockedWords.contains(name) { return false }
             let next = words.dropFirst(index + 1)
-            if name == "git", next.contains(where: aiBlockedGit.contains) { return false }
-            if packageManagers.contains(name), next.contains(where: aiBlockedPackageActions.contains) { return false }
+            if name == "git", next.contains(where: blockedGit.contains) { return false }
+            if blockPackageActions, packageManagers.contains(name), next.contains(where: aiBlockedPackageActions.contains) { return false }
             if word.contains("..") || word.contains("://") { return false }
             // 隠しファイル（. で始まる区切り。. だけの区切りは今の場所なのでよい）
             if word.split(separator: "/").contains(where: { $0.hasPrefix(".") && $0 != "." }) { return false }

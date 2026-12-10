@@ -229,6 +229,20 @@ if let index = CommandLine.arguments.firstIndex(of: "--claude-mock-probe"), inde
         await stopAndWait(c, log, "permission-extra")
     } catch { check(false, "permission-extra: \(error)") }
 
+    print("== permission-extra-reason: 拒否だけの確認をアプリが拒否するときは、決まった理由を相手に返す（#130）")
+    do {
+        let (c, log) = make("permission-extra-reason")
+        try c.start(folder: folder, resume: nil)
+        try c.send("go")
+        if case .request(let r)? = await log.wait(from: 0, timeout: 15, isRequest) {
+            check(!r.allowable, "許可できない形と判定")
+            try c.deny(requestId: r.id, generation: r.generation, reason: DirectSource.autoDenyReason)
+            _ = await log.wait(from: 0, timeout: 15, isTurnEnd)
+            check(log.texts(from: 0) == ["behaviors=deny message=" + DirectSource.autoDenyReason], "相手に届いた答えは、理由つきの拒否1回だけ")
+        } else { check(false, "確認が届かなかった") }
+        await stopAndWait(c, log, "permission-extra-reason")
+    } catch { check(false, "permission-extra-reason: \(error)") }
+
     print("== permission-file: Read・Write・Edit・Skill は決まった項目だけなら許可でき、画面に場所と一言を出す（#45・#72）")
     do {
         let (c, log) = make("permission-file")
@@ -2645,10 +2659,12 @@ if let index = CommandLine.arguments.firstIndex(of: "--relay-real-probe"), index
                                            "Bash(bash ~/.claude/agent-dashboard/scripts/set-task.sh:*)",
                                            "Bash(bash ~/.claude/agent-dashboard/scripts/board.sh:*)",
                                            "Bash(bash ~/.claude/agent-dashboard/scripts/deliver.sh:*)",
+                                           "Bash(bash ~/.claude/agent-dashboard/scripts/plan.sh:*)",
                                            "Bash(bash \(NSHomeDirectory())/.claude/agent-dashboard/scripts/notify.sh:*)",
                                            "Bash(bash \(NSHomeDirectory())/.claude/agent-dashboard/scripts/set-task.sh:*)",
                                            "Bash(bash \(NSHomeDirectory())/.claude/agent-dashboard/scripts/board.sh:*)",
-                                           "Bash(bash \(NSHomeDirectory())/.claude/agent-dashboard/scripts/deliver.sh:*)"], environment: env)
+                                           "Bash(bash \(NSHomeDirectory())/.claude/agent-dashboard/scripts/deliver.sh:*)",
+                                           "Bash(bash \(NSHomeDirectory())/.claude/agent-dashboard/scripts/plan.sh:*)"], environment: env)
         let log = attach(c)
         var requests: [String] = []
         do {
@@ -2869,6 +2885,13 @@ if CommandLine.arguments.contains("--changes-parse-probe") || CommandLine.argume
 // --onboarding-probe: 初回のセットアップ画面の、台本の確かめと配置（OnboardingProbe.swift）。一覧を出す前に分かれる
 if CommandLine.arguments.contains("--onboarding-probe") {
     onboardingProbe()
+    print(probeFailures.isEmpty ? "合格" : "不合格: \(probeFailures.count) 件")
+    exit(probeFailures.isEmpty ? 0 : 1)
+}
+
+// --progress-feel-probe: 許可を押すたびに進んでいる手応えを見せる（#130）の試し（ProgressFeelProbe.swift）。一覧を出す前に分かれる
+if CommandLine.arguments.contains("--progress-feel-probe") {
+    progressFeelProbe()
     print(probeFailures.isEmpty ? "合格" : "不合格: \(probeFailures.count) 件")
     exit(probeFailures.isEmpty ? 0 : 1)
 }

@@ -23,7 +23,7 @@ func onboardingProbe() {
     check(Onboarding.scriptsCheck(source: nil, destination: dest).state == .unknown, "確かめ: アプリの中に台本が無いときは、分からない")
     let first = Onboarding.placeScripts(source: source, destination: dest, now: fixed)
     check(first.placed == Onboarding.scriptNames && first.replaced.isEmpty && first.backups.isEmpty && first.failed.isEmpty,
-          "4つとも置いた（\(first.placed.count) 件）")
+          "5つとも置いた（\(first.placed.count) 件）")
     check(Onboarding.scriptNames.allSatisfy { read(dest.appendingPathComponent($0)) == "new-\($0)" }, "置いた中身が置き元と同じ")
     let mode = (try? fm.attributesOfItem(atPath: dest.appendingPathComponent("notify.sh").path))?[.posixPermissions] as? Int
     check(mode == 0o755, "置いた台本は 755")
@@ -40,7 +40,7 @@ func onboardingProbe() {
                                  destination: dest.appendingPathComponent("notify.sh")) == .differs, "違う中身を見分ける")
     check(Onboarding.scriptsCheck(source: source, destination: dest).state == .notPlaced, "確かめ: 違う中身は、置いていない扱い")
     let third = Onboarding.placeScripts(source: source, destination: dest, now: fixed)
-    check(third.replaced == ["notify.sh"] && third.kept == ["set-task.sh", "board.sh", "deliver.sh"], "違う1つだけを置き換えた")
+    check(third.replaced == ["notify.sh"] && third.kept == ["set-task.sh", "board.sh", "deliver.sh", "plan.sh"], "違う1つだけを置き換えた")
     check(third.backups.count == 1 && third.backups.first?.hasPrefix("notify.sh.") == true
           && third.backups.first?.hasSuffix(".bak") == true, "控えの名前は notify.sh.<日時>.bak")
     if let backup = third.backups.first {

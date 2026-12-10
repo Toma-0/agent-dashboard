@@ -222,6 +222,8 @@ struct DashboardView: View {
                 .buttonStyle(DashboardButtonStyle(primary: false))
                 .disabled(direct.selectedPair?.folder == nil)
                 .help("選んでいるワークスペースで変えたファイルの一覧と、足した行・消した行を、別のウィンドウで見る")
+                // 今日の貢献カード（#131）。判断の数（許可・拒否・承認は同じ1回）と、判断のあとに進んだ段階の数
+                TodayContributionCard(tally: direct.today)
                 Button {
                     showingInbox = true
                 } label: {
@@ -274,7 +276,8 @@ struct DashboardView: View {
                 ZStack {
                     DashboardTheme.canvas.opacity(0.68).ignoresSafeArea()
                     questionFrame(pair.name, recipient: pair.displayName(request.key.target)) {
-                        DirectRequestView(request: request, answer: direct.answer, decide: direct.decide) {
+                        DirectRequestView(request: request, answer: direct.answer, decide: direct.decide,
+                                          allowInWorkspace: direct.allowInWorkspace) {
                             dismissedDirectQuestions.insert(request.key)
                             openDirectQuestion = nil
                             focusComposer()
@@ -287,6 +290,23 @@ struct DashboardView: View {
         .overlay {
             if direct.sending {
                 SendingOverlay()
+                    .allowsHitTesting(false)
+            }
+        }
+        .overlay {
+            // 許可・拒否を押した瞬間に弾ける（#131）。押した確認の画面は閉じるので、画面全体の上に出す
+            if let burst = direct.decisionBurst {
+                DecisionBurstOverlay(title: "判断したよ！", subtitle: "今日 \(burst.today) 回目")
+                    .id(burst.id)
+                    .allowsHitTesting(false)
+            }
+        }
+        .overlay {
+            // 判断したワークスペースの進み具合が進んだとき（#131）。名前はユーザーさんが付けたワークスペースの名前
+            if let burst = direct.progressBurst {
+                DecisionBurstOverlay(title: burst.reachedGoal ? "ゴール！" : "あなたの判断で進んだよ！",
+                                     subtitle: "\(burst.pairName)  \(burst.done)/\(burst.total)", big: burst.reachedGoal)
+                    .id(burst.id)
                     .allowsHitTesting(false)
             }
         }
@@ -413,6 +433,11 @@ struct DashboardView: View {
                         Button { selectDirect(pair.id) } label: {
                             pairRow {
                                 Text(pair.name).lineLimit(1)
+                                // AI が書いた進み具合の合計（#133）。行の高さ（23）に収まるよう、名前の横に細く出す。だれも書いていなければ出さない
+                                if let progress = pair.progress {
+                                    WorkspaceProgressBar(done: progress.done, total: progress.total, compact: true)
+                                        .frame(width: 90)
+                                }
                             } claude: {
                                 directStatus(pair, .claude)
                             } codex: {
@@ -475,7 +500,33 @@ struct DashboardView: View {
                     Text(verbatim: folder).font(.caption).foregroundStyle(DashboardTheme.muted)
                         .lineLimit(1).truncationMode(.middle)
                 }
+                if let progress = pair.progress {
+                    WorkspaceProgressBar(done: progress.done, total: progress.total, compact: false)
+                        .frame(maxWidth: 220)
+                }
                 Spacer()
+                if pair.capabilities.contains(.manage) {
+                    // オートモード（#130）。注意と作業フォルダの外のものは、オンでも持ち主が決める
+                    Toggle("オートモード", isOn: Binding(get: { pair.autoMode }, set: { direct.setAutoMode(pair.id, on: $0) }))
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                        .fixedSize()
+                        .help("オンのあいだ「今回だけ許可」できる確認をアプリが許可します。注意の印が付くものと作業フォルダの外のものは、今までどおりあなたが決めます。アプリを開き直すとオフに戻ります")
+                }
+                if !pair.workspaceRules.isEmpty {
+                    // 「このワークスペースでは許可」で覚えた種類（#130）。選ぶと外す
+                    Menu("許可した種類 \(pair.workspaceRules.count)") {
+                        ForEach(pair.workspaceRules, id: \.self) { rule in
+                            Button {
+                                direct.removeWorkspaceRule(pair.id, rule: rule)
+                            } label: {
+                                Text(verbatim: rule + " を外す")
+                            }
+                        }
+                    }
+                    .fixedSize()
+                    .help("このワークスペースで「このワークスペースでは許可」した種類。選ぶと外します（アプリを開き直すと忘れます）")
+                }
                 DeliverablesButton(pair: pair, messages: direct.messages,
                                    open: { image in openedImage = ConversationImageSelection(image: image, pairID: pair.id) },
                                    openFile: { file in openedFile = DeliverableFileSelection(file: file, folder: pair.folder) })
@@ -519,6 +570,8 @@ struct DashboardView: View {
                                 }
                                 MemberHistoryButton(kind: member.target.agent, messages: direct.messages, target: member.target,
                                                     title: name, sameKind: pair.hasRepeatedDirectKind)
+                                // AI が見せた予定の命令を、まとめて承認する（#132）
+                                PlanButton(member: member, title: name, approve: direct.approvePlan)
                                 if order.count > 1, let position {
                                     Button { movePane(pair, role: role, by: -1) } label: { Image(systemName: "chevron.left") }
                                         .disabled(position == 0)

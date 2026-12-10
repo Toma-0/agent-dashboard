@@ -7,7 +7,7 @@ import Foundation
 /// - 子・ファイルを待つので、画面の外（Task.detached など）で呼ぶ
 public enum Onboarding {
     /// 子が使う台本（scripts/agent-scripts/ と同じ名前。scripts/setup.sh の SCRIPTS と合わせる）
-    public static let scriptNames = ["notify.sh", "set-task.sh", "board.sh", "deliver.sh"]
+    public static let scriptNames = ["notify.sh", "set-task.sh", "board.sh", "deliver.sh", "plan.sh"]
     /// 台本の置き先（scripts/setup.sh の SCRIPTS_DEST と同じ）
     public static var scriptsDestination: URL {
         FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude/agent-dashboard/scripts")

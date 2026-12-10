@@ -13,7 +13,7 @@ cp "$BIN" "$APP/Contents/MacOS/AgentDashboardMac"
 cp "$KIT_DIR/Resources/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
 # 初回のセットアップ画面の「台本を置く」が使う（Sources/DashboardCore/Onboarding.swift の scriptNames と合わせる）
 mkdir -p "$APP/Contents/Resources/agent-scripts"
-for f in notify.sh set-task.sh board.sh deliver.sh; do
+for f in notify.sh set-task.sh board.sh deliver.sh plan.sh; do
   cp "$KIT_DIR/scripts/agent-scripts/$f" "$APP/Contents/Resources/agent-scripts/$f"
 done
 cat > "$APP/Contents/Info.plist" <<'PLIST'

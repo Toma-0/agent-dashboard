@@ -162,10 +162,10 @@ elif sc == "ratelimit":
 elif sc == "result-then-exit":
     readline(); init(); emit(text("最後の発言")); result()
     sys.exit(0)
-elif sc in ("permission", "permission-extra"):
+elif sc in ("permission", "permission-extra", "permission-extra-reason"):
     readline(); init()
     inp = {"command": "touch x", "description": "d"}
-    if sc == "permission-extra": inp["dangerouslyDisableSandbox"] = True
+    if sc != "permission": inp["dangerouslyDisableSandbox"] = True
     request("r1", "Bash", inp)
     behaviors = []
     while True:
@@ -173,7 +173,9 @@ elif sc in ("permission", "permission-extra"):
         if msg is None: break
         if msg.get("type") == "control_response":
             behaviors.append(msg["response"]["response"]["behavior"])
-            emit(text("behaviors=" + ",".join(behaviors))); result()
+            # #130: 拒否の理由（message）も届いたかを見る場面
+            reason = " message=" + str(msg["response"]["response"].get("message")) if sc == "permission-extra-reason" else ""
+            emit(text("behaviors=" + ",".join(behaviors) + reason)); result()
 elif sc == "permission-file":
     # #45: 送られた文（JSON の tool・input）を、そのまま確認として出す。届いた答えの behavior と updatedInput を発言にする
     n = 0

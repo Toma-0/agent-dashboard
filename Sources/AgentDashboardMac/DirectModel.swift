@@ -22,6 +22,14 @@ final class DirectModel: ObservableObject {
     @Published private(set) var failed = false
     /// 送れた回数（成功の演出に使う）
     @Published private(set) var sentLetters = 0
+    /// 許可・拒否を押せたとき（弾ける演出に使う。#131）。許可と拒否は同じ演出・同じ数え方にする（許可をあおらない）
+    @Published private(set) var decisionBurst: DecisionBurst?
+    /// 判断のあとに、そのワークスペースの進み具合が進んだとき（「あなたの判断で進んだよ」の演出。#131）
+    @Published private(set) var progressBurst: ProgressBurst?
+    /// 今日の判断の数と、判断のあとに進んだ段階の数（今日の貢献カード。#131）
+    @Published private(set) var today: DecisionTally = DirectModel.loadTally()
+    /// 持ち主が判断してから、まだ進み具合が増えていないワークスペース（直前の進み具合を控える）
+    private var awaitingProgress: [String: TaskProgress?] = [:]
 
     let hub: PairHub
     private var drafts: [String: String] = [:]
@@ -68,6 +76,7 @@ final class DirectModel: ObservableObject {
     func refresh() async {
         let snapshot = await hub.snapshot()
         guard !Task.isCancelled else { return }
+        noticeProgress(snapshot.pairs)
         if pairs != snapshot.pairs { pairs = snapshot.pairs }
         if sourceErrors != snapshot.sourceErrors { sourceErrors = snapshot.sourceErrors }
         if let id = selectedPairID {
@@ -110,6 +119,36 @@ final class DirectModel: ObservableObject {
     func rename(_ pairId: String, name: String) async throws {
         try await hub.renameDirectPair(pairId, name: name)
         await refresh()
+    }
+
+    /// 予定の命令をまとめて承認する（#132）。承認で人が判断したので、押した瞬間の演出も出す
+    func approvePlan(_ target: TargetKey, _ commands: [String], _ seen: [String]) async throws {
+        try await hub.approvePlan(target, commands: commands, seen: seen)
+        if !commands.isEmpty { decided(pairId: target.pairId) }
+        await refresh()
+    }
+
+    /// 「このワークスペースでは許可」（#130）。人の判断なので、押した瞬間の演出も出す
+    func allowInWorkspace(_ key: RequestKey) async throws {
+        try await hub.allowInWorkspace(key)
+        sentLetters += 1
+        decided(pairId: key.target.pairId)
+        await refresh()
+    }
+
+    func removeWorkspaceRule(_ pairId: String, rule: String) {
+        run { [self] in
+            try await hub.removeWorkspaceRule(pairId, rule: rule)
+            await refresh()
+        }
+    }
+
+    /// オートモードを切り替える（#130）
+    func setAutoMode(_ pairId: String, on: Bool) {
+        run { [self] in
+            try await hub.setDirectAutoMode(pairId, on: on)
+            await refresh()
+        }
     }
 
     func open(_ pairId: String) async throws {
@@ -217,7 +256,48 @@ final class DirectModel: ObservableObject {
     func decide(_ key: RequestKey, _ allow: Bool) async throws {
         try await hub.decide(key, allow: allow)
         sentLetters += 1
+        decided(pairId: key.target.pairId)
         await refresh()
+    }
+
+    private static let decisionTallyKey = "decisionTally"
+
+    /// 今日の数を読む（UserDefaults。読めなければ 0 から）
+    nonisolated private static func loadTally() -> DecisionTally {
+        UserDefaults.standard.data(forKey: decisionTallyKey).flatMap { try? JSONDecoder().decode(DecisionTally.self, from: $0) }
+            ?? DecisionTally(day: "", count: 0)
+    }
+
+    private func saveTally(_ next: DecisionTally) {
+        today = next
+        if let data = try? JSONEncoder().encode(next) { UserDefaults.standard.set(data, forKey: Self.decisionTallyKey) }
+    }
+
+    /// 持ち主が判断した（許可・拒否・予定の承認。どれも同じ1回）。弾ける演出を出し、そのワークスペースの今の進み具合を控える
+    private func decided(pairId: String) {
+        let next = Self.loadTally().adding(at: Date())
+        saveTally(next)
+        decisionBurst = DecisionBurst(today: next.count)
+        if awaitingProgress[pairId] == nil {
+            awaitingProgress[pairId] = .some(pairs.first { $0.id == pairId }?.progress)
+        }
+    }
+
+    /// 判断したワークスペースの進み具合が増えたら、「あなたの判断で進んだよ」を出し、今日の進んだ段階に足す。
+    /// 判断していないワークスペースが進んでも出さない（AI が勝手に進めた分を、持ち主の手柄にしない）
+    private func noticeProgress(_ next: [PairState]) {
+        for (pairId, before) in awaitingProgress {
+            guard let pair = next.first(where: { $0.id == pairId }) else { awaitingProgress[pairId] = nil; continue }
+            let steps = DecisionTally.advanced(from: before, to: pair.progress)
+            guard steps > 0, let now = pair.progress else {
+                // 進み具合が消えた・減った（AI が新しい作業を書き直した）ら、今の値を起点にし直す（前の作業の値で待ち続けない）
+                if pair.progress != before { awaitingProgress[pairId] = .some(pair.progress) }
+                continue
+            }
+            awaitingProgress[pairId] = nil
+            saveTally(Self.loadTally().addingSteps(steps, at: Date()))
+            progressBurst = ProgressBurst(pairName: pair.name, done: now.done, total: now.total)
+        }
     }
 
     /// 作業を止める。宛先は押した時点の相手に固定し、最新でも同じつなぎのときだけ止める（193番 必須1）
@@ -264,4 +344,20 @@ extension PairState {
     var hasRepeatedDirectKind: Bool {
         Set(members.map(\.target.agent)).count < members.count
     }
+}
+
+/// 許可・拒否を押せた1回（#131）。id で演出を1回ずつ出し直す
+struct DecisionBurst: Equatable, Identifiable {
+    let id = UUID()
+    /// 今日押した数（この1回を含む）
+    let today: Int
+}
+
+/// 判断のあとに進んだ1回（#131）
+struct ProgressBurst: Equatable, Identifiable {
+    let id = UUID()
+    let pairName: String
+    let done: Int
+    let total: Int
+    var reachedGoal: Bool { done == total }
 }

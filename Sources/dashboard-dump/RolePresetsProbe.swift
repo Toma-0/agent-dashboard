@@ -209,16 +209,21 @@ func rolePresetsProbe() {
         let env = [DirectSource.agentEnvironment: "a", DirectSource.teamEnvironment: "a:claude,b:codex,c:codex",
                    DirectSource.roleInstructionsEnvironment: files[.a]!.instructions.path, DirectSource.rolePluginEnvironment: plugin.path]
         let rule = DirectSource.teamInstructions(role: .a, team: [(role: .a, kind: .claude), (role: .b, kind: .codex), (role: .c, kind: .codex)])
-        check(DirectSource.launchInstructions(environment: env, kind: .claude) == rule + "\n\n" + claudeText + "\n\n" + DirectSource.deliverInstructions,
-              "起動時の決まりは、送り方の決まりのあとに担当の決まり、最後に成果物の渡し方")
+        let planRule = DirectSource.planInstructions(environment: env)
+        check(DirectSource.launchInstructions(environment: env, kind: .claude)
+              == rule + "\n\n" + planRule + "\n\n" + claudeText + "\n\n" + DirectSource.deliverInstructions,
+              "起動時の決まりは、送り方の決まり・予定の命令の見せ方のあとに担当の決まり、最後に成果物の渡し方")
+        check(planRule.contains("bash ~/.claude/agent-dashboard/scripts/plan.sh a \"<命令1>\" \"<命令2>\" ...") && planRule.contains("`plan.sh a`"),
+              "予定の命令の見せ方に、自分の役の名前（a）で plan.sh の形がある")
         check(DirectSource.deliverInstructions.contains("bash ~/.claude/agent-dashboard/scripts/deliver.sh <ファイルの場所> \"<ひとこと>\"")
               && DirectSource.deliverInstructions.contains(".html・.htm・.swift"), "成果物の渡し方に、deliver.sh の形と渡せる種類がある")
         check(DirectSource.pluginArgs(environment: env) == ["--plugin-dir", plugin.path], "Claude には --plugin-dir でプラグインを渡す")
         var plain = env
         plain[DirectSource.roleInstructionsEnvironment] = nil
         plain[DirectSource.rolePluginEnvironment] = nil
-        check(DirectSource.launchInstructions(environment: plain, kind: .claude) == rule && DirectSource.pluginArgs(environment: plain).isEmpty,
-              "担当の決まりが無ければ、送り方の決まりだけで、--plugin-dir も渡さない")
+        check(DirectSource.launchInstructions(environment: plain, kind: .claude) == rule + "\n\n" + planRule
+              && DirectSource.pluginArgs(environment: plain).isEmpty,
+              "担当の決まりが無ければ、送り方の決まりと予定の命令の見せ方だけで、--plugin-dir も渡さない")
         let cleared = try RoleLaunch.prepare(in: roles, preset: nil, team: team)
         check(cleared.isEmpty && !FileManager.default.fileExists(atPath: roles.path), "役の型が無ければ、用意したものを消すだけ")
     } catch { check(false, "担当の決まりを用意できなかった（\(error)）") }

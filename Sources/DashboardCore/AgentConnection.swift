@@ -20,6 +20,9 @@ public protocol AgentConnection: AnyObject {
     func answer(requestId: String, generation: Int, answers: [String: [String]]) throws
     /// 「実行してよいか」に答える
     func decide(requestId: String, generation: Int, allow: Bool) throws
+    /// 「実行してよいか」を、理由を付けて拒否する（アプリが拒否だけの確認を拒否するとき。#130）。
+    /// 理由を返せないつなぎは、ふつうの拒否と同じ
+    func deny(requestId: String, generation: Int, reason: String) throws
     func interrupt() throws
     /// 作業中の番に、状況の知らせ（例: 相方が待機中になった）を足す。番を増やさず、状態（作業中）も履歴も変えない。
     /// 作業中の番が無いときは notRunning で、何も送らない（知らせは捨ててよいもの。送り直さない）
@@ -35,6 +38,11 @@ public protocol AgentConnection: AnyObject {
 }
 
 extension AgentConnection {
+    /// 理由を返せないつなぎの既定（Codex の decline は理由を持たない形のため。理由を足せるかは未確認）
+    public func deny(requestId: String, generation: Int, reason: String) throws {
+        try decide(requestId: requestId, generation: generation, allow: false)
+    }
+
     /// 画像を受けないつなぎの既定。画像が無ければ文だけ送る
     public func send(_ text: String, images: [URL]) throws {
         guard images.isEmpty else { throw ConnectionError.unreadableImage }

@@ -16,8 +16,11 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         /// pong を待つ長さ
         public var pingTimeout: Duration = .seconds(180)
         /// 「実行してよいか」のうち、読むだけと分かるもの（PermissionTriage）を、アプリが許可する。
-        /// ほかは今までどおり持ち主に回す。アプリが拒否を決めることはない
+        /// ほかは今までどおり持ち主に回す。アプリが拒否を決めるのは、下の autoDenyUnallowable だけ
         public var autoAllowReadOnly = false
+        /// 「実行してよいか」のうち、許可できない形（拒否しか押せない）ものは、持ち主に回さずアプリが拒否し、
+        /// 決まった理由（autoDenyReason）を返す。画面の末尾に1行残す（ユーザーさんが 2026-12-10 に決めた。#130）
+        public var autoDenyUnallowable = false
         /// 規則で持ち主に回した許可の求めを、AI に見てもらう（PermissionJudge）。どれにも説明を付け、
         /// PermissionTriage.aiMayAllow に当たるものは、AI が許可してよいと答えたらアプリが「今回だけ許可」を送る。nil なら使わない
         public var judge: PermissionJudge?
@@ -44,10 +47,12 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
                                                                      "Bash(bash ~/.claude/agent-dashboard/scripts/set-task.sh:*)",
                                                                      "Bash(bash ~/.claude/agent-dashboard/scripts/board.sh:*)",
                                                                      "Bash(bash ~/.claude/agent-dashboard/scripts/deliver.sh:*)",
+                                                                     "Bash(bash ~/.claude/agent-dashboard/scripts/plan.sh:*)",
                                                                      "Bash(bash \(NSHomeDirectory())/.claude/agent-dashboard/scripts/notify.sh:*)",
                                                                      "Bash(bash \(NSHomeDirectory())/.claude/agent-dashboard/scripts/set-task.sh:*)",
                                                                      "Bash(bash \(NSHomeDirectory())/.claude/agent-dashboard/scripts/board.sh:*)",
                                                                      "Bash(bash \(NSHomeDirectory())/.claude/agent-dashboard/scripts/deliver.sh:*)",
+                                                                     "Bash(bash \(NSHomeDirectory())/.claude/agent-dashboard/scripts/plan.sh:*)",
                                                                      "--append-system-prompt",
                                                                      DirectSource.launchInstructions(environment: childEnv, kind: .claude)]
                                                                     + DirectSource.pluginArgs(environment: childEnv)
@@ -63,6 +68,7 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
             // ふりは ping・pong の頼みを知らないので、本物のときだけ
             factory.pingOnOpen = mockClaude == nil && mockCodex == nil
             factory.autoAllowReadOnly = true
+            factory.autoDenyUnallowable = true
             // 本物の Claude を使うときだけ（ふりのときは利用枠を使わないよう、AI に見てもらわない）
             factory.judge = mockClaude == nil ? PermissionJudge.live() : nil
             return factory
@@ -99,6 +105,11 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         var advice: [String: PermissionAdvice] = [:]
         /// AI が見ていて、許可してよいと答えたらアプリが許可を送ってよい要求。持ち主が答えたら外す（二度送らないため）
         var judging: Set<String> = []
+        /// 持ち主がまとめて承認した予定の命令（#132）と、承認したときのつなぎの世代・予定の印（plan.sh が書くたびに変わる）。
+        /// つなぎ直した・予定が書き直された（同じ命令でも）ら使わない
+        var approvedPlan: Set<String> = []
+        var approvedPlanGeneration = -1
+        var approvedPlanRevision: String?
     }
 
     private struct Runtime {
@@ -114,6 +125,10 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         var relayWarning: String?
         /// 担当の役の画面に出す名前（開くときに役の型から読む。画面の名前に添えるため）
         var dutyNames: [MemberRole: String] = [:]
+        /// オートモード（#130）。保存しない（アプリを開き直すと切れる。切れている方が安全なため）
+        var autoMode = false
+        /// 「このワークスペースでは許可」で覚えた種類（#130）。保存しない（オートモードと同じ）
+        var workspaceRules: Set<String> = []
         /// 開いたあと、2人がつながったら ping・pong を始める（#16）
         var pingRequested = false
         /// 待っている pong の印。nil は待っていない
@@ -222,10 +237,21 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
 
     /// 起動時に渡す決まり: 送り方の決まり（partnerInstructions）に、担当の決まり（AGENT_DASHBOARD_ROLE_INSTRUCTIONS のファイル）を足す
     public static func launchInstructions(environment: [String: String], kind: AgentKind) -> String {
-        let base = partnerInstructions(environment: environment, kind: kind)
+        let base = partnerInstructions(environment: environment, kind: kind) + "\n\n" + planInstructions(environment: environment)
         guard let path = environment[roleInstructionsEnvironment], let data = FileManager.default.contents(atPath: path),
               let text = String(data: data, encoding: .utf8) else { return base }
         return base + "\n\n" + text + "\n\n" + deliverInstructions
+    }
+
+    /// 予定の命令の見せ方（#132）。役の名前は AGENT_DASHBOARD_AGENT（無ければ <役の名前>）
+    public static func planInstructions(environment: [String: String]) -> String {
+        let role = environment[agentEnvironment].flatMap { $0.isEmpty ? nil : $0 } ?? "<役の名前>"
+        return """
+        予定の命令の見せ方:
+        - 許可が要りそうな命令（組み立て・試し・書き出しなど）をいくつか続けて動かす作業を始める前に、`bash ~/.claude/agent-dashboard/scripts/plan.sh \(role) "<命令1>" "<命令2>" ...` で、動かす予定の命令をそのままの字で並べる。人が1件ずつ見てまとめて承認すると、字まで同じ命令の確認はアプリが許可する。
+        - 予定に書いた命令は、書いたとおりの字で動かす（空白・引数の順が1字でも違うと、ふつうの確認になる）。消す・送る命令や、作業フォルダの外を使う命令は、承認されずにその時に聞かれる。
+        - 作業が変わったら、新しい予定で書き直す（前の予定と承認は消える）。命令を書かずに `plan.sh \(role)` だけ動かすと、予定を消す。
+        """
     }
 
     /// 担当がある組の人にだけ渡す、成果物の渡し方（役の作り替えの段階4の2）
@@ -361,6 +387,7 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         let pairId = PairOrigin.direct.prefix + id
         let taskDict = (try? workDir(id)).flatMap { Collector.readJSON($0.appendingPathComponent("task.json")) }
         let tasks = TaskProgress.tasks(taskDict)
+        let planDict = (try? workDir(id)).flatMap { Collector.readJSON($0.appendingPathComponent("plan.json")) }
         // 役 a・b の順（#26）。作業の一言は役の名前で読み、その種類が1人だけなら種類の名前（前の形）でも読む
         let members = MemberRole.allCases.compactMap { role -> MemberState? in
             guard let m = runtime.members[role] else { return nil }
@@ -375,12 +402,19 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
             let roleProgress = TaskProgress.read(taskDict, name: role.rawValue)
             let progress = roleTask != nil ? roleProgress
                 : roleProgress ?? (unique ? TaskProgress.read(taskDict, kind: m.kind) : nil)
+            let approved = m.approvedPlanGeneration == m.generation && m.approvedPlanRevision != nil
+                && m.approvedPlanRevision == Self.planRevision(planDict, role: role) ? m.approvedPlan : []
+            let plan = Self.planCommands(planDict, role: role).map {
+                PlanItem(command: $0, approvable: PermissionTriage.planMayApprove($0, folder: runtime.stored.folder),
+                         approved: approved.contains($0))
+            }
             return MemberState(target: target, status: m.status, connection: m.state, contextPercent: m.contextPercent,
                                fiveHour: m.fiveHour, sevenDay: m.sevenDay, task: task, progress: progress, pending: pending,
-                               duty: runtime.dutyNames[role])
+                               duty: runtime.dutyNames[role], plan: plan)
         }
         return PairState(id: pairId, name: runtime.stored.name, origin: .direct, folder: runtime.stored.folder,
-                         baseCommit: runtime.stored.baseCommit, members: members, capabilities: .manage)
+                         baseCommit: runtime.stored.baseCommit, members: members, capabilities: .manage, autoMode: runtime.autoMode,
+                         workspaceRules: runtime.workspaceRules.sorted())
     }
 
     /// つなぎの要求を PendingRequest に移しかえる。質問の ID は並び順の番号
@@ -404,6 +438,10 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         var result = PendingRequest(key: RequestKey(target: target, requestId: request.id), kind: kind, date: date)
         result.triage = triage
         result.advice = triage == nil ? nil : advice
+        if case .permission(let tool, let command, let cwd, _) = request.kind {
+            result.workspaceRule = PermissionTriage.workspaceRuleKey(tool: tool, command: command, cwd: cwd, allowable: request.allowable,
+                                                                     folder: folder, cwdMayHaveMoved: cwdMayHaveMoved)
+        }
         return result
     }
 
@@ -731,6 +769,146 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         guard let id = Self.rawId(pairId), pairs[id] != nil else { throw PairHubError.notFound }
         try persist(storedList().map { $0.id == id ? { var s = $0; s.name = trimmed; return s }($0) : $0 })
         pairs[id]?.stored.name = trimmed
+    }
+
+    public func setAutoMode(_ pairId: String, on: Bool) async throws {
+        guard let id = Self.rawId(pairId), pairs[id] != nil else { throw PairHubError.notFound }
+        pairs[id]?.autoMode = on
+        guard on, let folder = pairs[id]?.stored.folder else { return }
+        // オンにしたときに待っているものも、範囲に入るなら許可する
+        for (role, member) in pairs[id]?.members ?? [:] {
+            for request in member.pending {
+                autoModeAllow(id: id, role: role, request: request, folder: folder)
+            }
+        }
+    }
+
+    /// plan.json（plan.sh が書く）の、その役の予定の命令。文字の並びでないものは読まない。同じ命令は1回だけ
+    public static func planCommands(_ dict: [String: Any]?, role: MemberRole) -> [String] {
+        guard let list = dict?[role.rawValue] as? [Any] else { return [] }
+        var seen = Set<String>()
+        return list.compactMap { $0 as? String }.filter { !$0.isEmpty && seen.insert($0).inserted }
+    }
+
+    /// その役の予定の印（plan.sh が書くたびに変わる）。無ければ nil（承認しない）
+    public static func planRevision(_ dict: [String: Any]?, role: MemberRole) -> String? {
+        (dict?[role.rawValue + "_revision"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+    }
+
+    /// 今の予定の命令と印
+    private func currentPlan(id: String, role: MemberRole) -> (commands: [String], revision: String?) {
+        let dict = (try? workDir(id)).flatMap { Collector.readJSON($0.appendingPathComponent("plan.json")) }
+        return (Self.planCommands(dict, role: role), Self.planRevision(dict, role: role))
+    }
+
+    public func approvePlan(_ target: TargetKey, commands: [String], seen: [String]) async throws {
+        let (id, role, _) = try current(target)
+        guard let folder = pairs[id]?.stored.folder, var member = pairs[id]?.members[role] else { throw PairHubError.notFound }
+        let plan = currentPlan(id: id, role: role)
+        // 画面を開いたあとに予定が書き直された・承認できない形が混じっているときは断る（持ち主が見たものだけを承認する）
+        guard plan.commands == seen, let revision = plan.revision,
+              commands.allSatisfy({ plan.commands.contains($0) && PermissionTriage.planMayApprove($0, folder: folder) }) else {
+            throw PairHubError.changedQuestion
+        }
+        member.approvedPlan = Set(commands)
+        member.approvedPlanGeneration = member.generation
+        member.approvedPlanRevision = revision
+        pairs[id]?.members[role] = member
+        // 承認したときに待っているものも、当てはまれば許可する
+        for request in member.pending { planAllow(id: id, role: role, request: request, folder: folder) }
+    }
+
+    public func allowInWorkspace(_ key: RequestKey) async throws {
+        let (id, role, _) = try current(key.target)
+        guard let folder = pairs[id]?.stored.folder, let member = pairs[id]?.members[role],
+              let request = member.pending.first(where: { $0.id == key.requestId }) else { throw PairHubError.staleRequest }
+        guard case .permission(let tool, let command, let cwd, _) = request.kind,
+              let rule = PermissionTriage.workspaceRuleKey(tool: tool, command: command, cwd: cwd, allowable: request.allowable,
+                                                           folder: folder, cwdMayHaveMoved: member.cwdMayHaveMoved) else {
+            throw PairHubError.changedQuestion
+        }
+        // まず持ち主の許可として送る（届いたか分からない失敗でも、覚えるのは送れたときだけ）
+        try await decide(key, allow: true)
+        // 送るのを待つあいだに、閉じた・開き直した・外したことがある。前のつなぎへの許可で、今のつなぎの確認を許可しない（AGENTS.md 1・2）
+        guard let runtime = pairs[id], !runtime.closed, runtime.members[role]?.generation == key.target.generation else { return }
+        pairs[id]?.workspaceRules.insert(rule)
+        // 覚えたときに待っているほかのものも、同じ種類なら許可する
+        for (other, m) in pairs[id]?.members ?? [:] {
+            for pending in m.pending where pending.id != key.requestId || other != role {
+                ruleAllow(id: id, role: other, request: pending, folder: folder)
+            }
+        }
+    }
+
+    public func removeWorkspaceRule(_ pairId: String, rule: String) async throws {
+        guard let id = Self.rawId(pairId), pairs[id] != nil else { throw PairHubError.notFound }
+        pairs[id]?.workspaceRules.remove(rule)
+    }
+
+    /// 覚えた種類（「このワークスペースでは許可」）に当たる確認なら、アプリが「今回だけ許可」を1回だけ送る（#130。送り直さない）。
+    /// 来た場所でもオートモードと同じ範囲に入るものだけ。送ったら true
+    @discardableResult
+    private func ruleAllow(id: String, role: MemberRole, request: ConnectionRequest, folder: String) -> Bool {
+        guard let rules = pairs[id]?.workspaceRules, !rules.isEmpty, var member = pairs[id]?.members[role],
+              member.state == .connected, let connection = member.connection,
+              case .permission(let tool, let command, let cwd, _) = request.kind,
+              let rule = PermissionTriage.workspaceRuleKey(tool: tool, command: command, cwd: cwd, allowable: request.allowable,
+                                                           folder: folder, cwdMayHaveMoved: member.cwdMayHaveMoved),
+              rules.contains(rule) else { return false }
+        let requestId = request.id, generation = member.generation
+        member.judging.remove(requestId)
+        if tool == "Bash", !PermissionTriage.keepsDirectory(command ?? "", folder: folder) { member.cwdMayHaveMoved = true }
+        pairs[id]?.members[role] = member
+        let label = tool == "Bash" || tool == "command" ? "命令" : "ファイルの書き換え"
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let ok = (try? connection.decide(requestId: requestId, generation: generation, allow: true)) != nil
+            await self?.autoAllowed(id: id, role: role, generation: generation, ok: ok, reason: "このワークスペースでは許可", label: label)
+        }
+        return true
+    }
+
+    /// 承認した予定の命令と字まで同じ命令の確認なら、アプリが「今回だけ許可」を1回だけ送る（#132。送り直さない）。
+    /// 今の予定にも残っていて、来た場所でもオートモードと同じ範囲に入るものだけ。送ったら true
+    @discardableResult
+    private func planAllow(id: String, role: MemberRole, request: ConnectionRequest, folder: String) -> Bool {
+        guard var member = pairs[id]?.members[role], member.state == .connected, let connection = member.connection,
+              member.approvedPlanGeneration == member.generation,
+              case .permission(let tool, let sent, let cwd, _) = request.kind, tool == "Bash" || tool == "command",
+              let command = sent, member.approvedPlan.contains(command),
+              member.approvedPlanRevision != nil, currentPlan(id: id, role: role).revision == member.approvedPlanRevision,
+              PermissionTriage.autoModeMayAllow(tool: tool, command: command, cwd: cwd, allowable: request.allowable,
+                                                folder: folder, cwdMayHaveMoved: member.cwdMayHaveMoved) else { return false }
+        let requestId = request.id, generation = member.generation
+        member.judging.remove(requestId)
+        if tool == "Bash", !PermissionTriage.keepsDirectory(command, folder: folder) { member.cwdMayHaveMoved = true }
+        pairs[id]?.members[role] = member
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let ok = (try? connection.decide(requestId: requestId, generation: generation, allow: true)) != nil
+            await self?.autoAllowed(id: id, role: role, generation: generation, ok: ok, reason: "まとめて承認した予定", label: "命令")
+        }
+        return true
+    }
+
+    /// オートモードの範囲（PermissionTriage.autoModeMayAllow）に入る許可の求めなら、アプリが「今回だけ許可」を1回だけ送る（送り直さない）。
+    /// 送ったら true。持ち主・AI が同じ要求に二度送らないよう、AI の待ちから外す
+    @discardableResult
+    private func autoModeAllow(id: String, role: MemberRole, request: ConnectionRequest, folder: String) -> Bool {
+        guard pairs[id]?.autoMode == true, var member = pairs[id]?.members[role], member.state == .connected,
+              let connection = member.connection,
+              case .permission(let tool, let command, let cwd, _) = request.kind,
+              PermissionTriage.autoModeMayAllow(tool: tool, command: command, cwd: cwd, allowable: request.allowable,
+                                                folder: folder, cwdMayHaveMoved: member.cwdMayHaveMoved) else { return false }
+        let requestId = request.id, generation = member.generation
+        member.judging.remove(requestId)
+        // 持ち主の許可と同じく、読むだけと言い切れない Bash のあとは、場所が変わったかもしれないとみなす
+        if tool == "Bash", !PermissionTriage.keepsDirectory(command ?? "", folder: folder) { member.cwdMayHaveMoved = true }
+        pairs[id]?.members[role] = member
+        let label = tool == "Bash" || tool == "command" ? "命令" : tool == "Read" ? "ファイルの読み取り" : "ファイルの書き換え"
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let ok = (try? connection.decide(requestId: requestId, generation: generation, allow: true)) != nil
+            await self?.autoAllowed(id: id, role: role, generation: generation, ok: ok, reason: "オートモード", label: label)
+        }
+        return true
     }
 
     // MARK: - 送る・答える
@@ -1635,6 +1813,13 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
             let line = kind == .claude ? tool.name + (tool.detail.map { "(\($0))" } ?? "")
                                        : tool.name + (tool.detail.map { " " + $0 } ?? "")
             addScreen(id, role, mark: kind == .claude ? "⏺" : "•", line)
+        case .request(let request) where factory.autoDenyUnallowable && Self.isDenyOnly(request) && member.connection != nil:
+            // 拒否しか押せない確認は、持ち主に回さずアプリが拒否する（#130）。送るのは1回だけ（送り直さない）。結果は画面の末尾に出す
+            let requestId = request.id, connection = member.connection!
+            Task.detached(priority: .userInitiated) { [weak self] in
+                let ok = (try? connection.deny(requestId: requestId, generation: generation, reason: DirectSource.autoDenyReason)) != nil
+                await self?.autoDenied(id: id, role: role, generation: generation, ok: ok)
+            }
         case .request(let request):
             // 読むだけと分かる許可の求めは、持ち主に回さずアプリが許可する（PermissionTriage）。
             // 許可を送るのは1回だけ（失敗しても送り直さない。届いたか分からないため）。結果は画面の末尾に出す
@@ -1652,6 +1837,16 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
             } else {
                 member.pending.append(request)
                 member.pendingDates[request.id] = Date()
+                // オートモードの範囲なら、持ち主に回さずアプリが許可する（#130）。答えが届くまでは待ちの一覧に残る
+                if let folder = pairs[id]?.stored.folder {
+                    pairs[id]?.members[role] = member
+                    if autoModeAllow(id: id, role: role, request: request, folder: folder)
+                        || ruleAllow(id: id, role: role, request: request, folder: folder)
+                        || planAllow(id: id, role: role, request: request, folder: folder) {
+                        member = pairs[id]?.members[role] ?? member
+                        break
+                    }
+                }
                 // 持ち主に回したものは、AI に説明してもらう。許可してよい範囲のものは、AI が許可を送ることもある
                 if let judge = factory.judge, case .permission(let tool, let command, let cwd, let detail) = request.kind,
                    let folder = pairs[id]?.stored.folder {
@@ -1703,6 +1898,22 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         }
         pairs[id]?.members[role] = member
         if becameIdle { noticeIdle(id: id, role: role) }
+    }
+
+    /// アプリが拒否するときに相手に返す、決まった理由（#130）
+    public static let autoDenyReason = "Agent Dashboard ではこの確認の中身を画面に出して確かめられない形なので、アプリが自動で拒否しました。"
+        + "作業フォルダの中でできる、別の形で進めてください。"
+
+    /// 拒否しか押せない「実行してよいか」か
+    static func isDenyOnly(_ request: ConnectionRequest) -> Bool {
+        if case .permission = request.kind { return !request.allowable }
+        return false
+    }
+
+    /// アプリが拒否した結果を、画面の末尾に1行で出す。開き直したあと（世代ちがい）は出さない
+    private func autoDenied(id: String, role: MemberRole, generation: Int, ok: Bool) {
+        guard pairs[id]?.members[role]?.generation == generation else { return }
+        _ = addScreen(id, role, mark: "✗", ok ? "許可できない形の確認を自動で拒否しました" : "許可できない形の確認の自動の拒否を送れませんでした")
     }
 
     /// アプリが許可した結果を、画面の末尾に1行で出す。開き直したあと（世代ちがい）は出さない

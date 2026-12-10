@@ -5,17 +5,20 @@ struct DirectRequestView: View {
     let request: PendingRequest
     let answer: (RequestKey, [String: [String]]) async throws -> Void
     let decide: (RequestKey, Bool) async throws -> Void
+    /// 「このワークスペースでは許可」（#130）
+    let allowInWorkspace: (RequestKey) async throws -> Void
 
     let close: () -> Void
 
     var body: some View {
-        Contents(request: request, answer: answer, decide: decide, close: close).id(request.key)
+        Contents(request: request, answer: answer, decide: decide, allowInWorkspace: allowInWorkspace, close: close).id(request.key)
     }
 
     private struct Contents: View {
         let request: PendingRequest
         let answer: (RequestKey, [String: [String]]) async throws -> Void
         let decide: (RequestKey, Bool) async throws -> Void
+        let allowInWorkspace: (RequestKey) async throws -> Void
         let close: () -> Void
         @State private var selections: [String: [String]] = [:]
         @State private var other: [String: String] = [:]
@@ -43,6 +46,11 @@ struct DirectRequestView: View {
                     HStack {
                         Button("拒否") { run { try await decide(request.key, false) } }
                         Button("今回だけ許可") { run { try await decide(request.key, true) } }.disabled(!allowable)
+                        // 同じ種類を、このワークスペースでは次から許可する（注意・作業フォルダの外のものには出さない）
+                        if let rule = request.workspaceRule {
+                            Button("このワークスペースでは許可") { run { try await allowInWorkspace(request.key) } }
+                                .help("今回を許可し、このワークスペースでは次から「\(rule)」の確認をアプリが許可します（アプリを開き直すと忘れます。見出しの「許可した種類」から外せます）")
+                        }
                     }
                 case .question(let questions):
                     ForEach(questions, id: \.id) { q in

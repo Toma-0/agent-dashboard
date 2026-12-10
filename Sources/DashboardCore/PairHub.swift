@@ -87,6 +87,8 @@ public struct PendingRequest: Identifiable, Equatable, Sendable {
     public internal(set) var triage: PermissionTriage.Verdict? = nil
     /// 直接のワークスペースの許可の求めだけ。AI の説明（PermissionJudge）。AI の文なので「開く」の中だけに出す
     public internal(set) var advice: PermissionAdvice? = nil
+    /// 直接のワークスペースの許可の求めだけ。「このワークスペースでは許可」で覚える種類（#130）。nil ならボタンを出さない
+    public internal(set) var workspaceRule: String? = nil
 }
 
 public enum MemberConnection: Equatable, Sendable {
@@ -112,6 +114,24 @@ public struct MemberState: Equatable, Sendable {
     public let pending: [PendingRequest]
     /// 直接の組だけ。担当の役の画面に出す名前（例: PdM）。担当なし・役の型が無い・まだ開いていないときは nil
     public var duty: String? = nil
+    /// 直接の組だけ。AI が plan.sh で見せた、これから動かす予定の命令（#132）。書いた順
+    public var plan: [PlanItem] = []
+}
+
+/// 予定の命令の1件（#132）
+public struct PlanItem: Equatable, Sendable, Hashable {
+    /// AI が書いたままの命令（画面には確かめる画面の中だけに出す）
+    public let command: String
+    /// 先に承認してよい形か（PermissionTriage.planMayApprove）。false はその時に聞く
+    public let approvable: Bool
+    /// 今のつなぎで承認済みか
+    public let approved: Bool
+
+    public init(command: String, approvable: Bool, approved: Bool) {
+        self.command = command
+        self.approvable = approvable
+        self.approved = approved
+    }
 }
 
 public struct PairCapabilities: OptionSet, Sendable, Hashable {
@@ -132,6 +152,26 @@ public struct PairState: Identifiable, Equatable, Sendable {
     public let baseCommit: String?
     public let members: [MemberState]
     public let capabilities: PairCapabilities
+    /// オートモード（直接の組だけ。#130）。オンのあいだ、注意と作業フォルダの外のもの以外の許可の求めをアプリが許可する
+    public var autoMode: Bool = false
+    /// 「このワークスペースでは許可」で覚えた種類（直接の組だけ。#130）。名前の順
+    public var workspaceRules: [String] = []
+}
+
+extension PairState {
+    /// ワークスペース全体の進み具合（#133）。AI が set-task.sh で書いた、メンバーごとの「済んだ数/全体」を足したもの。
+    /// AI の自己申告で、issue の状態ではない（ユーザーさんが 2026-12-10 に選んだ）。だれも書いていなければ nil
+    public var progress: TaskProgress? {
+        Self.combined(members.compactMap(\.progress))
+    }
+
+    static func combined(_ parts: [TaskProgress]) -> TaskProgress? {
+        guard !parts.isEmpty else { return nil }
+        return TaskProgress(done: parts.reduce(0) { $0 + $1.done }, total: parts.reduce(0) { $0 + $1.total })
+    }
+
+    /// 試し用（DashboardCore の外から combined を呼ぶ）
+    public static func combinedProgress(_ parts: [TaskProgress]) -> TaskProgress? { combined(parts) }
 }
 
 public struct PairSnapshot: Equatable, Sendable {
@@ -223,6 +263,16 @@ public protocol ManagedPairSource: PairSource {
     func closePair(_ pairId: String) async throws
     func removePair(_ pairId: String) async throws
     func renamePair(_ pairId: String, name: String) async throws
+    /// オートモードを切り替える（#130）。保存しない（アプリを開き直すと切れる）
+    func setAutoMode(_ pairId: String, on: Bool) async throws
+    /// 予定の命令のうち、持ち主がチェックしたものをまとめて承認する（#132）。前の承認は置き換える。
+    /// commands は今の予定にある・先に承認してよい形のものだけ（違えば断る）。空なら承認を消す。
+    /// seen は画面で見せた予定の全部（今の予定と違えば断る）。承認は、予定が書き直されると（同じ命令でも）使わない
+    func approvePlan(_ target: TargetKey, commands: [String], seen: [String]) async throws
+    /// 「このワークスペースでは許可」（#130）: 待っている要求を許可し、同じ種類をこのワークスペースで覚える。保存しない
+    func allowInWorkspace(_ key: RequestKey) async throws
+    /// 覚えた種類を外す
+    func removeWorkspaceRule(_ pairId: String, rule: String) async throws
 }
 
 public actor PairHub {
@@ -323,6 +373,28 @@ public actor PairHub {
     /// 組の名前を変える（保存も変える）
     public func renameDirectPair(_ pairId: String, name: String) async throws {
         try await managed(pairId).renamePair(pairId, name: name)
+    }
+
+    /// 予定の命令をまとめて承認する（#132）
+    public func approvePlan(_ target: TargetKey, commands: [String], seen: [String]) async throws {
+        try await managed(target.pairId).approvePlan(target, commands: commands, seen: seen)
+    }
+
+    /// 「このワークスペースでは許可」（#130）。許可と同じく、同じ鍵の2回目を断る
+    public func allowInWorkspace(_ key: RequestKey) async throws {
+        let source = try managed(key.target.pairId)
+        try reserve(key)
+        defer { inFlight.remove(key) }
+        try await source.allowInWorkspace(key)
+    }
+
+    public func removeWorkspaceRule(_ pairId: String, rule: String) async throws {
+        try await managed(pairId).removeWorkspaceRule(pairId, rule: rule)
+    }
+
+    /// オートモードを切り替える（#130）
+    public func setDirectAutoMode(_ pairId: String, on: Bool) async throws {
+        try await managed(pairId).setAutoMode(pairId, on: on)
     }
 
     // MARK: - 振り分け

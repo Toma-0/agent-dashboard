@@ -290,3 +290,36 @@ struct TaskProgressRing: View {
         }.accessibilityElement(children: .ignore).accessibilityLabel("進み具合、\(total)件中\(done)件完了")
     }
 }
+
+/// ワークスペース全体の進み具合のバー（#133）。AI が書いた「済んだ数/全体」の合計を出す。
+/// 数が増えると、のびる動きで見せる（自分の判断で前に進んだのが見えるように）
+struct WorkspaceProgressBar: View {
+    let done: Int
+    let total: Int
+    /// 一覧の行の中（細く、数だけ）か、見出し（「ゴールまで」を添える）か
+    let compact: Bool
+
+    private var fraction: CGFloat { total > 0 ? CGFloat(done) / CGFloat(total) : 0 }
+
+    var body: some View {
+        HStack(spacing: 6) {
+            if !compact {
+                Text(done == total ? "ゴール！" : "ゴールまで").font(.caption).foregroundStyle(DashboardTheme.muted)
+            }
+            GeometryReader { geometry in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(DashboardTheme.line.opacity(0.6))
+                    Capsule()
+                        .fill(LinearGradient(colors: [DashboardTheme.blue, done == total ? DashboardTheme.mint : DashboardTheme.sky],
+                                             startPoint: .leading, endPoint: .trailing))
+                        .frame(width: max(compact ? 3 : 4, geometry.size.width * fraction))
+                }
+                .animation(.spring(response: 0.5, dampingFraction: 0.7), value: done)
+            }
+            .frame(height: compact ? 4 : 6)
+            Text("\(done)/\(total)").font(.caption2.monospacedDigit()).foregroundStyle(DashboardTheme.muted)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("ワークスペースの進み具合、\(total)件中\(done)件完了")
+    }
+}
