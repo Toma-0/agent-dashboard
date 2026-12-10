@@ -1,6 +1,6 @@
 import Foundation
 
-/// 残りの作業を、このアプリのリポジトリの issue から読む（#21）。gh を使い、読むだけ。
+/// 残りの作業を、ワークスペースのフォルダの GitHub リポジトリ（git の origin）の issue から読む（#21）。gh を使い、読むだけ。
 /// gh の出力・エラーの文は、失敗の文にも記録にも入れない（トークンなどが混ざるおそれがあるため）。
 /// gh を待つので、画面の外から呼ぶ（1回の読み込みで gh を最大2回起こし、最長で約45秒）
 public enum IssueBoard {
@@ -119,6 +119,12 @@ public enum IssueBoard {
         case failed(exitCode: Int32)
         /// gh の返事が、思った形ではなかった（gh が古く、欄が無いときなど）
         case unreadable
+        /// ワークスペースを選んでいない（読むリポジトリが決まらない）
+        case noWorkspace
+        /// フォルダが git のリポジトリでない・origin が無い
+        case noRemote
+        /// origin が github.com のリポジトリではない
+        case notGitHub
 
         public var description: String {
             switch self {
@@ -127,8 +133,41 @@ public enum IssueBoard {
             case .timedOut: return "GitHub からの返事が時間内に来ませんでした"
             case .failed(let code): return "issue を読めませんでした（gh の終了コード \(code)）"
             case .unreadable: return "issue の返事の形を読めませんでした（gh が古いかもしれません）"
+            case .noWorkspace: return "ワークスペースを選ぶと、そのフォルダの GitHub リポジトリの issue を出します"
+            case .noRemote: return "このワークスペースのフォルダに、git の origin がありません（git のリポジトリでないか、origin が無い）"
+            case .notGitHub: return "このワークスペースの origin は github.com のリポジトリではないので、issue を読めません"
             }
         }
+    }
+
+    /// ワークスペースのフォルダから、読むリポジトリ（owner/name）を決める。origin の URL は画面・記録に出さない（token が入ることがある）。
+    /// git を待つので、画面の外から呼ぶ
+    public static func repository(forFolder folder: String?) throws -> String {
+        guard let folder, !folder.isEmpty else { throw Failure.noWorkspace }
+        guard let remote = Worktree.originURL(in: URL(fileURLWithPath: folder)) else { throw Failure.noRemote }
+        guard let repository = repository(fromRemote: remote) else { throw Failure.notGitHub }
+        return repository
+    }
+
+    /// origin の URL から owner/name を読む。github.com の https・ssh（scp の形も）・git の形だけ。それ以外は nil
+    public static func repository(fromRemote remote: String) -> String? {
+        let text = remote.trimmingCharacters(in: .whitespacesAndNewlines)
+        var path: Substring
+        if let range = text.range(of: #"^(https|ssh|git)://([^@/]+@)?github\.com/"#, options: [.regularExpression, .caseInsensitive]) {
+            path = text[range.upperBound...]
+        } else if let range = text.range(of: #"^([^@/:]+@)?github\.com:"#, options: [.regularExpression, .caseInsensitive]) {
+            path = text[range.upperBound...]
+        } else {
+            return nil
+        }
+        if path.hasSuffix("/") { path = path.dropLast() }
+        if path.lowercased().hasSuffix(".git") { path = path.dropLast(4) }
+        let parts = path.split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count == 2, parts.allSatisfy({ part in
+            part.range(of: #"^[A-Za-z0-9._-]+$"#, options: .regularExpression) != nil
+                && !part.hasPrefix("-") && part != "." && part != ".."
+        }) else { return nil }
+        return parts.joined(separator: "/")
     }
 
     /// 一覧を読む

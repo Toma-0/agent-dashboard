@@ -2350,7 +2350,6 @@ if let index = CommandLine.arguments.firstIndex(of: "--feedback-mock-probe"), in
 
     print("== 送り先")
     check(Feedback.repository == "Toma-0/agent-dashboard", "問題報告・要望は公開リポジトリに送る")
-    check(IssueBoard.repository == Feedback.repository, "issue の一覧も同じ公開リポジトリから読む")
 
     print("== 送る前に止める（gh を呼ばない）")
     check(run("ok", gh: nil) == .failure(.ghNotFound), "gh が無い → ghNotFound")
@@ -3238,9 +3237,33 @@ if CommandLine.arguments.contains("--issues-parse-probe") {
     do { _ = try IssueBoard.list(gh: nil); check(false, "gh が無い → ghNotFound") }
     catch let f as IssueBoard.Failure { check(f == .ghNotFound, "gh が無い → ghNotFound") }
     catch { check(false, "gh が無い → ghNotFound") }
-    for f: IssueBoard.Failure in [.ghNotFound, .notLoggedIn, .timedOut, .failed(exitCode: 1), .unreadable] {
+    for f: IssueBoard.Failure in [.ghNotFound, .notLoggedIn, .timedOut, .failed(exitCode: 1), .unreadable,
+                                  .noWorkspace, .noRemote, .notGitHub] {
         check(!f.description.isEmpty, "画面に出せる文がある: \(f.description.prefix(14))…")
     }
+
+    print("== ワークスペースの origin から読むリポジトリ")
+    for (remote, expected) in [
+        ("https://github.com/o/r.git", "o/r"), ("https://github.com/o/r", "o/r"), ("https://github.com/o/r/", "o/r"),
+        ("https://user:token@github.com/o/r.git", "o/r"), ("git@github.com:o/r.git", "o/r"), ("git@GitHub.com:o/r", "o/r"),
+        ("ssh://git@github.com/o/r.git", "o/r"), ("git://github.com/o/r.git", "o/r"), (" https://github.com/Toma-0/agent-dashboard.git\n", "Toma-0/agent-dashboard"),
+    ] {
+        check(IssueBoard.repository(fromRemote: remote) == expected, "github.com の origin を読む → \(expected)")
+    }
+    for remote in ["https://gitlab.com/o/r.git", "git@example.com:o/r.git", "https://github.com.evil.example/o/r",
+                   "https://github.com/o", "https://github.com/o/r/tree/main", "https://github.com/-o/r", "https://github.com/o/..",
+                   "/Users/me/repo", "file:///Users/me/repo", ""] {
+        check(IssueBoard.repository(fromRemote: remote) == nil, "github.com のリポジトリでない origin は読まない: \(remote.prefix(30))")
+    }
+    do { _ = try IssueBoard.repository(forFolder: nil); check(false, "ワークスペースが無い → noWorkspace") }
+    catch let f as IssueBoard.Failure { check(f == .noWorkspace, "ワークスペースが無い → noWorkspace") }
+    catch { check(false, "ワークスペースが無い → noWorkspace") }
+    let plainFolder = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("issues-no-git-\(UUID().uuidString.prefix(8))")
+    try? FileManager.default.createDirectory(at: plainFolder, withIntermediateDirectories: true)
+    do { _ = try IssueBoard.repository(forFolder: plainFolder.path); check(false, "git でないフォルダ → noRemote") }
+    catch let f as IssueBoard.Failure { check(f == .noRemote, "git でないフォルダ → noRemote") }
+    catch { check(false, "git でないフォルダ → noRemote") }
+    try? FileManager.default.removeItem(at: plainFolder)
     print(probeFailures.isEmpty ? "合格" : "不合格: \(probeFailures.count) 件")
     exit(probeFailures.isEmpty ? 0 : 1)
 }

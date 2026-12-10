@@ -91,6 +91,15 @@ public enum Worktree {
         return path.isEmpty ? nil : URL(fileURLWithPath: path)
     }
 
+    /// フォルダのリポジトリの origin の URL（git remote get-url）。無ければ nil（画面の外で呼ぶ。git を待つ）。
+    /// URL には token が入ることがあるので、画面・記録には出さない
+    static func originURL(in folder: URL) -> String? {
+        guard gitAvailable,
+              let out = try? runGit(["-C", folder.path, "remote", "get-url", "origin"], timeout: 10) else { return nil }
+        let url = out.trimmingCharacters(in: .whitespacesAndNewlines)
+        return url.isEmpty ? nil : url
+    }
+
     /// 組の名前から、フォルダとブランチに使える短い名前を作る（英数字・-・_ 以外は - にする。空なら pair）
     static func slug(_ name: String) -> String {
         let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_"))

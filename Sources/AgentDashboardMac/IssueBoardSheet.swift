@@ -1,10 +1,14 @@
 import DashboardCore
 import SwiftUI
 
-/// 残りの作業（このアプリのリポジトリの、開いている issue）を、親 → 子の形で出す（#22）。読むだけ。
+/// 残りの作業（選んでいるワークスペースのフォルダの GitHub リポジトリの、開いている issue）を、親 → 子の形で出す（#22）。読むだけ。
 /// 読み込みは IssueBoard（#21）。gh を待つので、画面の外で読む
 struct IssueBoardSheet: View {
+    /// 開いたときに選んでいたワークスペース（無ければ nil）
+    let workspaceName: String?
+    let folder: String?
     @Environment(\.dismiss) private var dismiss
+    @State private var repository: String?
     @State private var board: IssueBoard.Board?
     @State private var error: String?
     @State private var loading = false
@@ -19,7 +23,7 @@ struct IssueBoardSheet: View {
                     .buttonStyle(DashboardButtonStyle(primary: false))
                     .disabled(loading)
             }
-            Text(verbatim: "GitHub · " + IssueBoard.repository + " · 開いている issue（古い順）")
+            Text(verbatim: (workspaceName.map { $0 + " · " } ?? "") + "GitHub · " + (repository ?? "—") + " · 開いている issue（古い順）")
                 .font(.caption)
                 .foregroundStyle(DashboardTheme.muted)
             if let error { Text(verbatim: error).foregroundStyle(DashboardTheme.warning) }
@@ -29,7 +33,7 @@ struct IssueBoardSheet: View {
                         .font(.caption)
                         .foregroundStyle(DashboardTheme.warning)
                 }
-                let rows = IssueBoardRows.make(board)
+                let rows = IssueBoardRows.make(board, repository: repository ?? "")
                 if rows.isEmpty && !loading {
                     Text("開いている issue はありません。").foregroundStyle(DashboardTheme.muted)
                 }
@@ -63,7 +67,11 @@ struct IssueBoardSheet: View {
         loading = true
         defer { loading = false }
         do {
-            board = try await Task.detached(priority: .userInitiated) { try IssueBoard.list(state: .open) }.value
+            let folder = folder
+            let repository = try await Task.detached(priority: .userInitiated) { try IssueBoard.repository(forFolder: folder) }.value
+            if repository != self.repository { board = nil }
+            self.repository = repository
+            board = try await Task.detached(priority: .userInitiated) { try IssueBoard.list(state: .open, repository: repository) }.value
             error = nil
         } catch let failure as IssueBoard.Failure {
             error = failure.description
@@ -94,7 +102,7 @@ struct IssueBoardRow: Identifiable, Equatable {
 enum IssueBoardRows {
     /// 頭（Board.roots）を古い順に並べ、それぞれの下に子を GitHub の並び順で入れる。
     /// 一覧に居ない子（閉じた子など）は、親の子の一覧にある形だけで出す。同じ issue は2回出さない
-    static func make(_ board: IssueBoard.Board) -> [IssueBoardRow] {
+    static func make(_ board: IssueBoard.Board, repository: String) -> [IssueBoardRow] {
         var rows: [IssueBoardRow] = []
         var seen: Set<Int> = []
 
@@ -109,7 +117,7 @@ enum IssueBoardRows {
                 started: started(issue.number, parent: parent),
                 progress: issue.subIssuesTotal > 0 ? "\(issue.subIssuesCompleted)/\(issue.subIssuesTotal)" : nil,
                 childrenTruncated: issue.subIssuesTruncated,
-                url: issue.url ?? link(issue.number)))
+                url: issue.url ?? link(issue.number, repository: repository)))
             for child in issue.subIssues {
                 if let full = board.issue(child.number) {
                     add(full, depth: depth + 1, parent: issue)
@@ -117,7 +125,7 @@ enum IssueBoardRows {
                     rows.append(IssueBoardRow(
                         number: child.number, title: child.title, depth: depth + 1, closed: child.state == .closed,
                         started: started(child.number, parent: issue), progress: nil, childrenTruncated: false,
-                        url: link(child.number)))
+                        url: link(child.number, repository: repository)))
                 }
             }
         }
@@ -128,8 +136,8 @@ enum IssueBoardRows {
         return rows
     }
 
-    static func link(_ number: Int) -> URL? {
-        URL(string: "https://github.com/\(IssueBoard.repository)/issues/\(number)")
+    static func link(_ number: Int, repository: String) -> URL? {
+        repository.isEmpty ? nil : URL(string: "https://github.com/\(repository)/issues/\(number)")
     }
 }
 

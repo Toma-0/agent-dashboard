@@ -188,7 +188,7 @@ struct DashboardView: View {
                         .frame(minWidth: 62, minHeight: 36)
                 }
                 .buttonStyle(DashboardButtonStyle(primary: false))
-                .help("このアプリのリポジトリの、開いている issue を親 → 子の形で見る")
+                .help("選んでいるワークスペースのフォルダの GitHub リポジトリ（git の origin）の、開いている issue を親 → 子の形で見る")
                 Button {
                     showingInbox = true
                 } label: {
@@ -306,7 +306,7 @@ struct DashboardView: View {
             FeedbackForm(kind: feedbackKind)
         }
         .sheet(isPresented: $showingIssues) {
-            IssueBoardSheet()
+            IssueBoardSheet(workspaceName: direct.selectedPair?.name, folder: direct.selectedPair?.folder)
         }
         .sheet(isPresented: $showingWorkBoard) {
             WorkBoardSheet()
