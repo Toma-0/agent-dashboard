@@ -74,4 +74,39 @@ func onboardingProbe() {
     }
     check(Onboarding.requiredReady([item(.required, .ok), item(.optional, .missing)]), "任意が無くても、必須がそろえばよい")
     check(!Onboarding.requiredReady([item(.required, .ok), item(.required, .notLoggedIn)]), "必須が1つでも欠ければ、まだ")
+
+    print("== Claude Code・Codex CLI はどちらか1つ")
+    check(Onboarding.requiredReady([item(.required, .ok), item(.oneOfAgents, .ok), item(.oneOfAgents, .missing)]),
+          "Claude・Codex の片方だけ ok でも、そろった")
+    check(Onboarding.requiredReady([item(.required, .ok), item(.oneOfAgents, .notLoggedIn), item(.oneOfAgents, .ok)]),
+          "片方がログインしていなくても、もう片方が ok ならそろった")
+    check(!Onboarding.requiredReady([item(.required, .ok), item(.oneOfAgents, .missing), item(.oneOfAgents, .notLoggedIn)]),
+          "どちらも ok でなければ、まだ")
+    check(!Onboarding.requiredReady([item(.required, .missing), item(.oneOfAgents, .ok), item(.oneOfAgents, .ok)]),
+          "両方 ok でも、ほかの必須が欠ければ、まだ")
+    func agent(_ id: String, _ title: String, _ state: Onboarding.State) -> Onboarding.Check {
+        Onboarding.Check(id: id, title: title, purpose: "p", need: .oneOfAgents, state: state,
+                         fix: state == .ok ? nil : "\(title) が見つかりません。", command: nil)
+    }
+    let codexOnly = Onboarding.agentChecks(claude: agent("claude", "Claude Code", .missing), codex: agent("codex", "Codex CLI", .ok))
+    check(codexOnly.map(\.id) == ["claude", "codex"] && codexOnly.allSatisfy { $0.need == .oneOfAgents }, "並びと種類はそのまま")
+    check(codexOnly[0].fix?.hasPrefix("Codex CLI だけで動かせます") == true && codexOnly[0].fix?.contains("claude -p") == true
+          && codexOnly[0].fix?.hasSuffix("Claude Code が見つかりません。") == true,
+          "Codex だけのときは、Claude の行に「Codex だけで動く・AI の許可の判断は使わない」と入れ方を出す")
+    check(codexOnly[1].fix == nil, "ok の行はそのまま")
+    let claudeOnly = Onboarding.agentChecks(claude: agent("claude", "Claude Code", .ok), codex: agent("codex", "Codex CLI", .notLoggedIn))
+    check(claudeOnly[1].fix?.hasPrefix("Claude Code だけで動かせます") == true && claudeOnly[1].fix?.contains("claude -p") == false,
+          "Claude だけのときは、Codex の行に「Claude だけで動く」と出す")
+    let neither = Onboarding.agentChecks(claude: agent("claude", "Claude Code", .missing), codex: agent("codex", "Codex CLI", .missing))
+    check(neither[0].fix == "Claude Code が見つかりません。" && neither[1].fix == "Codex CLI が見つかりません。",
+          "どちらも無いときは、文を変えない（どちらか入れる）")
+
+    print("== ワークスペースに選べる種類")
+    check(Onboarding.installedKinds(environment: [:], claude: { "/c" }, codex: { "/x" }) == [.claude, .codex], "両方見つかる")
+    check(Onboarding.installedKinds(environment: [:], claude: { nil }, codex: { "/x" }) == [.codex], "Codex だけ")
+    check(Onboarding.installedKinds(environment: [:], claude: { "/c" }, codex: { nil }) == [.claude], "Claude だけ")
+    check(Onboarding.installedKinds(environment: [:], claude: { nil }, codex: { nil }).isEmpty, "どちらも無い")
+    check(Onboarding.installedKinds(environment: ["AGENT_DASHBOARD_MOCK_CLAUDE": "/m.py", "AGENT_DASHBOARD_MOCK_CODEX": ""],
+                                    claude: { nil }, codex: { nil }) == [.claude],
+          "ふりの子が指定されていれば入っている扱い（空の指定は使わない）")
 }

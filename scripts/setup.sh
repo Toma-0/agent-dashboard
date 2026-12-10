@@ -7,7 +7,7 @@
 # 置き先は /Applications。試しのときだけ、環境変数 AGENT_DASHBOARD_APPS_DIR で差し替えられる。
 #
 # すること:
-#   1. 要るもの（macOS 14 以上・Apple シリコン・claude・codex・jq・python3、組み立てるなら swift）を確かめる。
+#   1. 要るもの（macOS 14 以上・Apple シリコン・claude と codex のどちらか1つ・jq・python3、組み立てるなら swift）を確かめる。
 #      足りなければ、何が足りないか・どう入れるかを出して、何も変えずに止める（勝手に入れない）
 #   2. scripts/agent-scripts/ の notify.sh・set-task.sh・board.sh・deliver.sh を ~/.claude/agent-dashboard/scripts/ に置く。
 #      同じ中身なら何もしない。違う中身があれば、日時付きの控え（<名前>.YYYYMMDD-HHMMSS.bak）を作ってから置く。
@@ -90,11 +90,21 @@ find_cli() {
 OS_VER="$(sw_vers -productVersion 2>/dev/null || echo 0)"
 if [[ "${OS_VER%%.*}" -lt 14 ]]; then missing "macOS 14 以上が要る（今は ${OS_VER}）。macOS を更新する"; fi
 if [[ "$(uname -m)" != "arm64" ]]; then missing "Apple シリコンの Mac が要る（今は $(uname -m)）。Intel の Mac では動かない"; fi
-if ! find_cli claude "$HOME/.local/bin/claude" /opt/homebrew/bin/claude /usr/local/bin/claude >/dev/null; then
-  missing "claude が無い。ユーザーさんに Claude Code を入れてもらう（公式の手順で）"
-fi
-if ! find_cli codex /opt/homebrew/bin/codex /usr/local/bin/codex "$HOME/.local/bin/codex" >/dev/null; then
-  missing "codex が無い。ユーザーさんに Codex CLI を入れてもらう（公式の手順で）"
+# claude と codex は、どちらか1つあればよい。両方無いときだけ止める。片方だけ無いときは、そのままにしたことに書く
+HAVE_CLAUDE=0; HAVE_CODEX=0
+find_cli claude "$HOME/.local/bin/claude" /opt/homebrew/bin/claude /usr/local/bin/claude >/dev/null && HAVE_CLAUDE=1
+find_cli codex /opt/homebrew/bin/codex /usr/local/bin/codex "$HOME/.local/bin/codex" >/dev/null && HAVE_CODEX=1
+AGENTS=""
+if [[ $HAVE_CLAUDE == 1 && $HAVE_CODEX == 1 ]]; then
+  AGENTS="claude・codex"
+elif [[ $HAVE_CLAUDE == 1 ]]; then
+  AGENTS="claude"
+  kept "codex は無い（任意）。Claude だけで動かせる。Codex の人を入れたいときは、ユーザーさんに Codex CLI を入れてもらう（公式の手順で）"
+elif [[ $HAVE_CODEX == 1 ]]; then
+  AGENTS="codex"
+  kept "claude は無い（任意）。Codex だけで動かせる。AI による許可の判断（claude -p）は使わないので、許可の求めはすべて人に回る。Claude の人を入れたいときは、ユーザーさんに Claude Code を入れてもらう（公式の手順で）"
+else
+  missing "claude も codex も無い（どちらか1つ要る）。ユーザーさんに Claude Code か Codex CLI を入れてもらう（公式の手順で）"
 fi
 if ! command -v jq >/dev/null 2>&1; then missing "jq が無い（notify.sh・board.sh・deliver.sh が使う）。ユーザーさんに入れてもらう（Homebrew があれば brew install jq）"; fi
 # /usr/bin/python3 は、コマンドラインツールが無いと「入れる画面」を出すだけのことがある。そのときは動かさない
@@ -119,7 +129,7 @@ if [[ -n "$MISSING" ]]; then
   echo "足りないものがあるので、何も変えずに止めました。"
   exit 1
 fi
-done_ "要るものを確かめた（macOS ${OS_VER}・$(uname -m)・claude・codex・jq・python3$([[ -z "$APP_ZIP" ]] && echo "・swift")）"
+done_ "要るものを確かめた（macOS ${OS_VER}・$(uname -m)・${AGENTS}・jq・python3$([[ -z "$APP_ZIP" ]] && echo "・swift")）"
 
 # ---- 2. 台本を置く
 mkdir -p "$SCRIPTS_DEST"

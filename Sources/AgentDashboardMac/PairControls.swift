@@ -3,6 +3,7 @@ import DashboardCore
 import SwiftUI
 
 /// 作るときに選ぶ、人数・種類・役の型・担当。何も選ばなければ Claude ＋ Codex の2人（今までの決まった形）
+/// （片方の CLI しか見つからない Mac では、作成の画面が、見つかった種類の2人に変える）
 struct PairPlan: Equatable {
     struct Member: Equatable {
         var kind: AgentKind
@@ -31,6 +32,8 @@ struct PairNameSheet: View {
     /// 選んだフォルダが git のリポジトリか（nil は確かめ中・未選択）
     @State private var isRepository: Bool?
     @State private var worktree = false
+    /// この Mac で見つかった種類（Onboarding.installedKinds）。nil は確かめ中。見つからない種類の人がいれば作成できない
+    @State private var installed: Set<AgentKind>?
     @State private var busy = false
     @State private var error: String?
 
@@ -84,13 +87,20 @@ struct PairNameSheet: View {
                     }
                 }
                 .keyboardShortcut(.defaultAction)
-                .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || (pair == nil && folder == nil))
+                .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || (pair == nil && folder == nil)
+                          || (pair == nil && !missingKinds.isEmpty))
             }
         }
         .disabled(busy).interactiveDismissDisabled(busy).padding(20).frame(width: 460)
         .task {
             // 型のフォルダはファイルを読むので、画面の外で読む（作るときだけ）
             guard pair == nil else { return }
+            // 子の場所を探すので、これも画面の外で。片方しか無ければ、まだ選んでいない既定の種類をそちらにする
+            let kinds = await Task.detached(priority: .userInitiated) { Onboarding.installedKinds() }.value
+            installed = kinds
+            for index in plan.members.indices where !kinds.contains(plan.members[index].kind) {
+                if let other = preferredKind(allowing: { _ in true }), other != plan.members[index].kind { chooseKind(other, at: index) }
+            }
             let loaded = await Task.detached(priority: .userInitiated) { RolePresets.load() }.value
             presets = loaded.presets
             presetProblems = loaded.problems
@@ -110,8 +120,8 @@ struct PairNameSheet: View {
                 // 役の名前（a〜e。ほかの人への送り方の宛先）
                 Text(MemberRole.allCases[index].rawValue).font(.system(.body, design: .monospaced)).frame(width: 16)
                 Picker("種類", selection: Binding(get: { member(index).kind }, set: { chooseKind($0, at: index) })) {
-                    Text("Claude").tag(AgentKind.claude)
-                    Text("Codex").tag(AgentKind.codex)
+                    Text(kindLabel(.claude)).tag(AgentKind.claude)
+                    Text(kindLabel(.codex)).tag(AgentKind.codex)
                 }
                 .labelsHidden().frame(width: 110)
                 if let preset = selectedPreset {
@@ -123,6 +133,13 @@ struct PairNameSheet: View {
                 }
             }
         }
+        if installed?.isEmpty == true {
+            Text("この Mac で Claude Code・Codex CLI のどちらも見つかりません。「準備」の画面で確かめてください。")
+                .font(.caption).foregroundStyle(DashboardTheme.pink)
+        } else if !missingKinds.isEmpty {
+            Text("見つからない種類（\(missingKinds.map(kindName).joined(separator: "・"))）の人がいるので、作成できません。種類を変えるか、「準備」の画面で確かめてください。")
+                .font(.caption).foregroundStyle(DashboardTheme.pink)
+        }
         ForEach(presetProblems, id: \.description) { problem in
             Text(problem.description).font(.caption).foregroundStyle(DashboardTheme.muted)
         }
@@ -133,12 +150,31 @@ struct PairNameSheet: View {
         plan.members.indices.contains(index) ? plan.members[index] : PairPlan.Member(kind: .claude)
     }
 
+    /// 人に選ばれているのに、この Mac で見つからない種類（確かめ中は空）
+    private var missingKinds: [AgentKind] {
+        guard let installed else { return [] }
+        return [AgentKind.claude, .codex].filter { kind in !installed.contains(kind) && plan.members.contains { $0.kind == kind } }
+    }
+
+    private func kindName(_ kind: AgentKind) -> String { kind == .claude ? "Claude" : "Codex" }
+
+    private func kindLabel(_ kind: AgentKind) -> String {
+        guard let installed, !installed.contains(kind) else { return kindName(kind) }
+        return kindName(kind) + "（見つかりません）"
+    }
+
+    /// 選ぶ種類: Claude → Codex の順に、見つかっていて（確かめ中は見つかった扱い）allows が通るもの。どれも無ければ nil
+    private func preferredKind(allowing allows: (AgentKind) -> Bool) -> AgentKind? {
+        [AgentKind.claude, .codex].first { allows($0) && (installed?.contains($0) ?? true) }
+    }
+
     private var selectedPreset: RolePreset? {
         plan.preset.flatMap { id in presets.first { $0.id == id } }
     }
 
-    /// 型を選んだら、型の役を上から1人ずつ割り当てる（5人まで。Codex だけが担える役は Codex、ほかは Claude）。
-    /// 役が1つの型では、担当なしの Codex を足して2人にする。「なし」に戻したら、種類は残して担当を外す
+    /// 型を選んだら、型の役を上から1人ずつ割り当てる（5人まで。Codex だけが担える役は Codex、ほかは Claude。
+    /// ただし見つからない種類は避ける。役が担える種類がどれも見つからなければ、今までどおりの種類にして、作成できない注意を出す）。
+    /// 役が1つの型では、担当なしの人（Codex。見つからなければ Claude）を足して2人にする。「なし」に戻したら、種類は残して担当を外す
     private func choosePreset(_ id: String?) {
         plan.preset = id
         guard let preset = presets.first(where: { $0.id == id }) else {
@@ -146,16 +182,18 @@ struct PairNameSheet: View {
             return
         }
         var members = preset.roles.prefix(RolePresets.maxMembers).map { role in
-            PairPlan.Member(kind: role.allows(.claude) ? .claude : .codex, duty: role.id)
+            PairPlan.Member(kind: preferredKind(allowing: role.allows) ?? (role.allows(.claude) ? .claude : .codex), duty: role.id)
         }
-        if members.count < 2 { members.append(PairPlan.Member(kind: .codex)) }
+        if members.count < 2 {
+            members.append(PairPlan.Member(kind: installed?.contains(.codex) == false ? (preferredKind(allowing: { _ in true }) ?? .codex) : .codex))
+        }
         plan.members = members
     }
 
-    /// 人数を変える。増やした人は担当なしの Claude、減らすときは後ろから外す
+    /// 人数を変える。増やした人は担当なしの Claude（見つからなければ Codex）、減らすときは後ろから外す
     private func resize(_ count: Int) {
         let count = min(max(count, 2), RolePresets.maxMembers)
-        while plan.members.count < count { plan.members.append(PairPlan.Member(kind: .claude)) }
+        while plan.members.count < count { plan.members.append(PairPlan.Member(kind: preferredKind(allowing: { _ in true }) ?? .claude)) }
         if plan.members.count > count { plan.members.removeLast(plan.members.count - count) }
     }
 

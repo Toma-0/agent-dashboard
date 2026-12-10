@@ -18,8 +18,8 @@ AI に任せるなら、その Mac の Claude Code などに「`SETUP-FOR-AI.md`
 | もの | 確かめ方 | 備考 |
 | --- | --- | --- |
 | macOS 14 以上・Apple シリコン | `sw_vers -productVersion`・`uname -m` が `arm64` | 組み立ては arm64 だけ。Intel の Mac では動かない（未確認） |
-| Claude Code（ログイン済み） | `claude --version` | 探す場所: `~/.local/bin/claude`・`/opt/homebrew/bin/claude`・`/usr/local/bin/claude`・PATH |
-| Codex CLI（ログイン済み） | `codex --version` | 探す場所: `/opt/homebrew/bin/codex`・`/usr/local/bin/codex`・`~/.local/bin/codex`・PATH |
+| Claude Code（ログイン済み） | `claude --version` | 探す場所: `~/.local/bin/claude`・`/opt/homebrew/bin/claude`・`/usr/local/bin/claude`・PATH。Codex CLI とどちらか1つあればよい。無いと Claude の人は選べず、AI による許可の判断（`claude -p`）も使わない（許可の求めはすべて人に回る） |
+| Codex CLI（ログイン済み） | `codex --version` | 探す場所: `/opt/homebrew/bin/codex`・`/usr/local/bin/codex`・`~/.local/bin/codex`・PATH。Claude Code とどちらか1つあればよい。無いと Codex の人は選べない |
 | jq | `jq --version` | 取り次ぎ（`notify.sh`）が使う |
 | `~/.claude/agent-dashboard/scripts/`（`notify.sh`・`set-task.sh`） | `scripts/setup.sh` が `scripts/agent-scripts/` から置く | 直接の組の取り次ぎ・作業内容の一言に使う。前の置き場所 `~/.claude/cmux/scripts/` は読まず、消しもしない |
 

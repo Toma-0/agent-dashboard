@@ -32,6 +32,9 @@ command -v claude codex jq python3
 - `python3` は、作業の一言の台本（`set-task.sh`）が使う。
   - `/usr/bin/python3` しか無いときは、先に `xcode-select -p` を見る。
   - `xcode-select -p` が失敗するなら、コマンドラインツールが無い。このときの `/usr/bin/python3` は、動かすと「入れる画面」を出すだけのことがある。動かさずに、ユーザーさんに `xcode-select --install` をしてもらう。
+- `claude`・`codex` は、どちらか1つあればよい（両方は要らない）。両方無いときだけ、どちらかを入れてもらう。
+  - `codex` だけのとき: Claude の人はワークスペースに入れられない。AI による許可の判断（`claude -p`）も使わないので、許可の求めはすべて人に回る。
+  - `claude` だけのとき: Codex の人はワークスペースに入れられない。
 - 足りないものは、ユーザーさんに入れてもらう（守ることのとおり）。
 
 ログインの確かめ（出力は捨て、終了コードだけを見る）:
@@ -43,7 +46,7 @@ codex login status >/dev/null 2>&1; echo "codex: $?"
 
 - `claude`・`codex` が PATH に無く、上の場所にだけあるときは、見つけた場所のもので動かす（例: `~/.local/bin/claude auth status`）。
 - 0 ならログイン済み。
-- 0 以外なら、ユーザーさんにターミナルで `claude`（起動してログイン）・`codex login` をしてもらい、済んだら同じ確かめをもう一度する。
+- 0 以外なら、ユーザーさんにターミナルで `claude`（起動してログイン）・`codex login` をしてもらい、済んだら同じ確かめをもう一度する。入っているほうだけでよい。
 
 ## 3. `scripts/setup.sh` を動かす
 
@@ -54,7 +57,7 @@ scripts/setup.sh --app-zip <zip の場所>   # 組み立て済みの zip を渡�
 
 すること:
 
-- 要るもの（macOS 14 以上・arm64・claude・codex・jq・python3、組み立てるなら swift）を確かめる。足りなければ、何も変えずに止める。
+- 要るもの（macOS 14 以上・arm64・claude と codex のどちらか1つ・jq・python3、組み立てるなら swift）を確かめる。足りなければ、何も変えずに止める（片方だけ無いのは止めない。「そのままにしたこと」に出す）。
 - `scripts/agent-scripts/` の `notify.sh`・`set-task.sh` を `~/.claude/agent-dashboard/scripts/` に置く。
   - 同じ中身なら何もしない。
   - 違う中身なら、`<名前>.YYYYMMDD-HHMMSS.bak` の控えを作ってから置く。
@@ -85,7 +88,7 @@ AI は画面を操作しない。次の手順をユーザーさんに伝える�
 1. `/Applications/Agent Dashboard.app` を開く。開けないときは、Finder で右クリック →「開く」。
 2. 一覧の見出し「ワークスペース」の横の「＋」（直接の組を作る）を押す。
 3. 「組の名前」を入れ、「フォルダを選ぶ」で、2人に作業させるフォルダを選ぶ。
-4. 「作成」を押す。Claude と Codex がつながれば、組の行に2人が出る。
+4. 「作成」を押す。Claude と Codex がつながれば、組の行に2人が出る（片方しか入っていない Mac では、入っている種類の2人になる）。
 
 ## 報告の形
 

@@ -26,6 +26,8 @@ public enum Onboarding {
         case required
         /// 一部の機能だけが使う
         case optional
+        /// Claude Code・Codex CLI。どちらか1つがそろえばよい（両方は要らない）
+        case oneOfAgents
     }
 
     public enum State: Sendable, Equatable {
@@ -75,13 +77,14 @@ public enum Onboarding {
     /// すべてを確かめる。並びは画面に出す順
     public static func checkAll(bundledScripts: URL? = Onboarding.bundledScripts,
                                 destination: URL = Onboarding.scriptsDestination) -> [Check] {
-        [
-            agentCheck(id: "claude", title: "Claude Code", executable: ClaudeConnection.findExecutable(),
-                       statusArgs: ["auth", "status"], loginCommand: "claude",
-                       loginFix: "ターミナルで claude を起動して、ログインしてください。"),
-            agentCheck(id: "codex", title: "Codex CLI", executable: CodexConnection.findExecutable(),
-                       statusArgs: ["login", "status"], loginCommand: "codex login",
-                       loginFix: "ターミナルで codex login をして、ログインしてください。"),
+        agentChecks(
+            claude: agentCheck(id: "claude", title: "Claude Code", executable: ClaudeConnection.findExecutable(),
+                               statusArgs: ["auth", "status"], loginCommand: "claude",
+                               loginFix: "ターミナルで claude を起動して、ログインしてください。"),
+            codex: agentCheck(id: "codex", title: "Codex CLI", executable: CodexConnection.findExecutable(),
+                              statusArgs: ["login", "status"], loginCommand: "codex login",
+                              loginFix: "ターミナルで codex login をして、ログインしてください。"))
+        + [
             jqCheck(),
             python3Check(),
             scriptsCheck(source: bundledScripts, destination: destination),
@@ -89,27 +92,61 @@ public enum Onboarding {
         ]
     }
 
-    /// 必須のものがすべて ok か
+    /// 必須のものがすべて ok で、Claude Code・Codex CLI のどちらか1つが ok か
     public static func requiredReady(_ checks: [Check]) -> Bool {
-        checks.allSatisfy { $0.need == .optional || $0.state == .ok }
+        checks.allSatisfy { $0.need != .required || $0.state == .ok } && agentsReady(checks)
+    }
+
+    /// Claude Code・Codex CLI のどちらか1つが ok か（その行が無ければ、問わない）
+    public static func agentsReady(_ checks: [Check]) -> Bool {
+        let agents = checks.filter { $0.need == .oneOfAgents }
+        return agents.isEmpty || agents.contains { $0.state == .ok }
+    }
+
+    /// 片方が ok なら、もう片方の「どうすればよいか」を、無くても動くと分かる文にする。
+    /// Claude Code が無いときは、AI の許可の判断（PermissionJudge。claude -p を使う）も動かないので、そう書く。試しから使うので public
+    public static func agentChecks(claude: Check, codex: Check) -> [Check] {
+        func note(_ check: Check, other: Check, extra: String) -> Check {
+            guard check.state != .ok, other.state == .ok else { return check }
+            let head = "\(other.title) だけで動かせます（\(check.title) の人はワークスペースに入れられません）。" + extra
+            return Check(id: check.id, title: check.title, purpose: check.purpose, need: check.need, state: check.state,
+                         fix: head + "使うときは: " + (check.fix ?? ""), command: check.command)
+        }
+        return [
+            note(claude, other: codex, extra: "AI による許可の判断（claude -p）も使わないので、許可の求めはすべて人に回ります。"),
+            note(codex, other: claude, extra: ""),
+        ]
+    }
+
+    /// ワークスペースの人に選べる種類（子の場所が見つかるもの）。ふりの子（AGENT_DASHBOARD_MOCK_CLAUDE・_CODEX）が
+    /// 指定されていれば、それも入っている扱い（DirectSource.Factory.live と同じ読み方）。ログインまでは見ない。
+    /// 場所を探すので、画面の外で呼ぶ
+    public static func installedKinds(environment: [String: String] = ProcessInfo.processInfo.environment,
+                                      claude: () -> String? = ClaudeConnection.findExecutable,
+                                      codex: () -> String? = CodexConnection.findExecutable) -> Set<AgentKind> {
+        func mock(_ key: String) -> Bool { !(environment[key] ?? "").isEmpty }
+        var kinds: Set<AgentKind> = []
+        if mock("AGENT_DASHBOARD_MOCK_CLAUDE") || claude() != nil { kinds.insert(.claude) }
+        if mock("AGENT_DASHBOARD_MOCK_CODEX") || codex() != nil { kinds.insert(.codex) }
+        return kinds
     }
 
     static func agentCheck(id: String, title: String, executable: String?, statusArgs: [String],
                            loginCommand: String, loginFix: String) -> Check {
-        let purpose = "直接のワークスペースで、アプリが子として動かす"
+        let purpose = "直接のワークスペースで、アプリが子として動かす（Claude Code・Codex CLI のどちらか1つあればよい）"
         guard let executable else {
-            return Check(id: id, title: title, purpose: purpose, need: .required, state: .missing,
+            return Check(id: id, title: title, purpose: purpose, need: .oneOfAgents, state: .missing,
                          fix: "\(title) が見つかりません。公式の手順で入れてから、もう一度確かめてください。", command: nil)
         }
         switch loginStatus(executable, statusArgs) {
         case .ok:
-            return Check(id: id, title: title, purpose: purpose, need: .required, state: .ok, fix: nil, command: nil)
+            return Check(id: id, title: title, purpose: purpose, need: .oneOfAgents, state: .ok, fix: nil, command: nil)
         case .notLoggedIn:
-            return Check(id: id, title: title, purpose: purpose, need: .required, state: .notLoggedIn,
+            return Check(id: id, title: title, purpose: purpose, need: .oneOfAgents, state: .notLoggedIn,
                          fix: "\(([id] + statusArgs).joined(separator: " ")) が「ログインしていない」と答えました。" + loginFix,
                          command: loginCommand)
         default:
-            return Check(id: id, title: title, purpose: purpose, need: .required, state: .unknown,
+            return Check(id: id, title: title, purpose: purpose, need: .oneOfAgents, state: .unknown,
                          fix: "ログインしているか確かめられませんでした。ターミナルで \(([id] + statusArgs).joined(separator: " ")) を試してください。",
                          command: nil)
         }

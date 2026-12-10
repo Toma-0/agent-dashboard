@@ -78,7 +78,7 @@ struct OnboardingSheet: View {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
                     Text(verbatim: check.title).font(.system(size: 13, weight: .semibold))
-                    Text(check.need == .required ? "必須" : "任意")
+                    Text(needLabel(check.need))
                         .font(.caption2)
                         .foregroundStyle(DashboardTheme.muted)
                         .padding(.horizontal, 5)
@@ -146,7 +146,24 @@ struct OnboardingSheet: View {
         switch check.state {
         case .ok: DashboardTheme.mint
         case .unknown: DashboardTheme.muted
-        default: check.need == .required ? DashboardTheme.warning : DashboardTheme.muted
+        default: needsAttention(check) ? DashboardTheme.warning : DashboardTheme.muted
+        }
+    }
+
+    /// 欠けていると先に進めないものか（Claude Code・Codex CLI は、片方がそろっていれば任意と同じ扱い）
+    private func needsAttention(_ check: Onboarding.Check) -> Bool {
+        switch check.need {
+        case .required: true
+        case .oneOfAgents: !Onboarding.agentsReady(checks)
+        case .optional: false
+        }
+    }
+
+    private func needLabel(_ need: Onboarding.Need) -> String {
+        switch need {
+        case .required: "必須"
+        case .optional: "任意"
+        case .oneOfAgents: "どちらか1つ必須"
         }
     }
 
