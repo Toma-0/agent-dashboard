@@ -2277,6 +2277,33 @@ if let index = CommandLine.arguments.firstIndex(of: "--codex-mock-probe"), index
         check(log.names(from: 0).filter { $0 == "status(idle)" }.count == 1, "待機中は、今の会話の idle の1回だけ")
     } catch { check(false, "other-thread-status: \(error)") }
 
+    print("== image-quota: プランの利用枠を使い切ったあとの画像の生成は、番を止めて知らせる（クレジットを使わない）")
+    check(CodexConnection.isPlanLimitReached(["primary": ["usedPercent": 100.0]])
+          && CodexConnection.isPlanLimitReached(["secondary": ["usedPercent": 120.0]])
+          && CodexConnection.isPlanLimitReached(["rateLimitReachedType": "rate_limit"])
+          && !CodexConnection.isPlanLimitReached(["primary": ["usedPercent": 99.5], "secondary": ["usedPercent": 10.0], "rateLimitReachedType": NSNull()])
+          && !CodexConnection.isPlanLimitReached([:]),
+          "使い切ったかの判定: どれかの窓が 100% 以上か、上限に達した種類がある")
+    // 期待: 出す文と、ふりの Codex が受け取った頼み（got=）
+    let stopped = [CodexConnection.imageQuotaStopText, "got=turn/interrupt"]
+    for (scene, expected, label) in [
+        ("image-quota", stopped, "使い切っていれば、止める頼みを1回だけ送り、知らせを出した"),
+        ("image-quota-later", stopped, "番の途中で使い切っても、画像の始まりで止める"),
+        ("image-quota-during", stopped, "画像が始まったあとに使い切ったと分かっても、その番を止める（#95 の P1）"),
+        ("image-quota-unknown", [CodexConnection.imageQuotaUnknownText, "got=turn/interrupt"], "利用上限が届く前は、枠が分からないので止める（#95 の P1）"),
+        ("image-quota-stale", [CodexConnection.imageQuotaStopText, "got="], "前の番から遅れて届いた画像の始まりでは、今の番を止めない（#95 の P2）"),
+        ("image-quota-stale-during", stopped, "前の番の始まりが遅れて届いても、今の番の画像の見張りは変わらず、使い切ったら今の番を止める（#95 の P2）"),
+        ("image-quota-ok", ["got="], "枠が残っているので止めない"),
+    ] {
+        do {
+            let (c, log, folder) = make(scene)
+            try c.start(folder: folder, resume: nil)
+            try c.send("go")
+            check(await log.wait(from: 0, timeout: 15, isTurnEnd) != nil, "\(scene): 答えの終わりが来た")
+            check(log.texts(from: 0) == expected, "\(scene): \(label)（\(log.texts(from: 0))）")
+        } catch { check(false, "\(scene): \(error)") }
+    }
+
     print("== instructions: 起動時の指示文（developerInstructions）を、始めるときも続きから開くときも渡す。無ければ渡さない")
     let claudeRule = DirectSource.partnerInstructions(for: .claude), codexRule = DirectSource.partnerInstructions(for: .codex)
     check(claudeRule.contains("notify.sh b \"") && claudeRule.contains("set-task.sh a \"") && claudeRule.contains("[Codex から]"),

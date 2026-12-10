@@ -75,6 +75,12 @@ public final class CodexConnection: AgentConnection, @unchecked Sendable {
     /// 今の会話が作業中（activeFlags の無い active）と確かめられたか。許可待ち・待機中・異常・知らない状態では外し、
     /// 知らせを足さない（252番 必須1・254番 必須）
     private var turnRunning = false
+    /// プランの利用枠を使い切ったか（最後に届いた利用上限から。isPlanLimitReached）。使い切ったあとの画像の生成はクレジットを使うので止める
+    private var planLimitReached = false
+    /// 利用上限が一度でも届いたか。届く前（返事待ち・失敗）は、枠が残っているか分からないので、画像の生成を止める（#95 の P1）
+    private var planLimitKnown = false
+    /// 生成中の画像の番（始まりを通した画像だけ）。途中で枠を使い切ったと分かったら、この番を止める（#95 の P1）
+    private var imageTurn: String?
 
     /// sandbox: "read-only" / "workspace-write"。approvalPolicy: "untrusted" / "on-request" / "never"（160番）
     /// developerInstructions: 会話を始める・続きから開くときに渡す指示文（直接の組の相方への送り方など）
@@ -251,6 +257,22 @@ public final class CodexConnection: AgentConnection, @unchecked Sendable {
             try respond(requestId: requestId, rawId: entry.rawId,
                         ["error": ["code": -32000, "message": "ユーザーが拒否しました"]])
         }
+    }
+
+    /// 指定した番がまだ今の番のときだけ止める（遅れて動いても、あとの別の番を止めない。#95 の P2）。列の外から呼ぶ
+    private func interrupt(turn: String) throws {
+        let threadId: String = try proc.queue.sync {
+            guard proc.accepting, let id = self.threadId, self.currentTurnId == turn else { throw ConnectionError.notRunning }
+            return id
+        }
+        _ = try request("turn/interrupt", ["threadId": threadId, "turnId": turn]) { _ in }
+    }
+
+    /// 画像の生成を止めて知らせる（列の中から呼ぶ）。止める呼び出しは列の中で返事を待つので、列の外から送る
+    private func stopImage(turn: String?, text: String) {
+        continuation.yield(.message(ConnectionMessage(role: .assistant, text: text, date: nil)))
+        guard let turn else { return }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in try? self?.interrupt(turn: turn) }
     }
 
     /// 作業を止める（turn/interrupt。仕様で確かめた形。まだ試していない）
@@ -454,6 +476,19 @@ public final class CodexConnection: AgentConnection, @unchecked Sendable {
             guard isCurrentThread(params) else { break }
             currentTurnId = (params["turn"] as? [String: Any])?["id"] as? String
         case "item/started":
+            // 利用枠を使い切ったあとの画像の生成は、クレジットを使う（ふつうの3〜5倍の速さで枠を使う）。ユーザーさんの決まり「枠の中で止める」に
+            // 従い、その画像の番を止めて知らせる。枠が分からないあいだ（利用上限がまだ届いていない）も止める（#95 の P1）。
+            // 止めるのは通知にある番（無ければ今の番）。前の番から遅れて届いた通知では、今の番を止めない（#95 の P2）
+            if isCurrentThread(params), (params["item"] as? [String: Any])?["type"] as? String == "imageGeneration" {
+                let turn = params["turnId"] as? String ?? currentTurnId
+                if planLimitReached || !planLimitKnown {
+                    stopImage(turn: turn == currentTurnId ? turn : nil,
+                              text: planLimitReached ? Self.imageQuotaStopText : Self.imageQuotaUnknownText)
+                    break
+                }
+                // 前の番から遅れて届いた始まりでは、今の番の見張りを変えない（#95 の P2）
+                if turn == currentTurnId { imageTurn = turn }
+            }
             // 道具を使い始めた（画面の末尾に出す。今の会話のものだけ。284番）
             guard isCurrentThread(params), let tool = Self.tool(params["item"] as? [String: Any] ?? [:]) else { break }
             continuation.yield(.tool(tool))
@@ -464,6 +499,8 @@ public final class CodexConnection: AgentConnection, @unchecked Sendable {
                 let date = (params["completedAtMs"] as? Double).map { Date(timeIntervalSince1970: $0 / 1000) }
                 continuation.yield(.message(ConnectionMessage(role: .assistant, text: text, date: date)))
             } else if item["type"] as? String == "imageGeneration", isCurrentThread(params) {
+                // 見張っている番の画像が終わったときだけ外す（前の番の終わりで、今の番の見張りを外さない。#95 の P2）
+                if let turn = params["turnId"] as? String ?? currentTurnId, turn == imageTurn { imageTurn = nil }
                 // 画像の生成（195番。本物では savedPath に png が保存され、result に同じ中身の base64 が入っていた）。
                 // 相方に渡すこともあるので、今の会話のものだけ出す。時刻は通知の引数にある（200番 必須1・2）
                 let date = (params["completedAtMs"] as? Double).map { Date(timeIntervalSince1970: $0 / 1000) }
@@ -483,6 +520,7 @@ public final class CodexConnection: AgentConnection, @unchecked Sendable {
             guard isCurrentThread(params) else { break }
             let turn = params["turn"] as? [String: Any] ?? [:]
             if currentTurnId == nil || turn["id"] as? String == currentTurnId { currentTurnId = nil }
+            if imageTurn == nil || turn["id"] as? String == imageTurn { imageTurn = nil }
             continuation.yield(.turnFinished(isError: turn["status"] as? String == "failed"))
         case "serverRequest/resolved":
             // 答え途中なら印だけ付ける（まだ書き始めていなければ書かない。片づけは答えた側で）。それ以外は相手が取り消した
@@ -510,8 +548,30 @@ public final class CodexConnection: AgentConnection, @unchecked Sendable {
         }
     }
 
+    /// 画像の生成を止めたときに、画面に出す文
+    public static let imageQuotaStopText = "プランの利用枠を使い切っているので、画像の生成を止めました（クレジットを使わないため）。枠が戻ってから頼み直してください"
+    /// 利用上限がまだ届いていない（枠が残っているか分からない）ときに、画像の生成を止めた文
+    public static let imageQuotaUnknownText = "プランの利用枠が残っているか確かめられないので、画像の生成を止めました（クレジットを使わないため）。少し待ってから頼み直してください"
+
+    /// プランの利用枠を使い切ったか: 上限に達した種類（rateLimitReachedType）があるか、どれかの窓の usedPercent が 100 以上
+    public static func isPlanLimitReached(_ snapshot: [String: Any]) -> Bool {
+        if let reached = snapshot["rateLimitReachedType"], !(reached is NSNull) { return true }
+        return ["primary", "secondary"].contains { key in
+            ((snapshot[key] as? [String: Any])?["usedPercent"] as? Double).map { $0 >= 100 } ?? false
+        }
+    }
+
     /// 利用上限。5h・7d は返ってくる順ではなく、窓の長さ（分）で見分ける（160番）
     private func yieldRateLimits(_ snapshot: [String: Any]?) {
+        if let snapshot {
+            planLimitKnown = true
+            planLimitReached = Self.isPlanLimitReached(snapshot)
+            // 画像の途中で使い切ったと分かったら、その画像の番を止める（#95 の P1）
+            if planLimitReached, let turn = imageTurn {
+                imageTurn = nil
+                stopImage(turn: turn == currentTurnId ? turn : nil, text: Self.imageQuotaStopText)
+            }
+        }
         for key in ["primary", "secondary"] {
             guard let w = snapshot?[key] as? [String: Any], let used = w["usedPercent"] as? Double else { continue }
             let minutes = w["windowDurationMins"] as? Int

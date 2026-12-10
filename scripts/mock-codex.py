@@ -35,7 +35,7 @@ def turn_done(st="completed"): note("turn/completed", {"threadId": "T1", "turn":
 SANDBOX = {"read-only": {"type": "readOnly", "networkAccess": False},
            "workspace-write": {"type": "workspaceWrite", "writableRoots": [], "networkAccess": False, "excludeTmpdirEnvVar": False, "excludeSlashTmp": False}}
 
-def handshake(rate_limits=True):
+def handshake(rate_limits=True, limits=None):
     """initialize → initialized → thread/start か thread/resume（頼まれた保護をそのまま返す。場面によって変える） → account/rateLimits/read"""
     m = read(); reply(m, {"userAgent": "mock-codex/0.0", "codexHome": "/tmp", "platformFamily": "unix", "platformOs": "macos"})
     m = read()  # initialized
@@ -59,7 +59,7 @@ def handshake(rate_limits=True):
     reply(m, r)
     m = read()  # account/rateLimits/read
     if rate_limits:
-        reply(m, {"rateLimits": {"primary": {"usedPercent": 12, "windowDurationMins": 300}, "secondary": {"usedPercent": 34, "windowDurationMins": 10080}}})
+        reply(m, {"rateLimits": limits or {"primary": {"usedPercent": 12, "windowDurationMins": 300}, "secondary": {"usedPercent": 34, "windowDurationMins": 10080}}})
 
 def turn_start(m=None, timeout=30):
     m = m or read(timeout)
@@ -94,6 +94,31 @@ if sc in ("basic", "resume"):
     m = turn_start()
     note("thread/tokenUsage/updated", {"threadId": "T1", "turnId": "U1", "tokenUsage": {"last": {"totalTokens": 50}, "modelContextWindow": 200}})
     message("pong"); turn_done(); status("idle")
+    read(30)
+elif sc in ("image-quota", "image-quota-ok", "image-quota-later", "image-quota-during", "image-quota-unknown", "image-quota-stale", "image-quota-stale-during"):
+    # 利用枠を使い切ったあとの画像の生成（本物の 0.153.3 の形: credits・rateLimitReachedType がある）。
+    # image-quota は始めから 100%、image-quota-later は番の途中の rateLimits/updated で 100% になる。止める頼み（turn/interrupt）が来たら答える
+    # image-quota-during は画像が始まったあとに 100% になる。image-quota-unknown は利用上限に答えない（枠が分からない）。
+    # image-quota-stale は 100% のときに、前の番（U0）の画像の始まりが遅れて届く（今の番 U1 は止めない）。
+    # image-quota-stale-during は今の番の画像が始まったあと、前の番の始まりが遅れて届き、そのあと 100% になる（今の番を止める）
+    def limits(used):
+        return {"limitId": "codex", "primary": {"usedPercent": used, "windowDurationMins": 300},
+                "secondary": {"usedPercent": 34, "windowDurationMins": 10080},
+                "credits": {"hasCredits": True, "unlimited": False, "balance": "10"}, "planType": "plus", "rateLimitReachedType": None}
+    handshake(rate_limits=sc != "image-quota-unknown", limits=limits(100 if sc in ("image-quota", "image-quota-stale") else 50))
+    turn_start()
+    if sc == "image-quota-later":
+        note("account/rateLimits/updated", {"rateLimits": limits(100)})
+    note("item/started", {"threadId": "T1", "turnId": "U0" if sc == "image-quota-stale" else "U1",
+                          "item": {"type": "imageGeneration", "id": "g", "status": "inProgress"}})
+    if sc == "image-quota-stale-during":
+        note("item/started", {"threadId": "T1", "turnId": "U0", "item": {"type": "imageGeneration", "id": "g0", "status": "inProgress"}})
+    if sc in ("image-quota-during", "image-quota-stale-during"):
+        note("account/rateLimits/updated", {"rateLimits": limits(100)})
+    got = collect_until_quiet(3)
+    for g in got:
+        if g.get("method") == "turn/interrupt": reply(g, {})
+    report([g.get("method", "?") for g in got])
     read(30)
 elif sc in ("approval", "approval-extra", "filechange"):
     handshake(); turn_start()
