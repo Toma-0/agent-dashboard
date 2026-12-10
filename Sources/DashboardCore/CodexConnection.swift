@@ -81,6 +81,9 @@ public final class CodexConnection: AgentConnection, @unchecked Sendable {
     private var planLimitKnown = false
     /// 生成中の画像の番（始まりを通した画像だけ）。途中で枠を使い切ったと分かったら、この番を止める（#95 の P1）
     private var imageTurn: String?
+    /// 始まったファイル変更の項目（今の会話のもの。項目 ID → 番の ID・変更の一覧）。ファイル変更の確認には中身が入っていないので、
+    /// 同じ項目 ID の始まりの知らせ（確認より先に届く）から、変える場所と差分を出す（#121）。項目の終わり・番の終わりで捨てる
+    private var startedFileChanges: [String: (turnId: String?, changes: Any?)] = [:]
 
     /// sandbox: "read-only" / "workspace-write"。approvalPolicy: "untrusted" / "on-request" / "never"（160番）
     /// developerInstructions: 会話を始める・続きから開くときに渡す指示文（直接の組の相方への送り方など）
@@ -489,11 +492,19 @@ public final class CodexConnection: AgentConnection, @unchecked Sendable {
                 // 前の番から遅れて届いた始まりでは、今の番の見張りを変えない（#95 の P2）
                 if turn == currentTurnId { imageTurn = turn }
             }
+            // ファイル変更の中身を覚えておく（同じ項目 ID の確認で、変える場所・差分を出すため。#121）
+            if isCurrentThread(params), let item = params["item"] as? [String: Any], item["type"] as? String == "fileChange",
+               let itemId = item["id"] as? String {
+                startedFileChanges[itemId] = (params["turnId"] as? String, item["changes"])
+            }
             // 道具を使い始めた（画面の末尾に出す。今の会話のものだけ。284番）
             guard isCurrentThread(params), let tool = Self.tool(params["item"] as? [String: Any] ?? [:]) else { break }
             continuation.yield(.tool(tool))
         case "item/completed":
             let item = params["item"] as? [String: Any] ?? [:]
+            if item["type"] as? String == "fileChange", isCurrentThread(params), let itemId = item["id"] as? String {
+                startedFileChanges[itemId] = nil
+            }
             // 発言も今の会話のものだけ出す（別の会話の発言が画面と履歴に入らないように。302番 必須1）
             if item["type"] as? String == "agentMessage", isCurrentThread(params), let text = item["text"] as? String, !text.isEmpty {
                 let date = (params["completedAtMs"] as? Double).map { Date(timeIntervalSince1970: $0 / 1000) }
@@ -520,6 +531,7 @@ public final class CodexConnection: AgentConnection, @unchecked Sendable {
             guard isCurrentThread(params) else { break }
             let turn = params["turn"] as? [String: Any] ?? [:]
             if currentTurnId == nil || turn["id"] as? String == currentTurnId { currentTurnId = nil }
+            if let ended = turn["id"] as? String { startedFileChanges = startedFileChanges.filter { $0.value.turnId != ended } }
             if imageTurn == nil || turn["id"] as? String == imageTurn { imageTurn = nil }
             continuation.yield(.turnFinished(isError: turn["status"] as? String == "failed"))
         case "serverRequest/resolved":
@@ -620,6 +632,7 @@ public final class CodexConnection: AgentConnection, @unchecked Sendable {
         let kind: ConnectionRequest.Kind
         var allowable = false
         var questions: [QuestionSpec] = []
+        var change: String?
         switch method {
         case "item/commandExecution/requestApproval":
             let command = params["command"] as? String
@@ -647,8 +660,24 @@ public final class CodexConnection: AgentConnection, @unchecked Sendable {
                 && Self.isNull(params["networkApprovalContext"])
                 && decisionsOK
         case "item/fileChange/requestApproval":
-            // 変更の中身が要求に入っていないので、拒否だけ
-            kind = .permission(tool: "fileChange", command: nil, cwd: nil, detail: params["reason"] as? String)
+            // 変更の中身は要求に入っていない。同じ項目 ID の始まりの知らせ（本物の 0.174.0 では確認より先に届く）に
+            // 変える場所と差分があるときだけ、場所を画面に出して許可できる（#121）。差分は画面に出さず、AI の説明にだけ渡す（Write と同じ）
+            // 許可できるのは、次をすべて満たすものだけ。ほかは拒否だけ
+            // - 要求の項目が決まったものだけ（知らない項目があれば、意味の分からない求めとみなす）
+            // - 書ける場所を広げる求め（grantRoot）が付いていない
+            // - 同じ項目 ID・同じ番の始まりが届いていて、変更の一覧が fileChangeSummary で読める
+            let started = (params["itemId"] as? String).flatMap { startedFileChanges[$0] }
+            let summary = started.flatMap { s in
+                (s.turnId != nil && s.turnId == (params["turnId"] as? String)) ? Self.fileChangeSummary(s.changes) : nil
+            }
+            let reason = params["reason"] as? String
+            let detailLines = [summary?.detail, reason].compactMap { $0 }
+            kind = .permission(tool: "fileChange", command: summary?.command, cwd: nil,
+                               detail: detailLines.isEmpty ? nil : detailLines.joined(separator: "\n"))
+            allowable = summary != nil
+                && Set(params.keys).isSubset(of: Self.fileChangeApprovalKeys)
+                && Self.isNull(params["grantRoot"])
+            change = summary?.change
         case "item/tool/requestUserInput":
             // 全問に、重ならない ID・文と、1つ以上の選択肢があり、秘密の入力でないときだけ質問として出す（175番 必須5）
             let raw = params["questions"] as? [[String: Any]] ?? []
@@ -677,8 +706,61 @@ public final class CodexConnection: AgentConnection, @unchecked Sendable {
             return
         }
         pending[id] = Pending(rawId: rawId, kind: kind, allowable: allowable, questions: questions)
-        continuation.yield(.request(ConnectionRequest(id: id, generation: generation, kind: kind, allowable: allowable)))
+        continuation.yield(.request(ConnectionRequest(id: id, generation: generation, kind: kind, allowable: allowable,
+                                                      change: change)))
         continuation.yield(.status(.waiting))
+    }
+
+    /// ファイル変更の確認で、届いてよい項目（本物の 0.174.0 の FileChangeRequestApprovalParams）
+    static let fileChangeApprovalKeys: Set<String> = ["threadId", "turnId", "itemId", "startedAtMs", "reason", "grantRoot"]
+
+    /// ファイル変更の一覧から、画面に出す場所（1行に1つ）・一言と、AI の説明に渡す差分を作る（#121）。
+    /// 読めない形は nil（拒否だけ）: 一覧でない・空・1つでも次に当たらない変更がある
+    /// - 項目が path・kind・diff だけ。path は空でない文字。diff は文字
+    /// - kind は add・delete・update のどれか。update の移し先（move_path）は無いか空でない文字。ほかの種類に移し先は付かない
+    /// - 場所に、改行などの制御文字・見た目を変える見えない文字（Unicode の Cf。向きの指定など）が無い
+    static func fileChangeSummary(_ value: Any?) -> (command: String, detail: String, change: String)? {
+        guard let list = value as? [Any], !list.isEmpty else { return nil }
+        var lines: [String] = []
+        var diffs: [String] = []
+        var counts: [String: Int] = [:]
+        for entry in list {
+            guard let c = entry as? [String: Any], Set(c.keys).isSubset(of: ["path", "kind", "diff"]),
+                  let path = c["path"] as? String, isShowablePath(path), let diff = c["diff"] as? String,
+                  let kind = c["kind"] as? [String: Any], let type = kind["type"] as? String else { return nil }
+            let label: String
+            switch type {
+            case "add", "delete":
+                guard Set(kind.keys) == ["type"] else { return nil }
+                label = type == "add" ? "追加" : "削除"
+                lines.append("\(label): \(path)")
+            case "update":
+                guard Set(kind.keys).isSubset(of: ["type", "move_path"]) else { return nil }
+                label = "更新"
+                if isNull(kind["move_path"]) {
+                    lines.append("\(label): \(path)")
+                } else if let to = kind["move_path"] as? String, isShowablePath(to) {
+                    lines.append("\(label): \(path) → \(to)")
+                } else {
+                    return nil
+                }
+            default:
+                return nil
+            }
+            counts[label, default: 0] += 1
+            diffs.append("[\(lines.last!)]\n" + diff)
+        }
+        let parts = ["追加", "更新", "削除"].compactMap { k in counts[k].map { "\(k) \($0)" } }
+        return (lines.joined(separator: "\n"),
+                "\(list.count) 個のファイルを書き換えます（\(parts.joined(separator: "・"))）",
+                diffs.joined(separator: "\n"))
+    }
+
+    /// 画面に1行で出せる場所か: 空でなく、制御文字（改行など）・見えない書式の文字（Unicode の Cf）を含まない
+    static func isShowablePath(_ path: String) -> Bool {
+        !path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !path.unicodeScalars.contains {
+            $0.properties.generalCategory == .control || $0.properties.generalCategory == .format
+        }
     }
 
     private static func isNull(_ value: Any?) -> Bool { value == nil || value is NSNull }

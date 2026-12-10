@@ -133,6 +133,50 @@ elif sc in ("approval", "approval-extra", "filechange"):
     note("serverRequest/resolved", {"threadId": "T1", "requestId": 900})
     report([decision(g) for g in got])
     read(30)
+elif sc == "filechange-shown":
+    # 本物の 0.174.0 の形: ファイル変更の始まり（変える場所と差分）が先に届き、そのあと同じ項目 ID の確認が来る（#121）
+    handshake(); turn_start()
+    changes = [{"path": here + "/a.swift", "kind": {"type": "update", "move_path": None}, "diff": "@@ -1 +1 @@\n-old\n+new\n"},
+               {"path": here + "/b.swift", "kind": {"type": "add"}, "diff": "let b = 1\n"},
+               {"path": here + "/c.swift", "kind": {"type": "update", "move_path": here + "/d.swift"}, "diff": ""}]
+    note("item/started", {"threadId": "T1", "turnId": "U1", "startedAtMs": 0,
+                          "item": {"type": "fileChange", "id": "p1", "changes": changes, "status": "inProgress"}})
+    emit({"id": 940, "method": "item/fileChange/requestApproval",
+          "params": {"threadId": "T1", "turnId": "U1", "itemId": "p1", "startedAtMs": 0, "reason": "r", "grantRoot": None}})
+    status("active", ["waitingOnApproval"])
+    got = collect_until_quiet(3)
+    note("serverRequest/resolved", {"threadId": "T1", "requestId": 940})
+    report([decision(g) for g in got])
+    read(30)
+elif sc == "filechange-bad":
+    # 許可できないファイル変更の確認を並べて出す（#121）
+    handshake(); turn_start()
+    def started(item_id, changes, thread="T1", turn="U1"):
+        note("item/started", {"threadId": thread, "turnId": turn, "startedAtMs": 0,
+                              "item": {"type": "fileChange", "id": item_id, "changes": changes, "status": "inProgress"}})
+    def ok(name): return [{"path": here + "/" + name, "kind": {"type": "update", "move_path": None}, "diff": "x"}]
+    def ask(rid, item_id, **over):
+        params = {"threadId": "T1", "turnId": "U1", "itemId": item_id, "startedAtMs": 0, "reason": "r"}
+        params.update(over)
+        emit({"id": rid, "method": "item/fileChange/requestApproval", "params": params})
+    started("p0", ok("a.swift")); ask(950, "p0", grantRoot=here)                       # 書ける場所を広げる求め
+    started("p1", [{"path": here + "/\u202eb.swift", "kind": {"type": "add"}, "diff": ""}]); ask(951, "p1")   # 見えない文字
+    started("p2", [{"path": here + "/c.swift", "kind": {"type": "add"}, "diff": "", "extra": 1}]); ask(952, "p2")  # 知らない項目
+    started("p3", ok("d.swift"), turn="U0"); ask(953, "p3")                             # 別の番の始まり
+    started("p4", ok("e.swift"), thread="T2"); ask(954, "p4")                           # 別の会話の始まり
+    started("p5", ok("f.swift")); ask(955, "p5", extra="x")                             # 確認に知らない項目
+    started("p6", [{"path": here + "/g.swift", "kind": {"type": "rename"}, "diff": ""}]); ask(956, "p6")  # 知らない種類
+    started("p7", ok("h.swift"))
+    note("item/completed", {"threadId": "T1", "turnId": "U1", "completedAtMs": 0,
+                            "item": {"type": "fileChange", "id": "p7", "changes": ok("h.swift"), "status": "completed"}})
+    ask(957, "p7")                                                                       # 終わった項目
+    started("p8", [{"path": here + "/i\nj.swift", "kind": {"type": "add"}, "diff": ""}]); ask(958, "p8")  # 改行の入った場所
+    started("p9", []); ask(959, "p9")                                                    # 空の一覧
+    started("pa", [{"path": here + "/k.swift", "kind": {"type": "add", "move_path": here + "/l.swift"}, "diff": ""}]); ask(960, "pa")  # 追加に移し先
+    status("active", ["waitingOnApproval"])
+    got = collect_until_quiet(3)
+    report([decision(g) for g in got])
+    read(30)
 elif sc == "approval-bad":
     # 許可できない形を並べて出す: 場所が無い・別の場所・種類の型ちがい・種類が無い・空の命令・判断の一覧が一覧でない
     handshake(); turn_start()

@@ -1830,7 +1830,7 @@ if let index = CommandLine.arguments.firstIndex(of: "--codex-mock-probe"), index
         check(log.texts(from: 0) == ["got=" + Array(repeating: "decline", count: 6).joined(separator: ",")], "相手に届いたのは decline 6回だけ（\(log.texts(from: 0))）")
     } catch { check(false, "approval-bad: \(error)") }
 
-    print("== filechange: ファイル変更の確認は、拒否だけ")
+    print("== filechange: 始まりの知らせが届いていないファイル変更の確認は、拒否だけ")
     do {
         let (c, log, folder) = make("filechange")
         try c.start(folder: folder, resume: nil)
@@ -1843,6 +1843,48 @@ if let index = CommandLine.arguments.firstIndex(of: "--codex-mock-probe"), index
             check(log.texts(from: 0) == ["got=decline"], "相手に届いたのは decline 1回だけ")
         } else { check(false, "確認が届かなかった") }
     } catch { check(false, "filechange: \(error)") }
+
+    print("== filechange-shown: 始まりの知らせに変える場所・差分があるファイル変更の確認は、場所を出して許可できる（#121）")
+    do {
+        let (c, log, folder) = make("filechange-shown")
+        try c.start(folder: folder, resume: nil)
+        try c.send("go")
+        if let r = await request(log), case .permission(let tool, let command, let cwd, let detail) = r.kind {
+            let dir = folder.resolvingSymlinksInPath().path
+            let paths = (command ?? "").split(separator: "\n").map(String.init)
+            check(tool == "fileChange" && r.allowable && cwd == nil, "許可できる形と判定")
+            check(paths.count == 3 && paths[0].hasPrefix("更新: ") && paths[0].hasSuffix("/a.swift")
+                  && paths[1].hasPrefix("追加: ") && paths[1].hasSuffix("/b.swift")
+                  && paths[2].hasPrefix("更新: ") && paths[2].contains("/c.swift → /") && paths[2].hasSuffix("/d.swift"),
+                  "変える場所が1行に1つ出る（\(paths)）")
+            check(detail == "3 個のファイルを書き換えます（追加 1・更新 2）\nr", "一言は決まった文と理由（\(detail ?? "nil")）")
+            check(r.change?.contains("+new") == true && r.change?.contains("let b = 1") == true, "差分は AI の説明に渡す中身に入る")
+            check(PermissionTriage.classify(tool: tool, command: command, cwd: cwd, allowable: r.allowable, folder: dir)
+                  == .human(reason: "ファイルを書き換えます", highRisk: false), "規則では持ち主へ")
+            check(!PermissionTriage.aiMayAllow(tool: tool, command: command, cwd: cwd, allowable: r.allowable, folder: dir),
+                  "AI には任せない")
+            try c.decide(requestId: r.id, generation: r.generation, allow: true)
+            _ = await log.wait(from: 0, timeout: 10, isTurnEnd)
+            check(log.texts(from: 0) == ["got=accept"], "相手に届いたのは accept 1回だけ（\(log.texts(from: 0))）")
+        } else { check(false, "確認が届かなかった") }
+    } catch { check(false, "filechange-shown: \(error)") }
+
+    print("== filechange-bad: 書ける場所を広げる・見えない文字・知らない項目や種類・別の番や会話・終わった項目・改行・空・追加に移し先 → 許可できない")
+    do {
+        let (c, log, folder) = make("filechange-bad")
+        try c.start(folder: folder, resume: nil)
+        try c.send("go")
+        _ = await log.wait(from: 0, timeout: 10, { _ in log.names(from: 0).filter { $0.hasPrefix("request(") }.count >= 11 })
+        let rs = log.all.compactMap { if case .request(let r) = $0 { return r } else { return nil } }
+        check(rs.count == 11 && rs.allSatisfy { !$0.allowable }, "11件すべて許可できない形と判定（\(rs.map(\.allowable))）")
+        for r in rs {
+            expectThrow("許可 \(r.id)", .notAllowable) { try c.decide(requestId: r.id, generation: r.generation, allow: true) }
+            try c.decide(requestId: r.id, generation: r.generation, allow: false)
+        }
+        _ = await log.wait(from: 0, timeout: 10, isTurnEnd)
+        check(log.texts(from: 0) == ["got=" + Array(repeating: "decline", count: 11).joined(separator: ",")],
+              "相手に届いたのは decline 11回だけ（\(log.texts(from: 0))）")
+    } catch { check(false, "filechange-bad: \(error)") }
 
     print("== question: 選択肢の質問に、質問の ID で答える")
     do {
