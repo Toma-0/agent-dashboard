@@ -1525,9 +1525,15 @@ if CommandLine.arguments.contains("--hub-mock-probe"), let index = CommandLine.a
         try "x".write(to: repo9.appendingPathComponent("README"), atomically: true, encoding: .utf8)
         git(["-C", repo9.path, "add", "README"])
         git(["-C", repo9.path, "commit", "-q", "-m", "first"])
-        // git は /var を /private/var にして返すので、比べるときはどちらも実体のパスにする
+        // git は /var を /private/var にして返すので、比べるときはどちらも実体のパス（realpath）の文字列にする。
+        // URL のまま比べると、末尾の / の有無や、resolvingSymlinksInPath が /private を外すかどうかで食い違う
+        func realPath(_ url: URL) -> String? {
+            guard let resolved = realpath(url.path, nil) else { return nil }
+            defer { free(resolved) }
+            return String(cString: resolved)
+        }
         let realRepo9 = repo9.resolvingSymlinksInPath()
-        check(Worktree.repositoryRoot(of: repo9)?.resolvingSymlinksInPath() == realRepo9, "リポジトリの一番上を読めた")
+        check(realPath(repo9) != nil && Worktree.repositoryRoot(of: repo9).flatMap(realPath) == realPath(repo9), "リポジトリの一番上を読めた")
         check(Worktree.repositoryRoot(of: folder) == nil, "リポジトリでないフォルダは nil")
         let storeURL9 = base.appendingPathComponent("store9/direct-pairs.json")
         let hub9 = PairHub(sources: [DirectSource(store: PairStore(url: storeURL9), factory: factory,
@@ -1535,12 +1541,12 @@ if CommandLine.arguments.contains("--hub-mock-probe"), let index = CommandLine.a
         let expected9 = realRepo9.deletingLastPathComponent().appendingPathComponent("repo9-worktrees/wt-clean")
         let pair9 = try await hub9.createDirectPair(name: "wt clean", folder: repo9, worktree: true)
         let folder9 = await hub9.snapshot().pairs.first { $0.id == pair9 }?.folder
-        check(folder9.map { URL(fileURLWithPath: $0).resolvingSymlinksInPath() } == expected9,
+        check(realPath(expected9) != nil && folder9.flatMap { realPath(URL(fileURLWithPath: $0)) } == realPath(expected9),
               "組はリポジトリの隣の worktree で動く（\(folder9 ?? "-")）")
         check(git(["-C", expected9.path, "rev-parse", "--abbrev-ref", "HEAD"]) == "agent/wt-clean",
               "worktree のブランチは agent/<組の名前>")
         let saved9 = (try? PairStore(url: storeURL9).load())?.first
-        check(saved9?.worktreeRepository.map { URL(fileURLWithPath: $0).resolvingSymlinksInPath() } == realRepo9,
+        check(realPath(repo9) != nil && saved9?.worktreeRepository.flatMap { realPath(URL(fileURLWithPath: $0)) } == realPath(repo9),
               "保存に元のリポジトリが入った")
         try await hub9.removeDirectPair(pair9)
         check(!FileManager.default.fileExists(atPath: expected9.path), "変更が無ければ、外すと worktree を消す")
