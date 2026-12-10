@@ -138,6 +138,8 @@ public struct MemberState: Equatable, Sendable {
     public let pending: [PendingRequest]
     /// cmux だけ。端末の末尾・sections など、今の表示を続けるため
     public let cmuxAgent: Agent?
+    /// 直接の組だけ。担当の役の画面に出す名前（例: PdM）。担当なし・役の型が無い・まだ開いていないときは nil
+    public var duty: String? = nil
 }
 
 public struct PairCapabilities: OptionSet, Sendable, Hashable {

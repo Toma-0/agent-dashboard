@@ -248,12 +248,16 @@ final class DirectModel: ObservableObject {
 }
 
 extension PairState {
-    /// 画面に出す人の名前。同じ種類が2人いるときだけ「Claude（a）」のように役の名前を添える（#27。取り次ぎの名札と同じ形）
+    /// 画面に出す人の名前。同じ種類が2人いるときだけ「Claude（a）」のように役の名前を添える（#27。取り次ぎの名札と同じ形）。
+    /// 担当があれば「Claude・PdM」のように添える
     func displayName(_ target: TargetKey) -> String {
+        let duty = target.role.flatMap { role in
+            members.first { $0.target.role == role && $0.target.agent == target.agent }?.duty
+        }.map { "・\($0)" } ?? ""
         guard let role = target.role, members.filter({ $0.target.agent == target.agent }).count > 1 else {
-            return kindName(target.agent)
+            return kindName(target.agent) + duty
         }
-        return "\(kindName(target.agent))（\(role)）"
+        return "\(kindName(target.agent))（\(role)）" + duty
     }
 
     /// 同じ種類が2人以上いるか

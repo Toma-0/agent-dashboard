@@ -101,6 +101,8 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         var closed = true
         /// 取り次げない文を failed/ に移した、などの警告（本文は入れない）。開き直すと消える
         var relayWarning: String?
+        /// 担当の役の画面に出す名前（開くときに役の型から読む。画面の名前に添えるため）
+        var dutyNames: [MemberRole: String] = [:]
         /// 開いたあと、2人がつながったら ping・pong を始める（#16）
         var pingRequested = false
         /// 待っている pong の印。nil は待っていない
@@ -353,7 +355,7 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
                 : roleProgress ?? (unique ? TaskProgress.read(taskDict, kind: m.kind) : nil)
             return MemberState(target: target, status: m.status, connection: m.state, contextPercent: m.contextPercent,
                                fiveHour: m.fiveHour, sevenDay: m.sevenDay, task: task, progress: progress, pending: pending,
-                               cmuxAgent: nil)
+                               cmuxAgent: nil, duty: runtime.dutyNames[role])
         }
         return PairState(id: pairId, name: runtime.stored.name, origin: .direct, folder: runtime.stored.folder,
                          members: members, capabilities: .manage, watchedBy: nil)
@@ -424,6 +426,12 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
                 pairs[id]?.relayWarning = "ワークスペース「\(stored.name)」: 型に無いか、その種類では担えない担当があるので、その人は担当なしで開きました"
             }
         }
+        // 画面の名前に添える担当の名前（担当なし・型に無い・その種類が担えない担当は出さない）
+        pairs[id]?.dutyNames = preset.map { preset in
+            Dictionary(uniqueKeysWithValues: members.compactMap { member in
+                RoleLaunch.definition(of: member, in: preset).map { (member.role, $0.name) }
+            })
+        } ?? [:]
         do { return try RoleLaunch.prepare(in: dir.appendingPathComponent("roles"), preset: preset, team: members) }
         catch { throw PairHubError.failed("担当の決まりを用意できませんでした") }
     }
