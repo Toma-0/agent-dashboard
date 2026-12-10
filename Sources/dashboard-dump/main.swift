@@ -1066,6 +1066,61 @@ if CommandLine.arguments.contains("--hub-mock-probe"), let index = CommandLine.a
             try await hub2.send("x", to: c2, replyTo: RequestKey(target: c2, requestId: "q9"))
         }
 
+        print("== 直接の組: 成果物（deliver.sh。役の作り替えの段階4の2）")
+        let deliveries = pairDir.appendingPathComponent("deliveries")
+        let now0 = Int(Date().timeIntervalSince1970)
+        try? FileManager.default.createDirectory(at: deliveries, withIntermediateDirectories: true)
+        let mock = folder.appendingPathComponent("mock.html")
+        try? "<p>mock</p>".write(to: mock, atomically: true, encoding: .utf8)
+        let outside = base.appendingPathComponent("outside.html")
+        try? "<p>outside</p>".write(to: outside, atomically: true, encoding: .utf8)
+        let link = folder.appendingPathComponent("link.html")
+        try? FileManager.default.createSymbolicLink(at: link, withDestinationURL: outside)
+        let text = folder.appendingPathComponent("notes.txt")
+        try? "notes".write(to: text, atomically: true, encoding: .utf8)
+        func deliver(_ name: String, _ dict: [String: String]) {
+            if let data = try? JSONSerialization.data(withJSONObject: dict) { try? data.write(to: deliveries.appendingPathComponent(name)) }
+        }
+        func deliveredFiles() async -> [(role: String?, file: PairFile, text: String)] {
+            await hub2.history(pairId: pairId).flatMap { m in m.files.map { (role: m.fromRole, file: $0, text: m.text) } }
+        }
+        let mockPath = mock.resolvingSymlinksInPath().standardizedFileURL.path
+        deliver("\(now0)-1-ok.json", ["from": "a", "path": mock.path, "note": "トップ画面"])
+        check(await until(5) { await deliveredFiles().count == 1 }, "渡した HTML が会話に1件入った")
+        let got = await deliveredFiles().first
+        check(got?.role == "a" && got?.file == PairFile(path: mockPath, kind: .html, note: "トップ画面")
+              && got?.text == "成果物: mock.html（トップ画面）", "送り主の役・場所・種類・ひとこと・文")
+        check(!FileManager.default.fileExists(atPath: deliveries.appendingPathComponent("\(now0)-1-ok.json").path), "拾った知らせは消える")
+        deliver("\(now0)-2-outside.json", ["from": "a", "path": outside.path])
+        deliver("\(now0)-3-link.json", ["from": "a", "path": link.path])
+        deliver("\(now0)-4-text.json", ["from": "b", "path": text.path])
+        deliver("\(now0)-5-who.json", ["from": "e", "path": mock.path])
+        deliver("\(now0)-6-relative.json", ["from": "a", "path": "mock.html"])
+        let deliveryFailed = deliveries.appendingPathComponent("failed")
+        check(await until(5) {
+            Set((try? FileManager.default.contentsOfDirectory(atPath: deliveryFailed.path)) ?? [])
+                == ["\(now0)-2-outside.json", "\(now0)-3-link.json", "\(now0)-4-text.json", "\(now0)-5-who.json", "\(now0)-6-relative.json"]
+        }, "フォルダの外・外を指すリンク・HTML／Swift でない・役でない送り主・相対の場所は failed/ に移った")
+        check(await deliveredFiles().count == 1, "受け取れないものは会話に入らない")
+        let warnD = await hub2.snapshot().sourceErrors[.direct]
+        check(warnD?.contains("deliveries/failed/") == true, "警告が出る")
+        func judged(_ json: String) -> String {
+            switch DirectSource.deliverable(Data(json.utf8), folder: folder.path) {
+            case .success(let found): return "ok:\(found.from):\(found.file.path):\(found.file.kind.rawValue):\(found.file.note ?? "nil")"
+            case .failure(let rejection): return "ng:" + rejection.reason
+            }
+        }
+        let swiftFile = folder.appendingPathComponent("Screen.swift")
+        try? "struct S {}".write(to: swiftFile, atomically: true, encoding: .utf8)
+        let swiftPath = swiftFile.resolvingSymlinksInPath().standardizedFileURL.path
+        check(judged(#"{"from":"a","path":"\#(mock.path)","note":"  "}"#) == "ok:a:\(mockPath):html:nil", "空のひとことは nil")
+        check(judged(#"{"from":"b","path":"\#(swiftFile.path)"}"#) == "ok:b:\(swiftPath):swift:nil", "Swift のファイルは swift")
+        check(judged(#"{"from":"a","path":"\#(outside.path)"}"#) == "ng:ワークスペースのフォルダの外のファイル", "外のファイルの理由")
+        check(judged(#"{"from":"a","path":"\#(folder.path)/../outside.html"}"#) == "ng:ワークスペースのフォルダの外のファイル", "../ で外に出るものも外")
+        check(judged(#"{"from":"a","path":"\#(folder.path)/none.html"}"#) == "ng:普通のファイルではないか、見つからない", "無いファイルの理由")
+        check(judged(#"{"from":"a","path":"\#(text.path)"}"#) == "ng:HTML・Swift のファイルではない", "HTML・Swift でないものの理由")
+        check(judged(#"{"path":"\#(mock.path)"}"#) == "ng:JSON の形が違う", "送り主が無いものは形が違う")
+
         print("== 直接の組: 取り次ぎ（190番）")
         let outbox = pairDir.appendingPathComponent("outbox")
         func outboxJSON() -> [String] {
@@ -2609,9 +2664,11 @@ if let index = CommandLine.arguments.firstIndex(of: "--relay-real-probe"), index
                                            "--allowedTools", "Bash(bash ~/.claude/cmux/scripts/notify.sh:*)",
                                            "Bash(bash ~/.claude/cmux/scripts/set-task.sh:*)",
                                            "Bash(bash ~/.claude/cmux/scripts/board.sh:*)",
+                                           "Bash(bash ~/.claude/cmux/scripts/deliver.sh:*)",
                                            "Bash(bash \(NSHomeDirectory())/.claude/cmux/scripts/notify.sh:*)",
                                            "Bash(bash \(NSHomeDirectory())/.claude/cmux/scripts/set-task.sh:*)",
-                                           "Bash(bash \(NSHomeDirectory())/.claude/cmux/scripts/board.sh:*)"], environment: env)
+                                           "Bash(bash \(NSHomeDirectory())/.claude/cmux/scripts/board.sh:*)",
+                                           "Bash(bash \(NSHomeDirectory())/.claude/cmux/scripts/deliver.sh:*)"], environment: env)
         let log = attach(c)
         var requests: [String] = []
         do {

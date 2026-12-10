@@ -9,7 +9,7 @@
 # すること:
 #   1. 要るもの（macOS 14 以上・Apple シリコン・claude・codex・jq・python3、組み立てるなら swift）を確かめる。
 #      足りなければ、何が足りないか・どう入れるかを出して、何も変えずに止める（勝手に入れない）
-#   2. scripts/agent-scripts/ の notify.sh・set-task.sh・board.sh を ~/.claude/cmux/scripts/ に置く。
+#   2. scripts/agent-scripts/ の notify.sh・set-task.sh・board.sh・deliver.sh を ~/.claude/cmux/scripts/ に置く。
 #      同じ中身なら何もしない。違う中身があれば、日時付きの控え（<名前>.YYYYMMDD-HHMMSS.bak）を作ってから置く。
 #      置き先がリンクなら、リンクもリンク先も書き換えない（中身が違えば、案内だけ出す。235番 必須2）
 #   3. アプリを組み立てて（または zip から）、置き先と同じフォルダに新しい一式を用意し、quarantine（ネットから来た印）を外してから入れ替える。
@@ -29,7 +29,7 @@ APP_NAME="Agent Dashboard.app"
 DEST_APP="$APPS_DIR/$APP_NAME"
 SCRIPTS_SRC="$KIT_DIR/scripts/agent-scripts"
 SCRIPTS_DEST="$HOME/.claude/cmux/scripts"
-SCRIPTS="notify.sh set-task.sh board.sh"
+SCRIPTS="notify.sh set-task.sh board.sh deliver.sh"
 
 usage() { echo "使い方: scripts/setup.sh [--app-zip <zip の場所>] [--replace-app]" >&2; }
 
@@ -96,7 +96,7 @@ fi
 if ! find_cli codex /opt/homebrew/bin/codex /usr/local/bin/codex "$HOME/.local/bin/codex" >/dev/null; then
   missing "codex が無い。ユーザーさんに Codex CLI を入れてもらう（公式の手順で）"
 fi
-if ! command -v jq >/dev/null 2>&1; then missing "jq が無い（notify.sh・board.sh が使う）。ユーザーさんに入れてもらう（Homebrew があれば brew install jq）"; fi
+if ! command -v jq >/dev/null 2>&1; then missing "jq が無い（notify.sh・board.sh・deliver.sh が使う）。ユーザーさんに入れてもらう（Homebrew があれば brew install jq）"; fi
 # /usr/bin/python3 は、コマンドラインツールが無いと「入れる画面」を出すだけのことがある。そのときは動かさない
 PY="$(command -v python3 2>/dev/null || true)"
 if [[ -z "$PY" ]]; then

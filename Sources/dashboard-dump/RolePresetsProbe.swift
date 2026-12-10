@@ -191,7 +191,10 @@ func rolePresetsProbe() {
         let env = [DirectSource.agentEnvironment: "a", DirectSource.teamEnvironment: "a:claude,b:codex,c:codex",
                    DirectSource.roleInstructionsEnvironment: files[.a]!.instructions.path, DirectSource.rolePluginEnvironment: plugin.path]
         let rule = DirectSource.teamInstructions(role: .a, team: [(role: .a, kind: .claude), (role: .b, kind: .codex), (role: .c, kind: .codex)])
-        check(DirectSource.launchInstructions(environment: env, kind: .claude) == rule + "\n\n" + claudeText, "起動時の決まりは、送り方の決まりのあとに担当の決まり")
+        check(DirectSource.launchInstructions(environment: env, kind: .claude) == rule + "\n\n" + claudeText + "\n\n" + DirectSource.deliverInstructions,
+              "起動時の決まりは、送り方の決まりのあとに担当の決まり、最後に成果物の渡し方")
+        check(DirectSource.deliverInstructions.contains("bash ~/.claude/cmux/scripts/deliver.sh <ファイルの場所> \"<ひとこと>\"")
+              && DirectSource.deliverInstructions.contains(".html・.htm・.swift"), "成果物の渡し方に、deliver.sh の形と渡せる種類がある")
         check(DirectSource.pluginArgs(environment: env) == ["--plugin-dir", plugin.path], "Claude には --plugin-dir でプラグインを渡す")
         var plain = env
         plain[DirectSource.roleInstructionsEnvironment] = nil

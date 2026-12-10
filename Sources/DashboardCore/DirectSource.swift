@@ -40,9 +40,11 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
                                      extraArgs: mockClaude == nil ? ["--allowedTools", "Bash(bash ~/.claude/cmux/scripts/notify.sh:*)",
                                                                      "Bash(bash ~/.claude/cmux/scripts/set-task.sh:*)",
                                                                      "Bash(bash ~/.claude/cmux/scripts/board.sh:*)",
+                                                                     "Bash(bash ~/.claude/cmux/scripts/deliver.sh:*)",
                                                                      "Bash(bash \(NSHomeDirectory())/.claude/cmux/scripts/notify.sh:*)",
                                                                      "Bash(bash \(NSHomeDirectory())/.claude/cmux/scripts/set-task.sh:*)",
                                                                      "Bash(bash \(NSHomeDirectory())/.claude/cmux/scripts/board.sh:*)",
+                                                                     "Bash(bash \(NSHomeDirectory())/.claude/cmux/scripts/deliver.sh:*)",
                                                                      "--append-system-prompt",
                                                                      DirectSource.launchInstructions(environment: childEnv, kind: .claude)]
                                                                     + DirectSource.pluginArgs(environment: childEnv)
@@ -212,8 +214,16 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         let base = partnerInstructions(environment: environment, kind: kind)
         guard let path = environment[roleInstructionsEnvironment], let data = FileManager.default.contents(atPath: path),
               let text = String(data: data, encoding: .utf8) else { return base }
-        return base + "\n\n" + text
+        return base + "\n\n" + text + "\n\n" + deliverInstructions
     }
+
+    /// 担当がある組の人にだけ渡す、成果物の渡し方（役の作り替えの段階4の2）
+    public static let deliverInstructions = """
+    成果物の渡し方:
+    - HTML のモックや SwiftUI のコードを作ったら、ワークスペースのフォルダの中に置き、`bash ~/.claude/cmux/scripts/deliver.sh <ファイルの場所> "<ひとこと>"` を実行する。アプリが「成果物」の一覧に出し、HTML は人がアプリの中で見られる。
+    - HTML は JavaScript を動かさず、外（ネット・ほかのフォルダ）からは何も読み込まずに見せる。見た目は HTML と CSS だけで作り、画像は同じフォルダの中に置いて相対の場所で読む。
+    - 渡せるのは .html・.htm・.swift だけ（1つ 5MB まで）。画像は deliver.sh を使わない（作った画像は、アプリが自分で一覧に出す）。
+    """
 
     /// Claude に足す引数: スキルのプラグイン（AGENT_DASHBOARD_ROLE_PLUGIN）があれば --plugin-dir で渡す（その起動だけに読み込む）
     public static func pluginArgs(environment: [String: String]) -> [String] {
@@ -323,6 +333,7 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
                 try? await Task.sleep(for: DirectSource.relayInterval)
                 guard let source = self else { return }
                 await source.relaySweep()
+                await source.deliverySweep()
                 await source.boardSweep()
                 await source.idleSweep()
             }
@@ -954,6 +965,96 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         pairs[id]?.messages.append(PairMessage(source: toKind, from: fromKind.map { .agent($0) } ?? .unknown,
                                                to: .agent(toKind), text: text, date: date,
                                                fromRole: fromKind == nil ? nil : item.from?.rawValue, toRole: item.to.rawValue))
+    }
+
+    // MARK: - 成果物（deliver.sh。役の作り替えの段階4の2）
+
+    /// 受け取る成果物の拡張子と種類
+    static let deliverableKinds: [String: PairFile.Kind] = ["html": .html, "htm": .html, "swift": .swift]
+    /// 受け取る成果物の大きさの上限
+    static let deliverableMaxBytes = 5 * 1024 * 1024
+    /// 見たことのある deliveries/ の1件（消せなかったものを、2回出さないため）
+    private var deliveryIgnored: Set<String> = []
+
+    /// deliveries/ の1件を読んで確かめる。だめなら理由を返す。
+    /// ファイルは、リンクをたどった先が、ワークスペースのフォルダの中の普通のファイルで、HTML か Swift で、上限より小さいものだけ
+    public static func deliverable(_ data: Data, folder: String) -> Result<(from: String, file: PairFile), DeliveryRejection> {
+        guard let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let from = dict["from"] as? String, let path = dict["path"] as? String, path.hasPrefix("/") else {
+            return .failure(.init("JSON の形が違う"))
+        }
+        let root = URL(fileURLWithPath: folder).resolvingSymlinksInPath().standardizedFileURL.path
+        let url = URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL
+        guard url.path.hasPrefix(root + "/") else { return .failure(.init("ワークスペースのフォルダの外のファイル")) }
+        guard let kind = deliverableKinds[url.pathExtension.lowercased()] else { return .failure(.init("HTML・Swift のファイルではない")) }
+        let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+        guard values?.isRegularFile == true else { return .failure(.init("普通のファイルではないか、見つからない")) }
+        guard let size = values?.fileSize, size <= deliverableMaxBytes else { return .failure(.init("大きすぎる")) }
+        let note = (dict["note"] as? String).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.flatMap { $0.isEmpty ? nil : String($0.prefix(200)) }
+        return .success((from: from, file: PairFile(path: url.path, kind: kind, note: note)))
+    }
+
+    public struct DeliveryRejection: Error, Equatable, Sendable {
+        public let reason: String
+        init(_ reason: String) { self.reason = reason }
+    }
+
+    /// 見回り1回。開いている組ごとに deliveries/ を古い順に読み、確かめた成果物を会話に足す。
+    /// だめなものは deliveries/failed/ に移して警告する（何度も試さない）
+    func deliverySweep() {
+        for id in order {
+            guard let runtime = pairs[id], !runtime.closed,
+                  let inbox = (try? workDir(id))?.appendingPathComponent("deliveries"),
+                  let urls = try? FileManager.default.contentsOfDirectory(at: inbox, includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey])
+            else { continue }
+            let pairName = runtime.stored.name
+            for url in urls.sorted(by: { $0.lastPathComponent < $1.lastPathComponent })
+            where url.pathExtension == "json" && !deliveryIgnored.contains(url.path) {
+                let name = url.lastPathComponent
+                let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+                let result: Result<(from: String, file: PairFile), DeliveryRejection>
+                if values?.isRegularFile != true {
+                    result = .failure(.init("普通のファイルではない"))
+                } else if (values?.fileSize ?? Int.max) > Self.relayMaxBytes {
+                    result = .failure(.init("大きすぎる"))
+                } else if let data = try? Data(contentsOf: url) {
+                    result = Self.deliverable(data, folder: runtime.stored.folder)
+                } else {
+                    result = .failure(.init("読めない"))
+                }
+                switch result {
+                case .success(let found):
+                    guard let role = roleNamed(found.from, in: id), let kind = pairs[id]?.members[role]?.kind else {
+                        deliveryReject(id, url, "送り主が組の役の名前でない"); continue
+                    }
+                    if (try? FileManager.default.removeItem(at: url)) == nil {
+                        deliveryIgnored.insert(url.path)
+                        pairs[id]?.relayWarning = "ワークスペース「\(pairName)」: 受け取った成果物の知らせ（\(name)）を deliveries/ から消せませんでした（もう一度は出しません）"
+                    }
+                    let fileName = URL(fileURLWithPath: found.file.path).lastPathComponent
+                    pairs[id]?.messages.append(PairMessage(source: kind, from: .agent(kind), to: .user,
+                                                           text: "成果物: \(fileName)" + (found.file.note.map { "（\($0)）" } ?? ""),
+                                                           date: Date(), files: [found.file], fromRole: role.rawValue))
+                    addScreen(id, role, mark: kind == .claude ? "⏺" : "•", "成果物を渡した: \(fileName)")
+                case .failure(let rejection):
+                    deliveryReject(id, url, rejection.reason)
+                }
+            }
+        }
+    }
+
+    /// 受け取れない成果物の知らせを deliveries/failed/ に移し、警告する。移せなければ、アプリを閉じるまで見ない
+    private func deliveryReject(_ id: String, _ url: URL, _ reason: String) {
+        let name = url.lastPathComponent
+        let pairName = pairs[id]?.stored.name ?? ""
+        let failed = url.deletingLastPathComponent().appendingPathComponent("failed")
+        try? FileManager.default.createDirectory(at: failed, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        if (try? FileManager.default.moveItem(at: url, to: failed.appendingPathComponent(name))) != nil {
+            pairs[id]?.relayWarning = "ワークスペース「\(pairName)」: 受け取れない成果物（\(name)・\(reason)）を deliveries/failed/ に移しました"
+        } else {
+            deliveryIgnored.insert(url.path)
+            pairs[id]?.relayWarning = "ワークスペース「\(pairName)」: 受け取れない成果物（\(name)・\(reason)）を deliveries/failed/ に移せませんでした。出さずに残しています"
+        }
     }
 
     // MARK: - 共有の作業表（#59・#65）

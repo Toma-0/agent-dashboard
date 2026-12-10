@@ -7,7 +7,7 @@ import Foundation
 /// - 子・ファイルを待つので、画面の外（Task.detached など）で呼ぶ
 public enum Onboarding {
     /// 子が使う台本（scripts/agent-scripts/ と同じ名前。scripts/setup.sh の SCRIPTS と合わせる）
-    public static let scriptNames = ["notify.sh", "set-task.sh", "board.sh"]
+    public static let scriptNames = ["notify.sh", "set-task.sh", "board.sh", "deliver.sh"]
     /// 台本の置き先（scripts/setup.sh の SCRIPTS_DEST と同じ）
     public static var scriptsDestination: URL {
         FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude/cmux/scripts")
@@ -117,7 +117,7 @@ public enum Onboarding {
     }
 
     static func jqCheck() -> Check {
-        let purpose = "取り次ぎの台本（notify.sh・board.sh）が使う"
+        let purpose = "取り次ぎの台本（notify.sh・board.sh・deliver.sh）が使う"
         if LineProcess.find("jq", knownPaths: jqPaths) != nil {
             return Check(id: "jq", title: "jq", purpose: purpose, need: .required, state: .ok, fix: nil, command: nil)
         }

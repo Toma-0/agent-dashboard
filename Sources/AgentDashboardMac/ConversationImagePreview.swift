@@ -38,13 +38,32 @@ struct ConversationImages: View {
     }
 }
 
-/// ワークスペースの成果物: AI が作った会話の画像を、新しい順に一覧にする（役の作り替えの段階4。だれが作ったかも出す）。
-/// 押すと、会話の画像と同じ拡大・送信の画面を開く
+/// ワークスペースの成果物: AI が作った会話の画像と、deliver.sh で渡した HTML・SwiftUI のファイルを、新しい順に一覧にする
+/// （役の作り替えの段階4。だれが作ったかも出す）。画像は、会話の画像と同じ拡大・送信の画面を開く。HTML は openFile で見る
 struct DeliverablesButton: View {
     let pair: PairState
     let messages: [PairMessage]
     let open: (PairImage) -> Void
+    let openFile: (PairFile) -> Void
     @State private var shown = false
+
+    private func makerName(_ message: PairMessage, _ kind: AgentKind) -> String? {
+        message.fromRole.flatMap { role in pair.members.first { $0.target.role == role } }
+            .map { pair.displayName($0.target) } ?? kindName(kind)
+    }
+
+    /// AI が deliver.sh で渡したファイル（同じファイルは、新しい1つだけ）
+    private var files: [(file: PairFile, maker: String?)] {
+        var seen = Set<String>()
+        var list: [(file: PairFile, maker: String?)] = []
+        for message in messages.reversed() {
+            guard case .agent(let kind) = message.from else { continue }
+            for file in message.files.reversed() where seen.insert(file.path).inserted {
+                list.append((file: file, maker: makerName(message, kind)))
+            }
+        }
+        return list
+    }
 
     /// AI の発言の画像だけ（人が送った画像・相方に渡した画像は、同じファイルを2回出さない）
     private var items: [(image: PairImage, maker: String?)] {
@@ -52,8 +71,7 @@ struct DeliverablesButton: View {
         var list: [(image: PairImage, maker: String?)] = []
         for message in messages.reversed() {
             guard case .agent(let kind) = message.from else { continue }
-            let maker = message.fromRole.flatMap { role in pair.members.first { $0.target.role == role } }
-                .map { pair.displayName($0.target) } ?? kindName(kind)
+            let maker = makerName(message, kind)
             for image in message.images.reversed() where seen.insert(image.path).inserted {
                 list.append((image: image, maker: maker))
             }
@@ -63,11 +81,21 @@ struct DeliverablesButton: View {
 
     var body: some View {
         let list = items
-        Button { shown = true } label: { Label("成果物 \(list.count)", systemImage: "photo.on.rectangle") }
-            .disabled(list.isEmpty)
-            .help("AI が作った画像を、新しい順に見る")
+        let fileList = files
+        Button { shown = true } label: { Label("成果物 \(list.count + fileList.count)", systemImage: "photo.on.rectangle") }
+            .disabled(list.isEmpty && fileList.isEmpty)
+            .help("AI が作った画像・HTML のモック・SwiftUI のファイルを、新しい順に見る")
             .popover(isPresented: $shown) {
                 ScrollView {
+                    if !fileList.isEmpty {
+                        VStack(alignment: .leading, spacing: 8) {
+                            ForEach(fileList.indices, id: \.self) { index in
+                                let item = fileList[index]
+                                DeliverableFileRow(file: item.file, maker: item.maker) { shown = false; openFile(item.file) }
+                            }
+                        }
+                        .padding([.horizontal, .top], 12)
+                    }
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 12)], alignment: .leading, spacing: 12) {
                         ForEach(list.indices, id: \.self) { index in
                             let item = list[index]

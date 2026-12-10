@@ -40,6 +40,8 @@ public struct PairMessage: Equatable, Sendable {
     public let date: Date?
     /// 画像（195番。直接の組だけ。cmux の履歴は空）
     public var images: [PairImage] = []
+    /// AI が deliver.sh で渡した成果物のファイル（役の作り替えの段階4の2。直接の組だけ）
+    public var files: [PairFile] = []
     /// 直接の組の役の名前 a・b（#27。同じ種類が2人いても見分けるため）。cmux の履歴と、送り主が分からないときは nil
     public var fromRole: String? = nil
     public var toRole: String? = nil
@@ -60,6 +62,28 @@ public struct PairImage: Equatable, Sendable {
     public init(path: String, caption: String?) {
         self.path = path
         self.caption = caption
+    }
+}
+
+/// AI が deliver.sh で渡した成果物のファイル（ワークスペースのフォルダの中にあると確かめたもの）
+public struct PairFile: Equatable, Sendable {
+    public enum Kind: String, Equatable, Sendable {
+        /// HTML のモック（アプリの中で、JavaScript なし・外への読み込みなしで見せる）
+        case html
+        /// SwiftUI のコード（一覧に出し、Finder や Xcode で開く）
+        case swift
+    }
+
+    /// 確かめたときの場所（リンクをたどった先）
+    public let path: String
+    public let kind: Kind
+    /// AI が添えたひとこと。無ければ nil
+    public let note: String?
+
+    public init(path: String, kind: Kind, note: String?) {
+        self.path = path
+        self.kind = kind
+        self.note = note
     }
 }
 

@@ -119,6 +119,8 @@ struct DashboardView: View {
     @State private var directReview: DirectSendReview?
     @State private var directSheet: DirectSheet?
     @State private var openedImage: ConversationImageSelection?
+    /// 成果物の一覧から開いた HTML のモック（役の作り替えの段階4の2）
+    @State private var openedFile: DeliverableFileSelection?
     @State private var collectionErrorHidden = false
     @State private var focusRequest = 0
     @State private var pairID: String?
@@ -307,7 +309,7 @@ struct DashboardView: View {
         }
         .tint(accent)
         .environmentObject(direct)
-        .onChange(of: direct.selectedPairID) { _, _ in openedImage = nil }
+        .onChange(of: direct.selectedPairID) { _, _ in openedImage = nil; openedFile = nil }
         .onChange(of: direct.pending.map(\.key)) { _, keys in
             dismissedDirectQuestions.formIntersection(keys)
             if let openDirectQuestion, !keys.contains(openDirectQuestion) { self.openDirectQuestion = nil }
@@ -592,9 +594,9 @@ struct DashboardView: View {
                         .lineLimit(1).truncationMode(.middle)
                 }
                 Spacer()
-                DeliverablesButton(pair: pair, messages: direct.messages) { image in
-                    openedImage = ConversationImageSelection(image: image, pairID: pair.id)
-                }
+                DeliverablesButton(pair: pair, messages: direct.messages,
+                                   open: { image in openedImage = ConversationImageSelection(image: image, pairID: pair.id) },
+                                   openFile: { file in openedFile = DeliverableFileSelection(file: file, folder: pair.folder) })
                 swapColumnsButton
                 PairManagementMenu(pair: pair) { action in manage(action, pair) }
                     .fixedSize()
@@ -645,6 +647,9 @@ struct DashboardView: View {
             .frame(minHeight: 112, maxHeight: .infinity)
             .sheet(item: $openedImage) { selection in
                 ConversationImageSheet(selection: selection, model: direct)
+            }
+            .sheet(item: $openedFile) { selection in
+                DeliverableHTMLSheet(selection: selection)
             }
             if !direct.pending.isEmpty && !direct.composing {
                 pendingBar(pair.name) {
