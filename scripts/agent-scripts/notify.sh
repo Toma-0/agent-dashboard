@@ -13,10 +13,10 @@ MSG="${2:?Usage: $0 <to_role> <message>}"
 # Agent Dashboard の直接の組（cmux の外）: アプリが渡した場所に1件1ファイルで置く。アプリが拾って相手に送り、送れたら消す。
 # 置く場所は一時フォルダの中（Codex の隔離でも書ける）。cmux の中では、ここを通らない。
 if [[ -n "${AGENT_DASHBOARD_DIR:-}" && -z "${CMUX_WORKSPACE_ID:-}" ]]; then
-  # 宛先は役の名前（a・b）。claude・codex は前の形（アプリが、その種類が1人だけの組に限って受ける）
+  # 宛先は役の名前（a〜e）。claude・codex は前の形（アプリが、その種類が1人だけの組に限って受ける）
   case "$TO" in
-    a|b|claude|codex) ;;
-    *) echo "ERROR: Agent Dashboard の直接の組では、宛先は相方の役の名前（a か b）" >&2; exit 1 ;;
+    a|b|c|d|e|claude|codex) ;;
+    *) echo "ERROR: Agent Dashboard の直接の組では、宛先は相手の役の名前（a〜e）" >&2; exit 1 ;;
   esac
   OUT="$AGENT_DASHBOARD_DIR/outbox"
   mkdir -p "$OUT"

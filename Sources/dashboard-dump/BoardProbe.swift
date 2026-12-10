@@ -123,7 +123,7 @@ func boardMockProbe(mockClaude: String, mockCodex: String) async {
     r = runBoard(["take"], env: ["CMUX_WORKSPACE_ID": "ws"])
     check(r.code == 1 && requests().isEmpty, "cmux の中 → 終了コード 1")
     r = runBoard(["take"], env: ["AGENT_DASHBOARD_AGENT": "claude"])
-    check(r.code == 1 && requests().isEmpty, "役の名前が a・b でない → 終了コード 1")
+    check(r.code == 1 && requests().isEmpty, "役の名前が a〜e でない → 終了コード 1")
     r = runBoard(["list"])
     check(r.code == 0 && r.out.contains("まだ写されていません"), "list: 写しが無いときは、そう出す")
     let listed = #"[{"number":1,"title":"T1","text":"x","state":"taken","takenBy":{"pair":"P","role":"a","pairName":"組"},"#

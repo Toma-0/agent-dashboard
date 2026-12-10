@@ -26,8 +26,8 @@ if [[ -n "${CMUX_WORKSPACE_ID:-}" || -z "${AGENT_DASHBOARD_DIR:-}" ]]; then
 fi
 FROM="${AGENT_DASHBOARD_AGENT:-}"
 case "$FROM" in
-  a|b) ;;
-  *) echo "ERROR: 自分の役の名前（AGENT_DASHBOARD_AGENT）が a・b でない" >&2; exit 1 ;;
+  a|b|c|d|e) ;;
+  *) echo "ERROR: 自分の役の名前（AGENT_DASHBOARD_AGENT）が a〜e でない" >&2; exit 1 ;;
 esac
 
 OP="${1:-}"

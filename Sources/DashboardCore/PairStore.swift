@@ -1,16 +1,14 @@
 import Foundation
 
-/// 直接のワークスペースの中の役（#26）。種類（Claude・Codex）とは別に、1人目を a、2人目を b と呼ぶ。
-/// 相方への送り方（notify.sh の宛先）・作業の一言（set-task.sh）の名前にも使う
+/// 直接のワークスペースの中の席（#26）。種類（Claude・Codex）とは別に、1人目から順に a・b・c・d・e と呼ぶ（最大 5 人。RolePresets.maxMembers）。
+/// ほかの人への送り方（notify.sh の宛先）・作業の一言（set-task.sh）の名前にも使う
 public enum MemberRole: String, CaseIterable, Sendable {
-    case a, b
-
-    public var partner: MemberRole { self == .a ? .b : .a }
+    case a, b, c, d, e
 }
 
 /// 直接のワークスペースの1人（役・種類・会話）
 public struct StoredMember: Codable, Equatable, Sendable {
-    /// a か b
+    /// a〜e
     public let role: String
     /// claude か codex
     public let kind: String
@@ -44,17 +42,18 @@ public struct StoredPair: Codable, Equatable, Sendable {
     /// アプリが作った worktree の元のリポジトリ（#67）。folder がその worktree。外すとき、変更が無ければ worktree を消す
     public var worktreeRepository: String?
 
-    /// 役 a・b の順の2人。members が無いときは、前の形の値から作る
+    /// 役 a・b・c… の順の人。members が無いときは、前の形の値から作る（a が Claude、b が Codex の2人）
     public var resolvedMembers: [StoredMember] {
         if let members { return MemberRole.allCases.compactMap { role in members.first { $0.role == role.rawValue } } }
         return [StoredMember(role: MemberRole.a.rawValue, kind: AgentKind.claude.rawValue, conversation: claudeSession, version: claudeVersion),
                 StoredMember(role: MemberRole.b.rawValue, kind: AgentKind.codex.rawValue, conversation: codexThread, version: codexVersion)]
     }
 
-    /// members が無いか、a・b が1人ずつで、種類が claude か codex
+    /// members が無いか、2〜5 人で、役が a から順に1人ずつ（a・b、a・b・c…）、種類が claude か codex
     var hasValidMembers: Bool {
         guard let members else { return true }
-        return members.count == 2 && Set(members.map(\.role)) == Set(MemberRole.allCases.map(\.rawValue))
+        let roles = MemberRole.allCases.prefix(members.count).map(\.rawValue)
+        return (2...RolePresets.maxMembers).contains(members.count) && Set(members.map(\.role)) == Set(roles)
             && members.allSatisfy { $0.kind == AgentKind.claude.rawValue || $0.kind == AgentKind.codex.rawValue }
     }
 

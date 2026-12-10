@@ -2198,6 +2198,28 @@ if let index = CommandLine.arguments.firstIndex(of: "--codex-mock-probe"), index
     let sameRule = DirectSource.partnerInstructions(role: .b, kind: .claude, partnerKind: .claude)
     check(sameRule.contains("notify.sh a \"") && sameRule.contains("set-task.sh b \"") && sameRule.contains("[Claude（a） から]"),
           "Claude＋Claude の b への決まり: 相方は a、自分は b、届く文は [Claude（a） から]")
+    // 3人の組（a〜e。最大5人）: 宛先は自分以外の役の名前、届く文は同じ種類が2人以上の人だけ役を添える
+    let teamRule = DirectSource.teamInstructions(role: .c, team: [(role: .a, kind: .claude), (role: .b, kind: .codex), (role: .c, kind: .codex)])
+    check(teamRule.contains("notify.sh <宛先の役の名前> \"") && teamRule.contains("宛先は役の名前（a・b）") && teamRule.contains("set-task.sh c \"")
+          && teamRule.contains("「[Claude から]」・「[Codex（b） から]」") && teamRule.contains("Codex（c）（役の名前 c）") && !teamRule.contains("相方"),
+          "Claude＋Codex＋Codex の c への決まり: 宛先は a・b、自分は c、届く文は [Claude から]・[Codex（b） から]")
+    // 2人の組の決まりは、2〜5人にする前（役 a・b だけのとき）と同じ文（その時の文をそのまま書いた期待値と比べる）
+    let pairRuleBefore = """
+    あなたは Agent Dashboard の「直接の組」の Claude（役の名前 a）です。相方の Codex（役の名前 b）も、同じフォルダで別に動いています。
+    この組は cmux の外で動いているので、cmux のコマンド（cmux send・get-surface.sh など）は使えません。相方とのやりとりは、cmux の組と同じ次の台本でできます。
+    - 相方に作業を託す・結果や質問を返すとき: `bash ~/.claude/cmux/scripts/notify.sh b "<文>"` を実行する。宛先は役の名前（b）。アプリが相方の入力として届ける。
+    - 相方から届く文は「[Codex から]」で始まる。
+    - 相方に送ったあと、返事を同じ番の中で待ち続けない（sleep で待つなど）。自分の番を終えれば、相方の返事は新しい入力として届く。
+    - やっている作業の一言: `bash ~/.claude/cmux/scripts/set-task.sh a "<一言>" [済んだ数/全体]`
+    - ほかのワークスペースとも分け合う作業表: `bash ~/.claude/cmux/scripts/board.sh list`（表を読む）・`board.sh add "<題>" "<中身>"`（作業を置く）・`board.sh take`（待っている作業を1つ取る）・`board.sh done <番号>`（取った作業を終える）・`board.sh release <番号>`（取った作業をやめて表に戻す）。どれも `bash ~/.claude/cmux/scripts/board.sh` の形で動かす。
+    - take のあとは、自分の番を終える。取れた作業の中身（または、待っている作業が無いこと）は「[作業表から]」で始まる文で届く。
+    - これらの台本は、ほかの命令（`; echo` や `&&` など）をつなげずに、単独で実行する。つなげると許可を求める画面が出る。終了コードは道具の結果で分かる。
+    - notify.sh・set-task.sh・board.sh は隔離のままで動く。上の権限（require_escalated など、隔離の外で動かす求め）は求めない。
+    - 「[状況]」で始まる文は、アプリからのお知らせ（例: 相方が待機中になった）。返事も notify.sh も要らない。必要なら作業の進め方に生かす。
+    """
+    check(DirectSource.teamInstructions(role: .a, team: [(role: .a, kind: .claude), (role: .b, kind: .codex)]) == pairRuleBefore,
+          "Claude＋Codex の a への決まりは、2〜5人にする前と同じ文")
+    check(claudeRule == pairRuleBefore, "partnerInstructions(for: .claude) も、2〜5人にする前と同じ文")
     let instructionCases: [(String, String?, String?)] = [("with", codexRule, nil), ("resume", codexRule, "T9"), ("without", nil, nil)]
     for (label, given, resume) in instructionCases {
         do {
@@ -2372,7 +2394,7 @@ if let index = CommandLine.arguments.firstIndex(of: "--partner-real-probe"), ind
     for kind in [AgentKind.claude, .codex] where only == nil || only == kind {
         // 役の名前（#26）: Claude＋Codex の組では、Claude が a、Codex が b
         let role: MemberRole = kind == .claude ? .a : .b
-        let partner = role.partner.rawValue
+        let partner = (role == .a ? MemberRole.b : MemberRole.a).rawValue
         let allowed = Set(["ping", "\"ping\"", "'ping'"].flatMap { arg in
             ["~/.claude/cmux/scripts/notify.sh", NSHomeDirectory() + "/.claude/cmux/scripts/notify.sh"].map { "bash \($0) \(partner) \(arg)" } })
         print("== \(kind.rawValue) → 相方（\(partner)）に ping")

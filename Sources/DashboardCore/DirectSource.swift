@@ -127,28 +127,47 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
     /// 子に渡す環境変数
     /// - AGENT_DASHBOARD_PAIR_ID: direct-<UUID>
     /// - AGENT_DASHBOARD_DIR: 組の作業用の場所（<workRoot>/direct-<UUID>）。set-task.sh は task.json に、notify.sh は outbox/ に書く
-    /// - AGENT_DASHBOARD_AGENT: 役 a か b（notify.sh の送り主・set-task.sh の名前。#26）
-    /// - AGENT_DASHBOARD_PARTNER_KIND: 相方の種類 claude か codex（相方への送り方の決まりを作るため。#26）
+    /// - AGENT_DASHBOARD_AGENT: 役 a〜e（notify.sh の送り主・set-task.sh の名前。#26）
+    /// - AGENT_DASHBOARD_PARTNER_KIND: 相方の種類 claude か codex（2人の組の前の形。#26）
+    /// - AGENT_DASHBOARD_TEAM: 組の全員の役と種類（例: a:claude,b:codex,c:codex。ほかの人への送り方の決まりを作るため）
     /// 場所は一時フォルダの中にする（Codex の workspaceWrite の隔離でも書けるように。~/.claude は書けない）
     /// 直接の組の2人に起動時に渡す決まり。cmux の組と同じ台本（notify.sh・set-task.sh）で、役の名前（a・b。#26）を使って
     /// 相方に作業を託し、返事を受け取れるようにする（cmux の外では cmux のコマンドが断られるため、使わないよう伝える）
     public static func partnerInstructions(role: MemberRole, kind: AgentKind, partnerKind: AgentKind) -> String {
-        let same = kind == partnerKind
-        let me = displayName(kind: kind, role: role, sameKind: same)
-        let partner = role.partner
-        let partnerName = displayName(kind: partnerKind, role: partner, sameKind: same)
+        let partner: MemberRole = role == .a ? .b : .a
+        let team: [(role: MemberRole, kind: AgentKind)] = role == .a
+            ? [(role: .a, kind: kind), (role: partner, kind: partnerKind)] : [(role: partner, kind: partnerKind), (role: role, kind: kind)]
+        return teamInstructions(role: role, team: team)
+    }
+
+    /// 組の1人に起動時に渡す決まり。team は組の全員（役 a・b・c… の順。自分も入れる）。2人なら相方1人、3人からは自分以外の全員を宛先として伝える
+    public static func teamInstructions(role: MemberRole, team: [(role: MemberRole, kind: AgentKind)]) -> String {
+        let kind = team.first { $0.role == role }?.kind ?? .claude
+        func name(_ member: (role: MemberRole, kind: AgentKind)) -> String {
+            displayName(kind: member.kind, role: member.role, sameKind: team.filter { $0.kind == member.kind }.count > 1)
+        }
+        let me = name((role: role, kind: kind))
+        let others = team.filter { $0.role != role }
+        let pair = others.count == 1
+        let othersText = others.map { "\(name($0))（役の名前 \($0.role.rawValue)）" }.joined(separator: "・")
+        let header = pair
+            ? "あなたは Agent Dashboard の「直接の組」の \(me)（役の名前 \(role.rawValue)）です。相方の \(othersText)も、同じフォルダで別に動いています。"
+            : "あなたは Agent Dashboard の「直接の組」の \(me)（役の名前 \(role.rawValue)）です。ほかに \(othersText)の \(others.count) 人も、同じフォルダで別に動いています。"
+        let to = pair ? others[0].role.rawValue : "<宛先の役の名前>"
+        let toNames = others.map { $0.role.rawValue }.joined(separator: "・")
+        let fromText = pair ? "「[\(name(others[0])) から]」" : others.map { "「[\(name($0)) から]」" }.joined(separator: "・")
         return """
-        あなたは Agent Dashboard の「直接の組」の \(me)（役の名前 \(role.rawValue)）です。相方の \(partnerName)（役の名前 \(partner.rawValue)）も、同じフォルダで別に動いています。
-        この組は cmux の外で動いているので、cmux のコマンド（cmux send・get-surface.sh など）は使えません。相方とのやりとりは、cmux の組と同じ次の台本でできます。
-        - 相方に作業を託す・結果や質問を返すとき: `bash ~/.claude/cmux/scripts/notify.sh \(partner.rawValue) "<文>"` を実行する。宛先は役の名前（\(partner.rawValue)）。アプリが相方の入力として届ける。
-        - 相方から届く文は「[\(partnerName) から]」で始まる。
-        - 相方に送ったあと、返事を同じ番の中で待ち続けない（sleep で待つなど）。自分の番を終えれば、相方の返事は新しい入力として届く。
+        \(header)
+        この組は cmux の外で動いているので、cmux のコマンド（cmux send・get-surface.sh など）は使えません。\(pair ? "相方" : "ほかの人")とのやりとりは、cmux の組と同じ次の台本でできます。
+        - \(pair ? "相方" : "ほかの人")に作業を託す・結果や質問を返すとき: `bash ~/.claude/cmux/scripts/notify.sh \(to) "<文>"` を実行する。宛先は役の名前（\(toNames)）。アプリが\(pair ? "相方" : "相手")の入力として届ける。
+        - \(pair ? "相方" : "ほかの人")から届く文は\(fromText)で始まる。
+        - \(pair ? "相方に" : "")送ったあと、返事を同じ番の中で待ち続けない（sleep で待つなど）。自分の番を終えれば、\(pair ? "相方の" : "")返事は新しい入力として届く。
         - やっている作業の一言: `bash ~/.claude/cmux/scripts/set-task.sh \(role.rawValue) "<一言>" [済んだ数/全体]`
         - ほかのワークスペースとも分け合う作業表: `bash ~/.claude/cmux/scripts/board.sh list`（表を読む）・`board.sh add "<題>" "<中身>"`（作業を置く）・`board.sh take`（待っている作業を1つ取る）・`board.sh done <番号>`（取った作業を終える）・`board.sh release <番号>`（取った作業をやめて表に戻す）。どれも `bash ~/.claude/cmux/scripts/board.sh` の形で動かす。
         - take のあとは、自分の番を終える。取れた作業の中身（または、待っている作業が無いこと）は「[作業表から]」で始まる文で届く。
         - これらの台本は、ほかの命令（`; echo` や `&&` など）をつなげずに、単独で実行する。つなげると許可を求める画面が出る。終了コードは道具の結果で分かる。
         - notify.sh・set-task.sh・board.sh は隔離のままで動く。上の権限（require_escalated など、隔離の外で動かす求め）は求めない。
-        - 「[状況]」で始まる文は、アプリからのお知らせ（例: 相方が待機中になった）。返事も notify.sh も要らない。必要なら作業の進め方に生かす。
+        - 「[状況]」で始まる文は、アプリからのお知らせ（例: \(pair ? "相方" : "ほかの人")が待機中になった）。返事も notify.sh も要らない。必要なら作業の進め方に生かす。
         """
     }
 
@@ -157,15 +176,37 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         partnerInstructions(role: kind == .claude ? .a : .b, kind: kind, partnerKind: kind == .claude ? .codex : .claude)
     }
 
-    /// 子に渡した環境変数から決まりを作る。役・相方の種類が無ければ、Claude＋Codex の組（a が Claude、b が Codex）とみなす
+    /// 子に渡した環境変数から決まりを作る。組の全員（AGENT_DASHBOARD_TEAM）があればそれを使う。
+    /// 無ければ相方の種類から2人の組を作り、それも無ければ Claude＋Codex の組（a が Claude、b が Codex）とみなす
     static func partnerInstructions(environment: [String: String], kind: AgentKind) -> String {
         let role = environment[agentEnvironment].flatMap(MemberRole.init(rawValue:)) ?? (kind == .claude ? .a : .b)
+        if let team = environment[teamEnvironment].flatMap(parseTeam), team.contains(where: { $0.role == role && $0.kind == kind }) {
+            return teamInstructions(role: role, team: team)
+        }
         let partnerKind = environment[partnerKindEnvironment].flatMap(AgentKind.init(rawValue:))
             .flatMap { $0 == .claude || $0 == .codex ? $0 : nil } ?? (kind == .claude ? .codex : .claude)
         return partnerInstructions(role: role, kind: kind, partnerKind: partnerKind)
     }
 
-    /// 画面・知らせに出す名前。同じ種類が2人のときだけ役を添える（例: Claude（a））
+    /// AGENT_DASHBOARD_TEAM の値（例: a:claude,b:codex,c:codex）。役 a から順に、2〜5 人
+    static func teamValue(_ team: [(role: MemberRole, kind: AgentKind)]) -> String {
+        team.map { "\($0.role.rawValue):\($0.kind.rawValue)" }.joined(separator: ",")
+    }
+
+    /// AGENT_DASHBOARD_TEAM を読む。形が違う（役が a から順でない・種類が claude か codex でない・人数が 2〜5 でない）ときは nil
+    static func parseTeam(_ value: String) -> [(role: MemberRole, kind: AgentKind)]? {
+        var team: [(role: MemberRole, kind: AgentKind)] = []
+        for (index, part) in value.split(separator: ",", omittingEmptySubsequences: false).enumerated() {
+            let pieces = part.split(separator: ":", omittingEmptySubsequences: false)
+            guard pieces.count == 2, index < MemberRole.allCases.count, let role = MemberRole(rawValue: String(pieces[0])),
+                  role == MemberRole.allCases[index], let kind = AgentKind(rawValue: String(pieces[1])), kind == .claude || kind == .codex
+            else { return nil }
+            team.append((role: role, kind: kind))
+        }
+        return (2...RolePresets.maxMembers).contains(team.count) ? team : nil
+    }
+
+    /// 画面・知らせに出す名前。同じ種類が2人以上のときだけ役を添える（例: Claude（a））
     public static func displayName(kind: AgentKind, role: MemberRole, sameKind: Bool) -> String {
         let name = kind == .claude ? "Claude" : "Codex"
         return sameKind ? "\(name)（\(role.rawValue)）" : name
@@ -193,6 +234,7 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
     public static let dirEnvironment = "AGENT_DASHBOARD_DIR"
     public static let agentEnvironment = "AGENT_DASHBOARD_AGENT"
     public static let partnerKindEnvironment = "AGENT_DASHBOARD_PARTNER_KIND"
+    public static let teamEnvironment = "AGENT_DASHBOARD_TEAM"
     public static var defaultWorkRoot: URL {
         FileManager.default.temporaryDirectory.appendingPathComponent("agent-dashboard")
     }
@@ -340,7 +382,15 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
     /// 組み合わせを決めて作る（#26）。a・b は claude か codex（Claude＋Codex・Claude＋Claude・Codex＋Codex など）。
     /// worktree が true なら、選んだリポジトリの隣に worktree を作り、そこで組を動かす（#67）
     public func createPair(name: String, folder: URL, a: AgentKind, b: AgentKind, worktree: Bool = false) async throws -> String {
-        guard [a, b].allSatisfy({ $0 == .claude || $0 == .codex }) else {
+        try await createPair(name: name, folder: folder, members: [a, b], worktree: worktree)
+    }
+
+    /// 人数と種類を決めて作る。members は役 a・b・c… の順の種類（2〜5 人。RolePresets.maxMembers）
+    public func createPair(name: String, folder: URL, members kinds: [AgentKind], worktree: Bool = false) async throws -> String {
+        guard (2...RolePresets.maxMembers).contains(kinds.count) else {
+            throw PairHubError.failed("人数は 2〜\(RolePresets.maxMembers) 人にしてください")
+        }
+        guard kinds.allSatisfy({ $0 == .claude || $0 == .codex }) else {
             throw PairHubError.failed("組み合わせは Claude か Codex から選んでください")
         }
         var isDir: ObjCBool = false
@@ -359,8 +409,7 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         }
         let id = UUID().uuidString
         var stored = StoredPair(id: id, name: name, folder: (made?.folder ?? folder).path)
-        stored.members = [StoredMember(role: MemberRole.a.rawValue, kind: a.rawValue),
-                          StoredMember(role: MemberRole.b.rawValue, kind: b.rawValue)]
+        stored.members = zip(MemberRole.allCases, kinds).map { StoredMember(role: $0.rawValue, kind: $1.rawValue) }
         stored.worktreeRepository = made?.repository.path
         // 作業用の場所を用意できてから登録する（194番 必須1。失敗しても組を残さない）
         let dir: URL
@@ -393,15 +442,21 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         boardRecoverSending(id)
         boardMirrored[id] = nil
         let saved = runtime.stored.resolvedMembers
+        let team: [(role: MemberRole, kind: AgentKind)] = MemberRole.allCases.compactMap { role in
+            runtime.members[role].map { (role: role, kind: $0.kind) }
+        }
         for role in MemberRole.allCases {
             guard let old = runtime.members[role] else { continue }
             let kind = old.kind
             let previous = old.connection
             previous?.stop()
             let stopping = (old.stopping + (previous.map { [$0] } ?? [])).filter { !$0.isStopped }
-            let partnerKind = runtime.members[role.partner]?.kind ?? kind
-            let environment = [Self.pairIdEnvironment: "direct-" + id, Self.dirEnvironment: dir.path,
-                               Self.agentEnvironment: role.rawValue, Self.partnerKindEnvironment: partnerKind.rawValue]
+            // 2人の組では相方の種類（前の形）も渡す。組の全員は AGENT_DASHBOARD_TEAM で渡す
+            var environment = [Self.pairIdEnvironment: "direct-" + id, Self.dirEnvironment: dir.path,
+                               Self.agentEnvironment: role.rawValue, Self.teamEnvironment: Self.teamValue(team)]
+            if team.count == 2, let partner = team.first(where: { $0.role != role }) {
+                environment[Self.partnerKindEnvironment] = partner.kind.rawValue
+            }
             let connection = kind == .claude ? factory.claude(environment) : factory.codex(environment)
             var member = Member(kind: kind)
             member.stopping = stopping
@@ -645,9 +700,9 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
                   let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
                 relayReject(id, url, "JSON の形が違う"); continue
             }
-            // 宛先は役の名前（a・b。#26）。その種類が1人だけなら、種類の名前（claude・codex。前の形）も受ける
+            // 宛先は役の名前（a〜e。#26）。その種類が1人だけなら、種類の名前（claude・codex。前の形）も受ける
             guard let toName = dict["to"] as? String, let to = roleNamed(toName, in: id) else {
-                relayReject(id, url, "宛先が a・b でない"); continue
+                relayReject(id, url, "宛先が組の役の名前でない"); continue
             }
             guard let text = dict["text"] as? String, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 relayReject(id, url, "本文が無い"); continue
@@ -850,10 +905,10 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
                   let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
                 boardReject(id, url, "JSON の形が違う"); continue
             }
-            // 頼んだ人は役の名前（a・b）だけ（取った人を決めるため。種類の名前は受けない）
+            // 頼んだ人は役の名前（a〜e）だけ（取った人を決めるため。種類の名前は受けない）
             guard let fromName = dict["from"] as? String, let from = MemberRole(rawValue: fromName),
                   pairs[id]?.members[from] != nil else {
-                boardReject(id, url, "頼んだ人が a・b でない"); continue
+                boardReject(id, url, "頼んだ人が組の役の名前でない"); continue
             }
             let op: BoardRequest.Op
             switch dict["op"] as? String {
@@ -1153,17 +1208,17 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         return found.count == 1 ? found[0] : nil
     }
 
-    /// 取り次ぎの宛先・送り主の名前を役にする。役の名前（a・b）か、組に1人だけの種類の名前（claude・codex。前の形）
+    /// 取り次ぎの宛先・送り主の名前を役にする。役の名前（a〜e）か、組に1人だけの種類の名前（claude・codex。前の形）
     private func roleNamed(_ name: String, in id: String) -> MemberRole? {
         if let role = MemberRole(rawValue: name) { return pairs[id]?.members[role] == nil ? nil : role }
         guard let kind = AgentKind(rawValue: name), kind == .claude || kind == .codex else { return nil }
         return uniqueRole(of: kind, in: id)
     }
 
-    /// 画面・知らせに出す名前（同じ種類が2人のときだけ役を添える）
+    /// 画面・知らせに出す名前（同じ種類が2人以上のときだけ役を添える）
     private func displayName(_ role: MemberRole, in id: String) -> String? {
         guard let kind = pairs[id]?.members[role]?.kind else { return nil }
-        return Self.displayName(kind: kind, role: role, sameKind: pairs[id]?.members[role.partner]?.kind == kind)
+        return Self.displayName(kind: kind, role: role, sameKind: (pairs[id]?.members.values.filter { $0.kind == kind }.count ?? 0) > 1)
     }
 
     /// つなぎの呼び出しは書き込みを待つので、画面の外の処理で行い、失敗を入口の言葉に直す
