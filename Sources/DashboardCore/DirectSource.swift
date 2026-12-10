@@ -189,6 +189,8 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         - やっている作業の一言: `bash ~/.claude/agent-dashboard/scripts/set-task.sh \(role.rawValue) "<一言>" [済んだ数/全体]`
         - ほかのワークスペースとも分け合う作業表: `bash ~/.claude/agent-dashboard/scripts/board.sh list`（表を読む）・`board.sh add "<題>" "<中身>"`（作業を置く）・`board.sh take`（待っている作業を1つ取る）・`board.sh done <番号>`（取った作業を終える）・`board.sh release <番号>`（取った作業をやめて表に戻す）。どれも `bash ~/.claude/agent-dashboard/scripts/board.sh` の形で動かす。
         - take のあとは、自分の番を終える。取れた作業の中身（または、待っている作業が無いこと）は「[作業表から]」で始まる文で届く。
+        - 作業表を使うとき: 作業を分けて、自分ではすぐにやらない分（ほかの人やあとのだれかがやれる分）ができたら、1つずつ `board.sh add` で置く。置く前に `board.sh list` で、同じ作業がもう無いかを見る。進行管理の担当がいる組では、その担当が置く。いなければ、分けた人が置く。
+        - 手が空いた（頼まれている作業が無い）ときは、`board.sh take` で待っている作業を1つ取る。表から取った作業を終えたら `board.sh done <番号>`、続けられないときは `board.sh release <番号>` で表に戻す。「[作業表から] 待っている作業はありません。」と届いたら、続けて take しない（次の頼みが届くまで待つ）。
         - これらの台本は、ほかの命令（`; echo` や `&&` など）をつなげずに、単独で実行する。つなげると許可を求める画面が出る。終了コードは道具の結果で分かる。
         - notify.sh・set-task.sh・board.sh は隔離のままで動く。上の権限（require_escalated など、隔離の外で動かす求め）は求めない。
         - 「[状況]」で始まる文は、アプリからのお知らせ（例: \(pair ? "相方" : "ほかの人")が待機中になった）。返事も notify.sh も要らない。必要なら作業の進め方に生かす。
