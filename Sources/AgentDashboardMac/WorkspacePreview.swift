@@ -568,6 +568,7 @@ enum PreviewTypography {
         paragraph.lineBreakMode = wrapsLines ? .byWordWrapping : .byClipping
         let bold = NSFont.monospacedSystemFont(ofSize: 12, weight: .semibold)
         var human = false
+        let code = ScreenCode.parse(lines)
         for (index, line) in lines.enumerated() {
             if marksHuman {
                 // 印の行でまとまりが変わる。字下げの行は前のまとまりの続き
@@ -582,6 +583,38 @@ enum PreviewTypography {
                     ]))
                     continue
                 }
+            }
+            // ``` で囲まれたコード（#126）: 背景の色を付け、開きの行に「コピー」を出す。``` の行そのものは見せない
+            let newline = index == lines.count - 1 ? "" : "\n"
+            let codeAttributes: [NSAttributedString.Key: Any] = [
+                .font: font,
+                .foregroundColor: rgb(0xEDF3FF),
+                .backgroundColor: rgb(0x0B1220),
+                .paragraphStyle: paragraph,
+            ]
+            switch code.rows[index] {
+            case .open(let block):
+                let prefix = line.hasPrefix("  ") ? "  " : String(line.prefix { $0 != " " }) + " "
+                let language = code.blocks[block].language
+                result.append(NSAttributedString(string: prefix, attributes: [.font: font, .paragraphStyle: paragraph]))
+                var label = codeAttributes
+                label[.foregroundColor] = rgb(0xA5B9E0)
+                result.append(NSAttributedString(string: language.isEmpty ? "コード  " : "コード（\(language)）  ", attributes: label))
+                var copy = codeAttributes
+                copy[.foregroundColor] = rgb(0xABC8FF)
+                copy[.link] = copyLink(block)
+                result.append(NSAttributedString(string: "コピー", attributes: copy))
+                result.append(NSAttributedString(string: newline, attributes: [.font: font, .paragraphStyle: paragraph]))
+                continue
+            case .code:
+                result.append(NSAttributedString(string: line + newline, attributes: codeAttributes))
+                continue
+            case .close:
+                result.append(NSAttributedString(string: (line.hasPrefix("  ") ? "  " : "") + newline,
+                                                 attributes: [.font: font, .paragraphStyle: paragraph]))
+                continue
+            case .plain:
+                break
             }
             let tone = tone(for: line, kind: kind)
             let foreground: NSColor
@@ -603,6 +636,18 @@ enum PreviewTypography {
             result.append(NSAttributedString(string: value, attributes: attributes))
         }
         return result
+    }
+
+    /// コードの「コピー」の行き先（#126）。押されたら PaneTerminal がそのコードを写す
+    static func copyLink(_ block: Int) -> URL {
+        URL(string: "agent-dashboard-copy:\(block)")!
+    }
+
+    /// 「コピー」の行き先から、コードの番号を読む。ほかの行き先なら nil
+    static func copyBlock(_ link: Any) -> Int? {
+        let url = (link as? URL) ?? (link as? String).flatMap(URL.init(string:))
+        guard let url, url.scheme == "agent-dashboard-copy" else { return nil }
+        return Int(url.absoluteString.dropFirst("agent-dashboard-copy:".count))
     }
 
     private static func rgb(_ hex: UInt32) -> NSColor {

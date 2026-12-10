@@ -44,6 +44,9 @@ struct PaneTerminal: NSViewRepresentable {
         text.textContainer?.widthTracksTextView = coordinator.wrapsLines
         text.textContainer?.containerSize = NSSize(width: coordinator.wrapsLines ? scroll.contentSize.width : CGFloat.greatestFiniteMagnitude,
                                                    height: CGFloat.greatestFiniteMagnitude)
+        // コードの「コピー」（#126）は、色を文の側で決め、下線と指の形だけ足す
+        text.linkTextAttributes = [.underlineStyle: NSUnderlineStyle.single.rawValue, .cursor: NSCursor.pointingHand]
+        text.delegate = coordinator
         text.setAccessibilityLabel("画面の末尾")
         scroll.documentView = text
         coordinator.attach(scroll)
@@ -69,7 +72,7 @@ struct PaneTerminal: NSViewRepresentable {
         }
     }
 
-    final class Coordinator: NSObject {
+    final class Coordinator: NSObject, NSTextViewDelegate {
         private struct Snapshot: Equatable {
             let lines: [String]
             let kind: AgentKind
@@ -80,6 +83,8 @@ struct PaneTerminal: NSViewRepresentable {
         private var shown: Snapshot?
         private var latest: Snapshot?
         private var applying = false
+        /// 今見せている行の中の、``` で囲まれたコード（「コピー」で写す中身。#126）
+        private var shownCode: [ScreenCode.Block] = []
         let followsBottom: Bool
 
         let wrapsLines: Bool
@@ -109,6 +114,16 @@ struct PaneTerminal: NSViewRepresentable {
             applyLatest()
         }
 
+        /// コードの「コピー」を押したら、そのコードの中身を写す（#126）。ほかの行き先は NSTextView に任せる
+        func textView(_ textView: NSTextView, clickedOnLink link: Any, at charIndex: Int) -> Bool {
+            guard let block = PreviewTypography.copyBlock(link) else { return false }
+            if shownCode.indices.contains(block) {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(shownCode[block].text, forType: .string)
+            }
+            return true
+        }
+
         @objc private func boundsChanged(_ note: Notification) {
             applyLatest()
         }
@@ -133,6 +148,7 @@ struct PaneTerminal: NSViewRepresentable {
                 ))
             }
             shown = latest
+            shownCode = ScreenCode.parse(latest.lines).blocks
             let clip = scroll.contentView
             let bottom = max(0, text.frame.height - clip.bounds.height)
             clip.scroll(to: NSPoint(x: visible.minX, y: followsBottom ? bottom : min(visible.minY, bottom)))
