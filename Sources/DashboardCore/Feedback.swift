@@ -4,8 +4,8 @@ import Foundation
 /// 件名・本文・札は JSON にまとめて gh の標準入力で渡す（引数はほかのプロセスから見えるため）。
 /// エラーの文には、件名・本文・gh の出力を入れない
 public enum Feedback {
-    /// 報告先。公開リポジトリにする前提（公開の前に、機密が無いかを全員で確かめる）
-    public static let repository = "Toma-0/agent-dashboard-mac"
+    /// 報告先。公開リポジトリ（公開版を使う人も送れるように）。送った件名・本文・画像は誰でも見られる
+    public static let repository = "Toma-0/agent-dashboard"
     /// GitHub の件名・本文の上限（256・65536）より少し小さく
     public static let maxTitleCharacters = 200
     public static let maxBodyCharacters = 60_000

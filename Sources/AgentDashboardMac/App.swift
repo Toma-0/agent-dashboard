@@ -739,7 +739,7 @@ private struct FeedbackForm: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text(kind == .problem ? "問題報告" : "要望").font(.title2.bold())
-            Text("公開のリポジトリに載ります。秘密や個人の情報は書かないでください（画像も）。")
+            Text("公開のリポジトリに載り、誰でも見られます。秘密や個人の情報は書かないでください（画像も）。")
                 .foregroundStyle(DashboardTheme.warning)
             Text(verbatim: "GitHub · " + Feedback.repository).font(.caption)
             ScrollView {
@@ -814,7 +814,8 @@ private struct FeedbackForm: View {
 
     private var imagesBlock: some View {
         fieldBlock(heading: "画像", required: false,
-                   hint: "PNG・JPEG・GIF・WebP、\(Feedback.maxImages)枚まで・1枚 10MB まで。ここに落とすか、ボタンで選ぶ・貼る") {
+                   hint: "PNG・JPEG・GIF・WebP、\(Feedback.maxImages)枚まで・1枚 10MB まで。ここに落とすか、ボタンで選ぶ・貼る。"
+                   + "画像も公開されます。会話・作業の中身・名前などが写っていないか確かめてください") {
             VStack(alignment: .leading, spacing: 6) {
                 ForEach(images, id: \.self) { url in
                     HStack(spacing: 8) {

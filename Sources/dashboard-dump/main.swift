@@ -2348,6 +2348,10 @@ if let index = CommandLine.arguments.firstIndex(of: "--feedback-mock-probe"), in
     }
     let issue = URL(string: "https://github.com/\(Feedback.repository)/issues/7")!
 
+    print("== 送り先")
+    check(Feedback.repository == "Toma-0/agent-dashboard", "問題報告・要望は公開リポジトリに送る")
+    check(IssueBoard.repository == Feedback.repository, "issue の一覧も同じ公開リポジトリから読む")
+
     print("== 送る前に止める（gh を呼ばない）")
     check(run("ok", gh: nil) == .failure(.ghNotFound), "gh が無い → ghNotFound")
     check(run("ok", title: " \n ") == .failure(.emptyTitle) && entries().isEmpty, "件名が空 → emptyTitle、gh は呼ばない")
