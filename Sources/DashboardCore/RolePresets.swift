@@ -26,20 +26,29 @@ public struct RoleDefinition: Codable, Equatable, Sendable {
     public let duty: String
     /// この役を担える種類（claude・codex）。無ければどちらでも
     public let kinds: [String]?
+    /// 型を選んだときに、この役に入れるおすすめの種類（claude・codex）。無ければ Claude（Claude が担えなければ Codex）
+    public let recommended: String?
     /// この役だけが使うスキル（名前の順）。アプリに入っている型では空
     public let skills: [RoleSkill]
 
-    public init(id: String, name: String, duty: String, kinds: [String]? = nil, skills: [RoleSkill] = []) {
+    public init(id: String, name: String, duty: String, kinds: [String]? = nil, recommended: String? = nil, skills: [RoleSkill] = []) {
         self.id = id
         self.name = name
         self.duty = duty
         self.kinds = kinds
+        self.recommended = recommended
         self.skills = skills
     }
 
     /// この種類が担えるか
     public func allows(_ kind: AgentKind) -> Bool {
         kinds.map { $0.contains(kind.rawValue) } ?? (kind == .claude || kind == .codex)
+    }
+
+    /// 型を選んだときに、この役に入れる種類。おすすめがあって担えるならそれ、無ければ Claude（Claude が担えなければ Codex）
+    public var recommendedKind: AgentKind {
+        if let kind = recommended.flatMap(AgentKind.init(rawValue:)), kind == .claude || kind == .codex, allows(kind) { return kind }
+        return allows(.claude) ? .claude : .codex
     }
 }
 
@@ -62,7 +71,7 @@ public struct RolePreset: Codable, Equatable, Sendable {
 /// 型のフォルダは ~/Library/Application Support/AgentDashboard/presets/<型の名前>/（direct-pairs.json と同じ場所の下）に置く。アプリは書かない
 ///
 ///     presets/<型の名前>/
-///       preset.json              {"name": "表示名", "roles": [{"id": "役の名前", "name": "表示名", "kinds": ["codex"]}]}（kinds は無くてよい）
+///       preset.json              {"name": "表示名", "roles": [{"id": "役の名前", "name": "表示名", "kinds": ["codex"], "recommended": "codex"}]}（kinds・recommended は無くてよい）
 ///       roles/<役の名前>/AGENTS.md  この役がすること・守る決まり
 ///       roles/<役の名前>/skills/<スキルの名前>/SKILL.md  この役だけが使うスキル（無くても、いくつでもよい）
 public enum RolePresets {
@@ -105,11 +114,12 @@ public enum RolePresets {
             RoleDefinition(id: "pjm", name: "PJM",
                            duty: "進行管理をする。作業を分けてメンバーに割り振り、進み具合を見て、止まっている作業を動かす。"),
             RoleDefinition(id: "pdm", name: "PdM",
-                           duty: "何を作るかを決める。要件・仕様・優先度を決め、仕様と一緒に、画像（Codex なら画像の生成）や UI（HTML のモック・SwiftUI のコード）を作る。"),
+                           duty: "何を作るかを決める。要件・仕様・優先度を決め、仕様と一緒に、画像（Codex なら画像の生成）や UI（HTML のモック・SwiftUI のコード）を作る。",
+                           recommended: AgentKind.codex.rawValue),
             RoleDefinition(id: "dev", name: "実装係",
                            duty: "仕様にそって実装する。"),
             RoleDefinition(id: "review", name: "レビュー係",
-                           duty: "実装をレビューし、直すところを実装係に返す。"),
+                           duty: "実装をレビューし、直すところを実装係に返す。", recommended: AgentKind.codex.rawValue),
         ]),
         RolePreset(id: "murder-mystery", name: "マダミス制作", roles: [
             RoleDefinition(id: "pjm", name: "PJM",
@@ -121,7 +131,8 @@ public enum RolePresets {
             RoleDefinition(id: "gimmick", name: "ギミッカー",
                            duty: "トリック・謎・手がかりの仕掛けを考える。"),
             RoleDefinition(id: "debug", name: "デバッカー",
-                           duty: "テストプレイをして、矛盾や解けないところが無いかを確かめ、見つけたら担当に返す。"),
+                           duty: "テストプレイをして、矛盾や解けないところが無いかを確かめ、見つけたら担当に返す。",
+                           recommended: AgentKind.codex.rawValue),
         ]),
     ]
 
@@ -165,7 +176,7 @@ public enum RolePresets {
             let roleFolder = folder.appendingPathComponent("roles").appendingPathComponent(role.id)
             guard let text = readText(roleFolder.appendingPathComponent("AGENTS.md"), maxBytes: maxAgentsBytes),
                   let skills = readSkills(roleFolder.appendingPathComponent("skills")) else { return nil }
-            roles.append(RoleDefinition(id: role.id, name: role.name, duty: text, kinds: role.kinds, skills: skills))
+            roles.append(RoleDefinition(id: role.id, name: role.name, duty: text, kinds: role.kinds, recommended: role.recommended, skills: skills))
         }
         return RolePreset(id: id, name: file.name, roles: roles)
     }
@@ -176,12 +187,17 @@ public enum RolePresets {
         return name.unicodeScalars.allSatisfy { ("a"..."z").contains($0) || ("0"..."9").contains($0) || $0 == "-" }
     }
 
-    /// 型の形の決まり: 名前の形・表示名がある・役が1つ以上で役の名前が重ならない・役の説明がある・種類は claude か codex を1つ以上
+    /// 型の形の決まり: 名前の形・表示名がある・役が1つ以上で役の名前が重ならない・役の説明がある・種類は claude か codex を1つ以上・
+    /// おすすめは claude か codex で、その役が担える種類
     public static func isValid(_ preset: RolePreset) -> Bool {
         guard isValidName(preset.id), !isBlank(preset.name), !preset.roles.isEmpty,
               Set(preset.roles.map(\.id)).count == preset.roles.count else { return false }
         return preset.roles.allSatisfy { role in
             guard isValidName(role.id), !isBlank(role.name), !isBlank(role.duty) else { return false }
+            if let recommended = role.recommended {
+                guard recommended == AgentKind.claude.rawValue || recommended == AgentKind.codex.rawValue,
+                      let kind = AgentKind(rawValue: recommended), role.allows(kind) else { return false }
+            }
             guard let kinds = role.kinds else { return true }
             return !kinds.isEmpty && kinds.allSatisfy { $0 == AgentKind.claude.rawValue || $0 == AgentKind.codex.rawValue }
         }
@@ -193,6 +209,7 @@ public enum RolePresets {
             let id: String
             let name: String
             let kinds: [String]?
+            let recommended: String?
         }
         let name: String
         let roles: [Role]

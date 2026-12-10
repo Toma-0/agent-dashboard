@@ -172,7 +172,7 @@ struct PairNameSheet: View {
         plan.preset.flatMap { id in presets.first { $0.id == id } }
     }
 
-    /// 型を選んだら、型の役を上から1人ずつ割り当てる（5人まで。Codex だけが担える役は Codex、ほかは Claude。
+    /// 型を選んだら、型の役を上から1人ずつ割り当てる（5人まで。種類は役のおすすめ。おすすめが無ければ、Codex だけが担える役は Codex、ほかは Claude。
     /// ただし見つからない種類は避ける。役が担える種類がどれも見つからなければ、今までどおりの種類にして、作成できない注意を出す）。
     /// 役が1つの型では、担当なしの人（Codex。見つからなければ Claude）を足して2人にする。「なし」に戻したら、種類は残して担当を外す
     private func choosePreset(_ id: String?) {
@@ -181,8 +181,10 @@ struct PairNameSheet: View {
             for index in plan.members.indices { plan.members[index].duty = nil }
             return
         }
-        var members = preset.roles.prefix(RolePresets.maxMembers).map { role in
-            PairPlan.Member(kind: preferredKind(allowing: role.allows) ?? (role.allows(.claude) ? .claude : .codex), duty: role.id)
+        var members = preset.roles.prefix(RolePresets.maxMembers).map { role -> PairPlan.Member in
+            let recommended = role.recommendedKind
+            return PairPlan.Member(kind: (installed?.contains(recommended) ?? true) ? recommended
+                                       : preferredKind(allowing: role.allows) ?? recommended, duty: role.id)
         }
         if members.count < 2 {
             members.append(PairPlan.Member(kind: installed?.contains(.codex) == false ? (preferredKind(allowing: { _ in true }) ?? .codex) : .codex))
