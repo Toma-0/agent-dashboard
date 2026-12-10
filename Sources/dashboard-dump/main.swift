@@ -1643,6 +1643,31 @@ if CommandLine.arguments.contains("--hub-mock-probe"), let index = CommandLine.a
         git(["-C", repo9.path, "config", "--remove-section", "filter.probe"])
         try FileManager.default.removeItem(at: attributes9)
 
+        // フィルタの名前を読んだあとに、子が新しいフィルタを足しても動かない（#83。git は囲いの中で、git のほかを起動できない）。
+        // 足す・消すをくり返すあいだに、作る・外すを何度もする。どの回でも印のファイルができないこと
+        let raceMarker = base.appendingPathComponent("race-filter-ran")
+        try "filtered.txt filter=race\n".write(to: attributes9, atomically: true, encoding: .utf8)
+        let racing = Task.detached {
+            var on = false
+            while !Task.isCancelled {
+                if on { git(["-C", repo9.path, "config", "--unset", "filter.race.smudge"]) }
+                else { git(["-C", repo9.path, "config", "filter.race.smudge", "touch '\(raceMarker.path)'; cat"]) }
+                on.toggle()
+            }
+            if on { git(["-C", repo9.path, "config", "--unset", "filter.race.smudge"]) }
+        }
+        var raceMade = 0
+        for _ in 1...20 {
+            guard let made = try? Worktree.create(in: repo9, name: "wt filter race") else { continue }
+            raceMade += 1
+            Worktree.removeIfClean(made.folder, repository: made.repository)
+        }
+        racing.cancel()
+        _ = await racing.value
+        try FileManager.default.removeItem(at: attributes9)
+        check(raceMade > 0, "フィルタを足し続けるあいだも作れた（\(raceMade) 回）")
+        check(!FileManager.default.fileExists(atPath: raceMarker.path), "あとから足したフィルタも、作る・外すときに動かない")
+
         // --skip-worktree・--assume-unchanged の印を付けたファイルを書き換えていれば、status に出なくても消さずに残す
         for flag in ["--skip-worktree", "--assume-unchanged"] {
             let untouched = try Worktree.create(in: repo9, name: "wt flag")

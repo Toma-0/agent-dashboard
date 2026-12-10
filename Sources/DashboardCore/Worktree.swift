@@ -11,8 +11,41 @@ public enum Worktree {
     /// 子は作業のフォルダ（.git を含む）を書き換えられるので、それを隔離の外のアプリから動かさないため
     static let safety = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"]
 
+    static let sandboxExec = "/usr/bin/sandbox-exec"
+
+    /// git と、git を包む sandbox-exec のどちらも使えるか
+    static var gitAvailable: Bool {
+        FileManager.default.isExecutableFile(atPath: git) && FileManager.default.isExecutableFile(atPath: sandboxExec)
+    }
+
+    /// アプリが動かす git は、sandbox-exec の囲いの中で、git のほかの命令を起動させずに動かす（#83）。
+    /// フィルタの名前を読んでから git が設定を読むまでのあいだに、子がフィルタを足しても、
+    /// その命令（/bin/sh などから起動する）は囲いに断られて動かない。git 自身（/usr/bin/git と、開発ツールの中の git）だけ起動を許す
     private static func runGit(_ args: [String], filters: [String] = [], timeout: TimeInterval) throws -> String {
-        try runProcess(git, safety + filters + args, timeout: timeout)
+        try runProcess(sandboxExec, ["-p", try sandboxProfile(), git] + safety + filters + args, timeout: timeout)
+    }
+
+    /// 開発ツールの場所（xcode-select -p。Command Line Tools か Xcode の中。/usr/bin/git はここの git を起動する）。読めなければ throw
+    private static func developerDirectory() throws -> String {
+        let printed = try runProcess("/usr/bin/xcode-select", ["-p"], timeout: 10).trimmingCharacters(in: .whitespacesAndNewlines)
+        // 囲いは実体の場所で比べるので、リンク（Xcode.app の別名など）をたどる
+        let out = URL(fileURLWithPath: printed).resolvingSymlinksInPath().path
+        guard printed.hasPrefix("/"), out.hasPrefix("/"), !out.contains("\""), !out.contains("\\"), !out.contains("\n") else { throw Failure.createFailed }
+        return out
+    }
+
+    /// 囲いの決まり: 起動だけを断り、git の起動だけを許す（読み書きは今のまま）。
+    /// 開発ツールの場所の中には python3 などもあるので、場所ごとではなく、git の実体（bin/git と、git が自分の命令を起動する
+    /// libexec/git-core/git）だけを1つずつ許す（Codex の指摘）
+    static func sandboxProfile() throws -> String {
+        let developer = try developerDirectory()
+        let allowed = [git, "/usr/bin/xcrun", developer + "/usr/bin/git", developer + "/usr/libexec/git-core/git"]
+        return """
+        (version 1)
+        (allow default)
+        (deny process-exec*)
+        (allow process-exec* \(allowed.map { "(literal \"\($0)\")" }.joined(separator: " ")))
+        """
     }
 
     /// 設定にあるフィルタ（filter.<名前>.smudge・clean・process）を、どれも動かさない指定にする（#67。セキュリティの指摘）。
@@ -52,7 +85,7 @@ public enum Worktree {
 
     /// フォルダが入っているリポジトリの一番上。リポジトリでなければ nil（画面の外で呼ぶ。git を待つ）
     public static func repositoryRoot(of folder: URL) -> URL? {
-        guard FileManager.default.isExecutableFile(atPath: git),
+        guard gitAvailable,
               let out = try? runGit(["-C", folder.path, "rev-parse", "--show-toplevel"], timeout: 10) else { return nil }
         let path = out.trimmingCharacters(in: .whitespacesAndNewlines)
         return path.isEmpty ? nil : URL(fileURLWithPath: path)
@@ -68,7 +101,7 @@ public enum Worktree {
 
     /// worktree を作る。作ったフォルダとブランチを返す
     public static func create(in folder: URL, name: String) throws -> (folder: URL, repository: URL, branch: String) {
-        guard FileManager.default.isExecutableFile(atPath: git) else { throw Failure.gitMissing }
+        guard gitAvailable else { throw Failure.gitMissing }
         guard let repo = repositoryRoot(of: folder) else { throw Failure.notRepository }
         let parent = repo.deletingLastPathComponent().appendingPathComponent(repo.lastPathComponent + "-worktrees")
         let base = slug(name)
@@ -124,7 +157,7 @@ public enum Worktree {
     /// repository（作ったときの元のリポジトリ）は外すのには使わない（元が別の worktree で、先に消えていることがあるため）
     @discardableResult
     public static func removeIfClean(_ folder: URL, repository: URL) -> Bool {
-        guard FileManager.default.isExecutableFile(atPath: git),
+        guard gitAvailable,
               let filters = try? filterOverrides(in: folder),
               let status = try? runGit(["-C", folder.path, "status", "--porcelain", "--untracked-files=all", "--ignored"],
                                        filters: filters, timeout: 30),
