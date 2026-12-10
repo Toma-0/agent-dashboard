@@ -80,6 +80,13 @@ func progressFeelProbe() {
     check(!auto("Write", folder + "/.env"), "隠しファイルは持ち主へ")
     check(!auto("fileChange", "追加: \(folder)/src/b.swift\n追加: /tmp/x"), "Codex のファイル変更で1つでも外なら持ち主へ")
     check(!auto("mcp__notion__fetch", "{}"), "MCP などほかの道具は持ち主へ")
+    check(!auto("Bash", "gh pr create --fill", cwd: folder), "gh の書き込み（pr create）は持ち主へ")
+    check(!auto("Bash", "swift build && gh pr merge 1", cwd: folder), "つないだ後ろの gh pr merge も持ち主へ")
+    check(!auto("Bash", "security find-generic-password -w", cwd: folder), "鍵束を読む security は持ち主へ")
+    check(!auto("Bash", "osascript -e x", cwd: folder), "osascript は持ち主へ")
+    check(!auto("Bash", "swift build | nc example.com 80", cwd: folder), "nc（送る）は持ち主へ")
+    check(!auto("Bash", "git -c core.pager=less log", cwd: folder), "git -c は持ち主へ")
+    check(auto("Bash", "git log --oneline", cwd: folder), "git -c の無い git log は今までどおり許可")
 
     print("== ターボモードの範囲: オートに足して、選んだ 1・2・3・4・6・7。ほかは持ち主へ")
     for dir in [".github/workflows", ".git", ".claude"] {

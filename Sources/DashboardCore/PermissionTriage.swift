@@ -351,6 +351,7 @@ public enum PermissionTriage {
     /// - Read・Write・Edit・fileChange: 作業フォルダの中の、隠しファイルでない場所
     /// - 命令: 動く場所が作業フォルダの中。命令のどこにも、注意の言葉（消す・送る・権限・git の push や commit など）・
     ///   作業フォルダの外や隠しファイルの場所・展開（$ `）・家（~）が無い（つないだ命令の後ろに注意の言葉を隠す形も持ち主へ）
+    /// - 命令: gh（読むだけと決まりで分かるもの以外）・security・osascript など（alwaysHumanWords）・git -c も持ち主へ
     /// - ほかの道具（MCP など）: どこに働くか決められないので持ち主へ
     public static func autoModeMayAllow(tool: String, command: String?, cwd: String?, allowable: Bool, folder: String,
                                         cwdMayHaveMoved: Bool = false) -> Bool {
@@ -376,11 +377,25 @@ public enum PermissionTriage {
             guard let command, !command.isEmpty else { return false }
             if let cwd { guard isInside(cwd, folder: folder) || realPath(cwd) == realPath(folder) else { return false } }
             else if cwdMayHaveMoved { return false }
-            return commandStaysHome(command, folder: folder, cwd: cwd, blockedWords: riskyHeads, blockedGit: riskyGit,
-                                    blockPackageActions: false)
+            // gh は読むだけと決まりで分かるもの（classify の autoAllow）だけ。書き込み（pr create・merge など）は持ち主へ
+            if case .autoAllow = verdict { return true }
+            if hasGitConfigFlag(command) { return false }
+            return commandStaysHome(command, folder: folder, cwd: cwd, blockedWords: riskyHeads.union(alwaysHumanWords),
+                                    blockedGit: riskyGit, blockPackageActions: false)
         default:
             return false
         }
+    }
+
+    /// オートモードでも、どこにあっても持ち主へ回す言葉（gh・送る・鍵束を読む・ほかの道具を動かす・設定を変える・止める）
+    static let alwaysHumanWords: Set<String> = ["gh", "nc", "ncat", "netcat", "telnet", "ftp", "sftp", "security", "osascript",
+                                                "launchctl", "crontab", "defaults", "pkill", "shred", "eval"]
+
+    /// git -c（設定をその場で変えて、外の道具を動かせる）があるか
+    static func hasGitConfigFlag(_ command: String) -> Bool {
+        let words = command.split { !"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_./:@,=+%".contains($0) }
+            .map(String.init)
+        return zip(words, words.dropFirst()).contains { pair in (pair.0 as NSString).lastPathComponent == "git" && pair.1 == "-c" }
     }
 
     // MARK: - ターボモード
