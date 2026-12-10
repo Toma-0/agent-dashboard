@@ -2,22 +2,39 @@ import AppKit
 import DashboardCore
 import SwiftUI
 
+/// 作るときに選ぶ、人数・種類・役の型・担当。何も選ばなければ Claude ＋ Codex の2人（今までの決まった形）
+struct PairPlan: Equatable {
+    struct Member: Equatable {
+        var kind: AgentKind
+        /// 担当の役の名前（役の型の役）。nil は担当なし
+        var duty: String?
+    }
+    /// 役の型の名前。nil は型なし（担当の決まりを渡さない）
+    var preset: String?
+    /// 役 a・b・c… の順（2〜5 人。RolePresets.maxMembers）
+    var members: [Member] = [Member(kind: .claude), Member(kind: .codex)]
+}
+
 /// 作成時はフォルダを選ぶ。名前変更時は対象の組を開いた時点で固定する。
 struct PairNameSheet: View {
     let pair: PairState?
-    /// 名前・フォルダ・組み合わせ・worktree を作るか（名前のほかは作るときだけ使う。#27・#67）
-    let save: (String, URL?, PairCombination, Bool) async throws -> Void
+    /// 名前・フォルダ・人数と担当・worktree を作るか（名前のほかは作るときだけ使う。#27・#67）
+    let save: (String, URL?, PairPlan, Bool) async throws -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var name: String
     @State private var folder: URL?
-    @State private var combination: PairCombination = .claudeCodex
+    @State private var plan = PairPlan()
+    /// 選べる役の型（アプリに入っている型と、型のフォルダの型）。読み終わるまでは、アプリに入っている型だけ
+    @State private var presets: [RolePreset] = RolePresets.builtIn
+    /// 型のフォルダで使わなかった型の知らせ
+    @State private var presetProblems: [RolePresets.Problem] = []
     /// 選んだフォルダが git のリポジトリか（nil は確かめ中・未選択）
     @State private var isRepository: Bool?
     @State private var worktree = false
     @State private var busy = false
     @State private var error: String?
 
-    init(pair: PairState? = nil, save: @escaping (String, URL?, PairCombination, Bool) async throws -> Void) {
+    init(pair: PairState? = nil, save: @escaping (String, URL?, PairPlan, Bool) async throws -> Void) {
         self.pair = pair
         self.save = save
         _name = State(initialValue: pair?.name ?? "")
@@ -41,9 +58,7 @@ struct PairNameSheet: View {
                     }
                     Text(folder?.path ?? "未選択").lineLimit(2).truncationMode(.middle)
                 }
-                Picker("組み合わせ", selection: $combination) {
-                    ForEach(PairCombination.allCases, id: \.self) { Text($0.label).tag($0) }
-                }
+                memberPicker
                 // リポジトリの隣に、このワークスペース用の worktree を作る（#67）
                 Toggle("worktree を作る（リポジトリの隣に、このワークスペース用のフォルダとブランチを作る）", isOn: $worktree)
                     .disabled(isRepository != true)
@@ -61,7 +76,7 @@ struct PairNameSheet: View {
                     Task {
                         defer { busy = false }
                         do {
-                            try await save(name.trimmingCharacters(in: .whitespacesAndNewlines), folder, combination,
+                            try await save(name.trimmingCharacters(in: .whitespacesAndNewlines), folder, plan,
                                            worktree && isRepository == true)
                             dismiss()
                         }
@@ -72,7 +87,85 @@ struct PairNameSheet: View {
                 .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || (pair == nil && folder == nil))
             }
         }
-        .disabled(busy).interactiveDismissDisabled(busy).padding(20).frame(width: 420)
+        .disabled(busy).interactiveDismissDisabled(busy).padding(20).frame(width: 460)
+        .task {
+            // 型のフォルダはファイルを読むので、画面の外で読む（作るときだけ）
+            guard pair == nil else { return }
+            let loaded = await Task.detached(priority: .userInitiated) { RolePresets.load() }.value
+            presets = loaded.presets
+            presetProblems = loaded.problems
+        }
+    }
+
+    /// 役の型・人数・1人ずつの種類と担当
+    @ViewBuilder private var memberPicker: some View {
+        Picker("役の型", selection: Binding(get: { plan.preset }, set: { choosePreset($0) })) {
+            Text("なし").tag(String?.none)
+            ForEach(presets, id: \.id) { Text($0.name).tag(Optional($0.id)) }
+        }
+        Stepper("人数: \(plan.members.count) 人", value: Binding(get: { plan.members.count }, set: { resize($0) }),
+                in: 2...RolePresets.maxMembers)
+        ForEach(plan.members.indices, id: \.self) { index in
+            HStack {
+                // 役の名前（a〜e。ほかの人への送り方の宛先）
+                Text(MemberRole.allCases[index].rawValue).font(.system(.body, design: .monospaced)).frame(width: 16)
+                Picker("種類", selection: Binding(get: { member(index).kind }, set: { chooseKind($0, at: index) })) {
+                    Text("Claude").tag(AgentKind.claude)
+                    Text("Codex").tag(AgentKind.codex)
+                }
+                .labelsHidden().frame(width: 110)
+                if let preset = selectedPreset {
+                    Picker("担当", selection: Binding(get: { member(index).duty }, set: { if plan.members.indices.contains(index) { plan.members[index].duty = $0 } })) {
+                        Text("担当なし").tag(String?.none)
+                        ForEach(preset.roles.filter { $0.allows(member(index).kind) }, id: \.id) { Text($0.name).tag(Optional($0.id)) }
+                    }
+                    .labelsHidden()
+                }
+            }
+        }
+        ForEach(presetProblems, id: \.description) { problem in
+            Text(problem.description).font(.caption).foregroundStyle(DashboardTheme.muted)
+        }
+    }
+
+    /// 人数を減らした直後に、消えた行の値を読まれても落ちないように（範囲の外は担当なしの Claude として読む）
+    private func member(_ index: Int) -> PairPlan.Member {
+        plan.members.indices.contains(index) ? plan.members[index] : PairPlan.Member(kind: .claude)
+    }
+
+    private var selectedPreset: RolePreset? {
+        plan.preset.flatMap { id in presets.first { $0.id == id } }
+    }
+
+    /// 型を選んだら、型の役を上から1人ずつ割り当てる（5人まで。Codex だけが担える役は Codex、ほかは Claude）。
+    /// 役が1つの型では、担当なしの Codex を足して2人にする。「なし」に戻したら、種類は残して担当を外す
+    private func choosePreset(_ id: String?) {
+        plan.preset = id
+        guard let preset = presets.first(where: { $0.id == id }) else {
+            for index in plan.members.indices { plan.members[index].duty = nil }
+            return
+        }
+        var members = preset.roles.prefix(RolePresets.maxMembers).map { role in
+            PairPlan.Member(kind: role.allows(.claude) ? .claude : .codex, duty: role.id)
+        }
+        if members.count < 2 { members.append(PairPlan.Member(kind: .codex)) }
+        plan.members = members
+    }
+
+    /// 人数を変える。増やした人は担当なしの Claude、減らすときは後ろから外す
+    private func resize(_ count: Int) {
+        let count = min(max(count, 2), RolePresets.maxMembers)
+        while plan.members.count < count { plan.members.append(PairPlan.Member(kind: .claude)) }
+        if plan.members.count > count { plan.members.removeLast(plan.members.count - count) }
+    }
+
+    /// 種類を変える。今の担当をその種類が担えなければ、担当を外す
+    private func chooseKind(_ kind: AgentKind, at index: Int) {
+        guard plan.members.indices.contains(index) else { return }
+        plan.members[index].kind = kind
+        if let duty = plan.members[index].duty, selectedPreset?.roles.first(where: { $0.id == duty })?.allows(kind) != true {
+            plan.members[index].duty = nil
+        }
     }
 
     /// git を待つので、画面の外で確かめる。確かめているあいだに別のフォルダを選んだら、前の答えは使わない

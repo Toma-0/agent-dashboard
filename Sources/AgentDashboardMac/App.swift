@@ -325,9 +325,9 @@ struct DashboardView: View {
         .sheet(item: $directSheet) { sheet in
             switch sheet {
             case .create:
-                PairNameSheet { name, folder, combination, worktree in
+                PairNameSheet { name, folder, plan, worktree in
                     guard let folder else { throw PairHubError.failed("フォルダを選んでください") }
-                    try await direct.create(name: name, folder: folder, combination: combination, worktree: worktree)
+                    try await direct.create(name: name, folder: folder, plan: plan, worktree: worktree)
                     selectDirect(direct.selectedPairID)
                 }
             case .rename(let pair):

@@ -781,12 +781,39 @@ if CommandLine.arguments.contains("--hub-mock-probe"), let index = CommandLine.a
         claude: { ClaudeConnection(executable: mockClaude, extraArgs: ["--scenario", "pair"], environment: $0) },
         codex: { CodexConnection(executable: mockCodex, environment: $0) })
     let workRoot = base.appendingPathComponent("work")
-    let direct = DirectSource(store: PairStore(url: storeURL), factory: factory, workRoot: workRoot)
+    // 役の型は一時フォルダから読む（ユーザーさんの presets を読まない。無いので、アプリに入っている型だけ）
+    let direct = DirectSource(store: PairStore(url: storeURL), factory: factory, workRoot: workRoot,
+                              presetsFolder: base.appendingPathComponent("presets"))
     fake.setFail(true)   // cmux 側が失敗しても、直接の組は読めて操作できる
     let hub2 = PairHub(sources: [CmuxSource(operations: fake.ops), direct])
     func pairState(_ hub: PairHub) async -> PairState? { await hub.snapshot().pairs.first { $0.origin == .direct } }
     func member(_ hub: PairHub, _ kind: AgentKind) async -> MemberState? { await pairState(hub)?.members.first { $0.target.agent == kind } }
     func texts(_ hub: PairHub, _ id: String) async -> [String] { await hub.history(pairId: id).filter { $0.from != .user }.map(\.text) }
+    print("== 直接の組: 人数・役の型・担当を確かめてから作る（断るときは子を起動せず、組も残さない）")
+    let limit = "人数は 2〜\(RolePresets.maxMembers) 人にしてください"
+    await expectHub("1人", .failed(limit)) {
+        _ = try await hub2.createDirectPair(name: "x", folder: folder, members: [.claude], preset: nil, duties: [])
+    }
+    await expectHub("6人", .failed(limit)) {
+        _ = try await hub2.createDirectPair(name: "x", folder: folder, members: Array(repeating: .claude, count: 6), preset: nil, duties: [])
+    }
+    await expectHub("型なしで担当", .failed("役の型を選ばずに担当は決められません")) {
+        _ = try await hub2.createDirectPair(name: "x", folder: folder, members: [.claude, .codex], preset: nil, duties: ["pjm", nil])
+    }
+    await expectHub("無い型", .failed("役の型が見つかりません")) {
+        _ = try await hub2.createDirectPair(name: "x", folder: folder, members: [.claude, .codex], preset: "no-such", duties: [nil, nil])
+    }
+    await expectHub("担当の数が人数と違う", .failed("担当の数が人数と合いません")) {
+        _ = try await hub2.createDirectPair(name: "x", folder: folder, members: [.claude, .codex], preset: "development", duties: ["pjm"])
+    }
+    await expectHub("型に無い担当", .failed("担当の役が型に無いか、その種類では担えません")) {
+        _ = try await hub2.createDirectPair(name: "x", folder: folder, members: [.claude, .codex], preset: "development", duties: ["writer", nil])
+    }
+    await expectHub("Codex だけの役を Claude に", .failed("担当の役が型に無いか、その種類では担えません")) {
+        _ = try await hub2.createDirectPair(name: "x", folder: folder, members: [.claude, .codex], preset: "murder-mystery", duties: ["graphic", nil])
+    }
+    check(await hub2.snapshot().pairs.contains { $0.origin == .direct } == false && mockChildren().isEmpty,
+          "断ったときは、組を残さず、子も起動しない")
     do {
         let pairId = try await hub2.createDirectPair(name: "試し", folder: folder)
         snap = await hub2.snapshot()
