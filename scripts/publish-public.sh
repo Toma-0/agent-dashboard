@@ -8,6 +8,8 @@
 # 送り先は環境変数 PUBLIC_REMOTE（既定 https://github.com/Toma-0/agent-dashboard.git）。
 # 足して止めたい文字（マシン名・会社名など、ここに書くと公開されてしまうもの）は、
 # 環境変数 PUBLISH_DENY_PATTERNS に1行1つの正規表現（grep -E）で渡す。
+# 環境変数 PUBLISH_TAG を渡すと、公開側にその名前のタグも作る（main と同じ1回の push。すでにあれば止める）。
+# 環境変数 PUBLISH_NOTES_FILE を渡すと、そのファイル（公開側のリリースの文）も同じ形で確かめる。
 #
 # すること（#29 で公開側を作ったときと同じ書き換え。同じ commit は同じ ID になる）:
 #   1. 写しを作り、<写す commit> までの履歴だけにする
@@ -19,6 +21,7 @@
 #      - commit の文に「Claude-Session:」が残っていないか
 #      - 全部の版のファイルに、家のパス（/Users/<名前>/・/home/<名前>/）・個人のメールの形・PUBLISH_DENY_PATTERNS が無いか
 #      - 公開側の今の main が、書き換えた履歴の中にあるか（強制 push せずに足せるか）
+#      - PUBLISH_TAG のタグが公開側にまだ無いか。PUBLISH_NOTES_FILE に止めたい文字が無いか
 #   4. 公開側に無い commit の一覧を出す。--push のときだけ送る
 set -euo pipefail
 
@@ -120,7 +123,36 @@ if scan "$work/messages" "$deny"; then
   fail=1
 fi
 
+if [ -n "${PUBLISH_NOTES_FILE:-}" ]; then
+  cp "$PUBLISH_NOTES_FILE" "$work/notes"
+  if scan "$work/notes" "$deny"; then
+    echo "止めた: リリースの文が、消してはいけない文字の形に当たりました" >&2
+    fail=1
+  fi
+fi
+
 git fetch -q "$public_remote" main:refs/remotes/public/main
+tag="${PUBLISH_TAG:-}"
+if [ -n "$tag" ]; then
+  printf '%s\n' "$tag" > "$work/tag"
+  if scan "$work/tag" "$deny"; then
+    echo "止めた: タグの名前が、消してはいけない文字の形に当たりました" >&2
+    fail=1
+  elif ! git check-ref-format "refs/tags/$tag"; then
+    echo "止めた: タグの名前が使えません" >&2
+    fail=1
+  else
+    rc=0
+    git ls-remote --exit-code --tags "$public_remote" "refs/tags/$tag" > /dev/null || rc=$?
+    if [ "$rc" -eq 0 ]; then
+      echo "止めた: 公開側にタグ $tag がもうあります" >&2
+      fail=1
+    elif [ "$rc" -ne 2 ]; then
+      echo "止めた: 公開側のタグを確かめられませんでした（git $rc）" >&2
+      fail=1
+    fi
+  fi
+fi
 if ! git merge-base --is-ancestor public/main main; then
   echo "止めた: 公開側の main ($(git rev-parse --short public/main)) が、書き換えた履歴の中にありません（強制 push が要る形）" >&2
   fail=1
@@ -138,8 +170,16 @@ git log --reverse --format='  %h %s' public/main..main
 echo "変わるファイル:"
 git diff --stat public/main main | tail -n 50
 
+[ -n "$tag" ] && echo "作るタグ: $tag（$(git rev-parse --short main)）"
+
 if [ "$push" -eq 1 ]; then
-  git push "$public_remote" main:refs/heads/main
+  if [ -n "$tag" ]; then
+    git tag "$tag" main
+    # main とタグを、どちらも入るか、どちらも入らないかにする
+    git push --atomic "$public_remote" main:refs/heads/main "refs/tags/$tag:refs/tags/$tag"
+  else
+    git push "$public_remote" main:refs/heads/main
+  fi
   echo "送りました"
 else
   echo "送っていません（--push を付けると送ります）"

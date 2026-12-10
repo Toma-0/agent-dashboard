@@ -4,7 +4,11 @@
 # 要るもの（リポジトリの Settings → Secrets and variables → Actions）:
 #   PUBLIC_REPO_DEPLOY_KEY  公開リポジトリに書ける deploy key の秘密鍵（必須）
 #   PUBLISH_DENY_PATTERNS   足して止めたい文字の正規表現。1行1つ（任意。マシン名・会社名など、ファイルに書くと公開されるもの）
+#   PUBLIC_REPO_RELEASE_TOKEN  公開リポジトリだけに Contents の読み書きができる fine-grained token（任意）。
+#                              あれば、公開側にも同じ名前・同じ文のリリースを作る。無ければタグだけ作る
 #
+# リリースのときは、公開側に同じ名前のタグも作る（main と同じ1回の push。タグがもうあれば止まる）。
+# リリースの文も、ファイルと同じ形で確かめる。
 # 手で動かすとき（Actions → publish-public → Run workflow）は、既定で送らずに一覧だけ出す。
 name: publish-public
 
@@ -48,6 +52,10 @@ jobs:
           DO_PUSH: ${{ github.event_name == 'release' || inputs.push }}
           PUBLIC_REPO_DEPLOY_KEY: ${{ secrets.PUBLIC_REPO_DEPLOY_KEY }}
           PUBLISH_DENY_PATTERNS: ${{ secrets.PUBLISH_DENY_PATTERNS }}
+          RELEASE_NAME: ${{ github.event.release.name }}
+          RELEASE_BODY: ${{ github.event.release.body }}
+          RELEASE_PRERELEASE: ${{ github.event.release.prerelease }}
+          PUBLIC_REPO_RELEASE_TOKEN: ${{ secrets.PUBLIC_REPO_RELEASE_TOKEN }}
         run: |
           set -euo pipefail
           git config --global user.name "publish-public"
@@ -66,8 +74,25 @@ jobs:
             export GIT_SSH_COMMAND="ssh -i ~/.ssh/publish_key -o IdentitiesOnly=yes"
             export PUBLIC_REMOTE="git@github.com:Toma-0/agent-dashboard.git"
           fi
+          if [ "$GITHUB_EVENT_NAME" = "release" ]; then
+            export PUBLISH_TAG="$TARGET"
+            printf '%s\n' "$RELEASE_NAME" "$RELEASE_BODY" > "$RUNNER_TEMP/notes"
+            export PUBLISH_NOTES_FILE="$RUNNER_TEMP/notes"
+          fi
           if [ "$DO_PUSH" = "true" ]; then
             scripts/publish-public.sh "$TARGET" --push
+            if [ "$GITHUB_EVENT_NAME" = "release" ]; then
+              if [ -n "$PUBLIC_REPO_RELEASE_TOKEN" ]; then
+                printf '%s\n' "$RELEASE_BODY" > "$RUNNER_TEMP/body"
+                prerelease=()
+                [ "$RELEASE_PRERELEASE" = "true" ] && prerelease=(--prerelease)
+                GH_TOKEN="$PUBLIC_REPO_RELEASE_TOKEN" gh release create "$TARGET" \
+                  --repo Toma-0/agent-dashboard --verify-tag \
+                  --title "${RELEASE_NAME:-$TARGET}" --notes-file "$RUNNER_TEMP/body" "${prerelease[@]}"
+              else
+                echo "::warning::PUBLIC_REPO_RELEASE_TOKEN が無いので、公開側にはタグだけ作りました（リリースは作っていません）"
+              fi
+            fi
           else
             scripts/publish-public.sh "$TARGET"
           fi
