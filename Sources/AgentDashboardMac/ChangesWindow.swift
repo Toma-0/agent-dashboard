@@ -543,20 +543,26 @@ private struct DiffBody: View {
             Text(noteText(note)).foregroundStyle(DashboardTheme.muted)
         }
         if !diff.hunks.isEmpty {
-            ScrollView([.vertical, .horizontal]) {
-                LazyVStack(alignment: .leading, spacing: 0) {
-                    ForEach(Array(diff.hunks.enumerated()), id: \.offset) { _, hunk in
-                        Text(hunk.oldStart == 0 ? "今の \(hunk.newStart) 行目から" : "元の \(hunk.oldStart) 行目・今の \(hunk.newStart) 行目から")
-                            .font(.caption.monospaced())
-                            .foregroundStyle(DashboardTheme.sky)
-                            .padding(.vertical, 4)
-                            .padding(.leading, 6)
-                        ForEach(Array(hunk.lines.enumerated()), id: \.offset) { _, line in
-                            DiffLineRow(line: line)
+            // 縦横に動く ScrollView は、中身が枠より狭いと真ん中に、行が長いと途中から出ることがある（#128）。
+            // 中身を枠の幅以上にして左上に寄せ、最初は左上（行番号のある側）から見せる
+            GeometryReader { geometry in
+                ScrollView([.vertical, .horizontal]) {
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        ForEach(Array(diff.hunks.enumerated()), id: \.offset) { _, hunk in
+                            Text(hunk.oldStart == 0 ? "今の \(hunk.newStart) 行目から" : "元の \(hunk.oldStart) 行目・今の \(hunk.newStart) 行目から")
+                                .font(.caption.monospaced())
+                                .foregroundStyle(DashboardTheme.sky)
+                                .padding(.vertical, 4)
+                                .padding(.leading, 6)
+                            ForEach(Array(hunk.lines.enumerated()), id: \.offset) { _, line in
+                                DiffLineRow(line: line)
+                            }
                         }
                     }
+                    .padding(.bottom, 8)
+                    .frame(minWidth: geometry.size.width, minHeight: geometry.size.height, alignment: .topLeading)
                 }
-                .padding(.bottom, 8)
+                .defaultScrollAnchor(.topLeading)
             }
             .background(DashboardTheme.terminal)
         }
