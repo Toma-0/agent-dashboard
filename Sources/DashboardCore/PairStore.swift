@@ -16,12 +16,15 @@ public struct StoredMember: Codable, Equatable, Sendable {
     public var conversation: String?
     /// 動いた版（記録だけ）
     public var version: String?
+    /// 担当の役の名前（ワークスペースの役の型の役。例: pdm）。無ければ担当なし
+    public var duty: String?
 
-    public init(role: String, kind: String, conversation: String? = nil, version: String? = nil) {
+    public init(role: String, kind: String, conversation: String? = nil, version: String? = nil, duty: String? = nil) {
         self.role = role
         self.kind = kind
         self.conversation = conversation
         self.version = version
+        self.duty = duty
     }
 }
 
@@ -41,6 +44,8 @@ public struct StoredPair: Codable, Equatable, Sendable {
     public var members: [StoredMember]?
     /// アプリが作った worktree の元のリポジトリ（#67）。folder がその worktree。外すとき、変更が無ければ worktree を消す
     public var worktreeRepository: String?
+    /// 役の型の名前（例: development）。無ければ役の決まりを渡さない。型の中身は開くたびに読み直す
+    public var preset: String?
     /// その worktree に Git LFS のファイルがある（#84）。アプリは LFS を動かさずに作るので、中身の代わりにポインタが入っている。
     /// 開くたびに、子に「中身は git lfs pull で取る」と伝える
     public var worktreeLFS: Bool?

@@ -225,3 +225,92 @@ public enum RolePresets {
         text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 }
+
+/// 直接のワークスペースの人に、役の決まりとスキルを渡す用意。開くたびに、作業用の場所の roles/ に作り直す。
+/// Claude にはスキルを --plugin-dir のプラグインで、Codex には SKILL.md の中身を起動時の決まりに入れて渡す
+/// （Codex には、1回の起動だけにスキルの場所を足す指定が見つからないため）
+public enum RoleLaunch {
+    /// 組の1人（役の名前・種類・担当の役の名前）
+    public typealias Member = (role: MemberRole, kind: AgentKind, duty: String?)
+
+    /// 1人分の用意したもの
+    public struct Files: Equatable, Sendable {
+        /// 起動時の決まりに足す文のファイル
+        public let instructions: URL
+        /// Claude に --plugin-dir で渡すプラグインのフォルダ（スキルがある担当の Claude だけ）
+        public let plugin: URL?
+    }
+
+    /// その人の担当の役。担当が無い・型に無い・その種類では担えない（型の kinds を後から変えたときなど）なら nil（担当なしとして扱う）
+    public static func definition(of member: Member, in preset: RolePreset) -> RoleDefinition? {
+        member.duty.flatMap { duty in preset.roles.first { $0.id == duty && $0.allows(member.kind) } }
+    }
+
+    /// プラグインの名前（スキルの名前の頭に付く）
+    public static func pluginName(preset: RolePreset, role: RoleDefinition) -> String {
+        "role-\(preset.id)-\(role.id)"
+    }
+
+    /// 起動時の決まりに足す文（組の役の分担・自分の担当・スキル）。だれにも担当が無ければ nil。
+    /// plugin はスキルを読み込んだプラグインの名前（Claude）。nil なら、スキルの中身を文に入れる（Codex）
+    public static func instructions(preset: RolePreset, team: [Member], role: MemberRole, plugin: String?) -> String? {
+        let definitions = team.map { definition(of: $0, in: preset) }
+        guard definitions.contains(where: { $0 != nil }) else { return nil }
+        var lines = ["この組の役の分担（役の型「\(preset.name)」）:"]
+        for (member, definition) in zip(team, definitions) {
+            lines.append("- 役の名前 \(member.role.rawValue)（\(member.kind == .claude ? "Claude" : "Codex")）: \(definition?.name ?? "担当なし")")
+        }
+        guard let index = team.firstIndex(where: { $0.role == role }), let mine = definitions[index] else {
+            lines.append("あなたの担当は決まっていません。")
+            return lines.joined(separator: "\n")
+        }
+        lines.append("あなたの担当は「\(mine.name)」です。この担当ですること・守る決まりは、次のとおりです。")
+        lines.append(mine.duty)
+        guard !mine.skills.isEmpty else { return lines.joined(separator: "\n") }
+        if let plugin {
+            lines.append("この担当だけが使うスキルを読み込んであります（\(mine.skills.map { "\(plugin):\($0.name)" }.joined(separator: "・"))）。必要になったら使います。")
+            for skill in mine.skills {
+                lines.append("- スキル「\(skill.name)」の SKILL.md のほかのファイルの場所: \(skill.folder)")
+            }
+        } else {
+            lines.append("この担当だけが使うスキルは、次のとおりです。必要になったら、その手順に従います。")
+            for skill in mine.skills {
+                lines.append("### スキル「\(skill.name)」（SKILL.md のほかのファイルの場所: \(skill.folder)）")
+                lines.append(skill.text)
+            }
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    /// folder を作り直し、担当がある組では1人ずつ用意する。preset が nil なら、folder を消すだけ。
+    /// プラグインには、読んで確かめた SKILL.md の中身だけを書く（役のフォルダの hooks・.mcp.json などは読み込ませない）
+    public static func prepare(in folder: URL, preset: RolePreset?, team: [Member]) throws -> [MemberRole: Files] {
+        let manager = FileManager.default
+        if manager.fileExists(atPath: folder.path) { try manager.removeItem(at: folder) }
+        guard let preset else { return [:] }
+        try manager.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        var result: [MemberRole: Files] = [:]
+        for member in team {
+            let definition = RoleLaunch.definition(of: member, in: preset)
+            var plugin: (url: URL, name: String)?
+            if member.kind == .claude, let definition, !definition.skills.isEmpty {
+                let root = folder.appendingPathComponent("plugin-\(member.role.rawValue)")
+                let name = pluginName(preset: preset, role: definition)
+                let manifest = root.appendingPathComponent(".claude-plugin")
+                try manager.createDirectory(at: manifest, withIntermediateDirectories: true)
+                try JSONSerialization.data(withJSONObject: ["name": name]).write(to: manifest.appendingPathComponent("plugin.json"))
+                for skill in definition.skills {
+                    let skillFolder = root.appendingPathComponent("skills").appendingPathComponent(skill.name)
+                    try manager.createDirectory(at: skillFolder, withIntermediateDirectories: true)
+                    try Data(skill.text.utf8).write(to: skillFolder.appendingPathComponent("SKILL.md"))
+                }
+                plugin = (root, name)
+            }
+            guard let text = instructions(preset: preset, team: team, role: member.role, plugin: plugin?.name) else { continue }
+            let file = folder.appendingPathComponent("instructions-\(member.role.rawValue).md")
+            try Data(text.utf8).write(to: file)
+            result[member.role] = Files(instructions: file, plugin: plugin?.url)
+        }
+        return result
+    }
+}

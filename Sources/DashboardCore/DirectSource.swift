@@ -29,6 +29,7 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         /// 台本を家の絶対パスで書いた形は ~/ の指定では通らず、許可を求められた（288番、本物で確かめた）ので、その形も足す
         /// 2人には起動時に、相方への送り方（partnerInstructions）を渡す。Claude は --append-system-prompt、Codex は developerInstructions。
         /// 役と相方の種類は、渡す環境変数（AGENT_DASHBOARD_AGENT・AGENT_DASHBOARD_PARTNER_KIND）から読む（#26）
+        /// 担当の決まり（AGENT_DASHBOARD_ROLE_INSTRUCTIONS）があれば足し、Claude のスキル（AGENT_DASHBOARD_ROLE_PLUGIN）は --plugin-dir で渡す
         public static var live: Factory {
             let env = ProcessInfo.processInfo.environment
             let mockClaude = env["AGENT_DASHBOARD_MOCK_CLAUDE"].flatMap { $0.isEmpty ? nil : $0 }
@@ -43,13 +44,14 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
                                                                      "Bash(bash \(NSHomeDirectory())/.claude/cmux/scripts/set-task.sh:*)",
                                                                      "Bash(bash \(NSHomeDirectory())/.claude/cmux/scripts/board.sh:*)",
                                                                      "--append-system-prompt",
-                                                                     DirectSource.partnerInstructions(environment: childEnv, kind: .claude)]
+                                                                     DirectSource.launchInstructions(environment: childEnv, kind: .claude)]
+                                                                    + DirectSource.pluginArgs(environment: childEnv)
                                                                   : ["--scenario", "pair"],
                                      environment: childEnv)
                 },
                 codex: { childEnv in
                     CodexConnection(executable: mockCodex,
-                                    developerInstructions: DirectSource.partnerInstructions(environment: childEnv, kind: .codex),
+                                    developerInstructions: DirectSource.launchInstructions(environment: childEnv, kind: .codex),
                                     environment: childEnv,
                                     extraArgs: mockCodex == nil ? DirectSource.liveCodexArgs : [])
                 })
@@ -137,6 +139,8 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
     /// - AGENT_DASHBOARD_AGENT: 役 a〜e（notify.sh の送り主・set-task.sh の名前。#26）
     /// - AGENT_DASHBOARD_PARTNER_KIND: 相方の種類 claude か codex（2人の組の前の形。#26）
     /// - AGENT_DASHBOARD_TEAM: 組の全員の役と種類（例: a:claude,b:codex,c:codex。ほかの人への送り方の決まりを作るため）
+    /// - AGENT_DASHBOARD_ROLE_INSTRUCTIONS: 担当の決まりの文のファイル（役の型があるワークスペースだけ。RoleLaunch）
+    /// - AGENT_DASHBOARD_ROLE_PLUGIN: スキルのプラグインのフォルダ（スキルがある担当の Claude だけ）
     /// 場所は一時フォルダの中にする（Codex の workspaceWrite の隔離でも書けるように。~/.claude は書けない）
     /// 直接の組の2人に起動時に渡す決まり。cmux の組と同じ台本（notify.sh・set-task.sh）で、役の名前（a・b。#26）を使って
     /// 相方に作業を託し、返事を受け取れるようにする（cmux の外では cmux のコマンドが断られるため、使わないよう伝える）
@@ -201,6 +205,18 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         return partnerInstructions(role: role, kind: kind, partnerKind: partnerKind)
     }
 
+    /// 起動時に渡す決まり: 送り方の決まり（partnerInstructions）に、担当の決まり（AGENT_DASHBOARD_ROLE_INSTRUCTIONS のファイル）を足す
+    public static func launchInstructions(environment: [String: String], kind: AgentKind) -> String {
+        let base = partnerInstructions(environment: environment, kind: kind)
+        guard let path = environment[roleInstructionsEnvironment], let data = FileManager.default.contents(atPath: path),
+              let text = String(data: data, encoding: .utf8) else { return base }
+        return base + "\n\n" + text
+    }
+
+    /// Claude に足す引数: スキルのプラグイン（AGENT_DASHBOARD_ROLE_PLUGIN）があれば --plugin-dir で渡す（その起動だけに読み込む）
+    public static func pluginArgs(environment: [String: String]) -> [String] {
+        environment[rolePluginEnvironment].map { ["--plugin-dir", $0] } ?? []
+    }
     /// アプリが作った worktree に Git LFS のファイルがあるとき、子に渡す決まり（#84）
     public static let worktreeLFSInstructions = "- この作業のフォルダ（アプリが作った git の worktree）では、Git LFS のファイルが中身の代わりにポインタで入っている（アプリは安全のため LFS を動かさずに作った）。LFS のファイルの中身が要るときは、`git lfs pull` で取る。取れない（ネットにつながらない・git lfs が無いなど）ときは、ユーザーに伝える。"
 
@@ -251,6 +267,8 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
     public static let agentEnvironment = "AGENT_DASHBOARD_AGENT"
     public static let partnerKindEnvironment = "AGENT_DASHBOARD_PARTNER_KIND"
     public static let teamEnvironment = "AGENT_DASHBOARD_TEAM"
+    public static let roleInstructionsEnvironment = "AGENT_DASHBOARD_ROLE_INSTRUCTIONS"
+    public static let rolePluginEnvironment = "AGENT_DASHBOARD_ROLE_PLUGIN"
     /// アプリが作った worktree に Git LFS のファイルがあれば 1（#84）
     public static let worktreeLFSEnvironment = "AGENT_DASHBOARD_WORKTREE_LFS"
     public static var defaultWorkRoot: URL {
@@ -259,6 +277,8 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
     private let store: PairStore
     private let workRoot: URL
     private let factory: Factory
+    /// 役の型のフォルダ（RolePresets.load で読む）
+    private let presetsFolder: URL
     private var pairs: [String: Runtime] = [:]
     private var order: [String] = []
     /// 保存した一覧を読めなかった（このあいだは保存しない。ファイルはそのまま）
@@ -281,10 +301,11 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
     static let relayMaxBytes = 64 * 1024
 
     public init(store: PairStore = PairStore(), factory: Factory = .live, workRoot: URL = DirectSource.defaultWorkRoot,
-                board: WorkBoard? = WorkBoard()) {
+                board: WorkBoard? = WorkBoard(), presetsFolder: URL = RolePresets.defaultFolder) {
         self.store = store
         self.factory = factory
         self.workRoot = workRoot
+        self.presetsFolder = presetsFolder
         self.board = board
         do {
             for stored in try store.load() {
@@ -388,6 +409,25 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         return dir
     }
 
+    /// 担当の決まりを、作業用の場所の roles/ に作り直す。役の型が無い・担当の役が型に無いか担えないときは、その分を渡さずに開き、知らせを出す
+    private func prepareRoles(_ id: String, dir: URL, stored: StoredPair, team: [(role: MemberRole, kind: AgentKind)]) throws -> [MemberRole: RoleLaunch.Files] {
+        let saved = stored.resolvedMembers
+        let members: [RoleLaunch.Member] = team.map { member in
+            (role: member.role, kind: member.kind, duty: saved.first { $0.role == member.role.rawValue }?.duty)
+        }
+        var preset: RolePreset?
+        if let presetId = stored.preset {
+            preset = RolePresets.load(folder: presetsFolder).presets.first { $0.id == presetId }
+            if preset == nil {
+                pairs[id]?.relayWarning = "ワークスペース「\(stored.name)」: 役の型が見つからないので、担当の決まりを渡さずに開きました"
+            } else if let preset, members.contains(where: { $0.duty != nil && RoleLaunch.definition(of: $0, in: preset) == nil }) {
+                pairs[id]?.relayWarning = "ワークスペース「\(stored.name)」: 型に無いか、その種類では担えない担当があるので、その人は担当なしで開きました"
+            }
+        }
+        do { return try RoleLaunch.prepare(in: dir.appendingPathComponent("roles"), preset: preset, team: members) }
+        catch { throw PairHubError.failed("担当の決まりを用意できませんでした") }
+    }
+
     public func warning() async -> String? {
         loadError ?? saveWarning ?? worktreeWarning ?? order.lazy.compactMap { self.pairs[$0]?.relayWarning }.first
     }
@@ -410,13 +450,29 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         try await createPair(name: name, folder: folder, members: [a, b], worktree: worktree)
     }
 
-    /// 人数と種類を決めて作る。members は役 a・b・c… の順の種類（2〜5 人。RolePresets.maxMembers）
-    public func createPair(name: String, folder: URL, members kinds: [AgentKind], worktree: Bool = false) async throws -> String {
+    /// 人数と種類を決めて作る。members は役 a・b・c… の順の種類（2〜5 人。RolePresets.maxMembers）。
+    /// preset は役の型の名前。あれば duties に members と同じ順で担当の役の名前を入れる（nil は担当なし）。preset が nil なら duties は空
+    public func createPair(name: String, folder: URL, members kinds: [AgentKind], preset: String? = nil, duties: [String?] = [],
+                           worktree: Bool = false) async throws -> String {
         guard (2...RolePresets.maxMembers).contains(kinds.count) else {
             throw PairHubError.failed("人数は 2〜\(RolePresets.maxMembers) 人にしてください")
         }
         guard kinds.allSatisfy({ $0 == .claude || $0 == .codex }) else {
             throw PairHubError.failed("組み合わせは Claude か Codex から選んでください")
+        }
+        if let preset {
+            guard let found = RolePresets.load(folder: presetsFolder).presets.first(where: { $0.id == preset }) else {
+                throw PairHubError.failed("役の型が見つかりません")
+            }
+            guard duties.count == kinds.count else { throw PairHubError.failed("担当の数が人数と合いません") }
+            for (kind, duty) in zip(kinds, duties) {
+                guard let duty else { continue }
+                guard let role = found.roles.first(where: { $0.id == duty }), role.allows(kind) else {
+                    throw PairHubError.failed("担当の役が型に無いか、その種類では担えません")
+                }
+            }
+        } else if !duties.isEmpty {
+            throw PairHubError.failed("役の型を選ばずに担当は決められません")
         }
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: folder.path, isDirectory: &isDir), isDir.boolValue else {
@@ -442,12 +498,23 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         }
         let id = UUID().uuidString
         var stored = StoredPair(id: id, name: name, folder: (made?.folder ?? folder).path)
-        stored.members = zip(MemberRole.allCases, kinds).map { StoredMember(role: $0.rawValue, kind: $1.rawValue) }
+        stored.members = zip(MemberRole.allCases, kinds).enumerated().map { index, item in
+            StoredMember(role: item.0.rawValue, kind: item.1.rawValue, duty: preset == nil ? nil : duties[index])
+        }
+        stored.preset = preset
         stored.worktreeRepository = made?.repository.path
         stored.worktreeLFS = lfs ? true : nil
         // 作業用の場所を用意できてから登録する（194番 必須1。失敗しても組を残さない）
         let dir: URL
         do { dir = try prepareWorkDir(id) } catch { discardWorktree(); throw error }
+        // 担当の決まりも、登録する前に用意できるかを確かめる（開くときに作り直す）。できなければ組を残さない
+        do {
+            _ = try prepareRoles(id, dir: dir, stored: stored, team: zip(MemberRole.allCases, kinds).map { (role: $0, kind: $1) })
+        } catch {
+            try? FileManager.default.removeItem(at: dir)
+            discardWorktree()
+            throw error
+        }
         // 保存できてから一覧に入れる（182番 必須1）
         do { try persist(storedList() + [stored]) } catch {
             try? FileManager.default.removeItem(at: dir)
@@ -482,6 +549,8 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         let team: [(role: MemberRole, kind: AgentKind)] = MemberRole.allCases.compactMap { role in
             runtime.members[role].map { (role: role, kind: $0.kind) }
         }
+        // 担当の決まりも、今のつなぎを止める前に用意する。作れなければ起動しない
+        let roleFiles = try prepareRoles(id, dir: dir, stored: runtime.stored, team: team)
         for role in MemberRole.allCases {
             guard let old = runtime.members[role] else { continue }
             let kind = old.kind
@@ -493,6 +562,10 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
                                Self.agentEnvironment: role.rawValue, Self.teamEnvironment: Self.teamValue(team)]
             if team.count == 2, let partner = team.first(where: { $0.role != role }) {
                 environment[Self.partnerKindEnvironment] = partner.kind.rawValue
+            }
+            if let files = roleFiles[role] {
+                environment[Self.roleInstructionsEnvironment] = files.instructions.path
+                if let plugin = files.plugin { environment[Self.rolePluginEnvironment] = plugin.path }
             }
             if runtime.stored.worktreeLFS == true { environment[Self.worktreeLFSEnvironment] = "1" }
             let connection = kind == .claude ? factory.claude(environment) : factory.codex(environment)

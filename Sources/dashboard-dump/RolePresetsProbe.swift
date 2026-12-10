@@ -116,4 +116,89 @@ func rolePresetsProbe() {
           "空・数字やハイフンで始まる・大文字・空白・記号・.. ・/・全角は断る")
     check(RolePresets.isValidName(String(repeating: "a", count: 32)) && !RolePresets.isValidName(String(repeating: "a", count: 33)),
           "32 文字までは受け、33 文字は断る")
+
+    print("== 担当の決まり（RoleLaunch）")
+    guard let trpgPreset = trpg else { check(false, "足した型 zz-trpg が読めない"); return }
+    let skillsFolder = folder.appendingPathComponent("zz-trpg/roles/gm/skills").path
+    let team: [RoleLaunch.Member] = [(role: .a, kind: .claude, duty: "gm"), (role: .b, kind: .codex, duty: "artist"), (role: .c, kind: .codex, duty: nil)]
+    let header = """
+    この組の役の分担（役の型「TRPG 制作」）:
+    - 役の名前 a（Claude）: GM
+    - 役の名前 b（Codex）: 絵
+    - 役の名前 c（Codex）: 担当なし
+    """
+    let claudeText = header + """
+
+    あなたの担当は「GM」です。この担当ですること・守る決まりは、次のとおりです。
+    # GM
+    進行を決める。
+
+    この担当だけが使うスキルを読み込んであります（role-zz-trpg-gm:draw-map・role-zz-trpg-gm:write-rules）。必要になったら使います。
+    - スキル「draw-map」の SKILL.md のほかのファイルの場所: \(skillsFolder)/draw-map
+    - スキル「write-rules」の SKILL.md のほかのファイルの場所: \(skillsFolder)/write-rules
+    """
+    let codexGM = header + """
+
+    あなたの担当は「GM」です。この担当ですること・守る決まりは、次のとおりです。
+    # GM
+    進行を決める。
+
+    この担当だけが使うスキルは、次のとおりです。必要になったら、その手順に従います。
+    ### スキル「draw-map」（SKILL.md のほかのファイルの場所: \(skillsFolder)/draw-map）
+    ---
+    name: draw-map
+    ---
+    地図を描く。
+    ### スキル「write-rules」（SKILL.md のほかのファイルの場所: \(skillsFolder)/write-rules）
+    ルールを書く。
+    """
+    let artistText = header + "\nあなたの担当は「絵」です。この担当ですること・守る決まりは、次のとおりです。\n絵を作る。"
+    let noDutyText = header + "\nあなたの担当は決まっていません。"
+    check(RoleLaunch.instructions(preset: trpgPreset, team: team, role: .a, plugin: "role-zz-trpg-gm") == claudeText,
+          "Claude の GM: 分担・担当の AGENTS.md・読み込んだスキルの名前とフォルダ")
+    check(RoleLaunch.instructions(preset: trpgPreset, team: team, role: .a, plugin: nil) == codexGM,
+          "プラグインが無いとき（Codex）は、スキルの SKILL.md の中身を名前の順に入れる")
+    check(RoleLaunch.instructions(preset: trpgPreset, team: team, role: .b, plugin: nil) == artistText, "スキルが無い担当は、分担と AGENTS.md だけ")
+    check(RoleLaunch.instructions(preset: trpgPreset, team: team, role: .c, plugin: nil) == noDutyText, "担当なしの人には、分担と担当なしを伝える")
+    let nobody: [RoleLaunch.Member] = [(role: .a, kind: .claude, duty: nil), (role: .b, kind: .codex, duty: "missing")]
+    check(RoleLaunch.instructions(preset: trpgPreset, team: nobody, role: .a, plugin: nil) == nil, "だれにも（型にある）担当が無ければ、足す文は無い")
+    // 型の kinds を後から変えたときなど: Codex だけが担える「絵」を Claude が持っていても、担当なしとして扱う
+    let mismatch: [RoleLaunch.Member] = [(role: .a, kind: .claude, duty: "artist"), (role: .b, kind: .codex, duty: "gm")]
+    check(RoleLaunch.definition(of: mismatch[0], in: trpgPreset) == nil && RoleLaunch.definition(of: mismatch[1], in: trpgPreset)?.id == "gm",
+          "その種類では担えない担当は nil、担える担当は役を返す")
+    check(RoleLaunch.instructions(preset: trpgPreset, team: mismatch, role: .a, plugin: nil)
+          == "この組の役の分担（役の型「TRPG 制作」）:\n- 役の名前 a（Claude）: 担当なし\n- 役の名前 b（Codex）: GM\nあなたの担当は決まっていません。",
+          "担えない担当の人には、担当なしと伝える")
+
+    let roles = base.appendingPathComponent("work/roles")
+    do {
+        try FileManager.default.createDirectory(at: roles.appendingPathComponent("old"), withIntermediateDirectories: true)
+        let files = try RoleLaunch.prepare(in: roles, preset: trpgPreset, team: team)
+        check(Set(files.keys) == [.a, .b, .c], "3人とも用意した（\(files.keys.map(\.rawValue).sorted())）")
+        check(!FileManager.default.fileExists(atPath: roles.appendingPathComponent("old").path), "前に用意したものは消して作り直す")
+        func read(_ url: URL?) -> String? { url.flatMap { try? String(contentsOf: $0, encoding: .utf8) } }
+        check(read(files[.a]?.instructions) == claudeText && read(files[.b]?.instructions) == artistText && read(files[.c]?.instructions) == noDutyText,
+              "1人ずつの文のファイルの中身")
+        let plugin = roles.appendingPathComponent("plugin-a")
+        check(files[.a]?.plugin == plugin && files[.b]?.plugin == nil && files[.c]?.plugin == nil, "プラグインはスキルがある担当の Claude だけ")
+        check(read(plugin.appendingPathComponent(".claude-plugin/plugin.json")) == #"{"name":"role-zz-trpg-gm"}"#, "プラグインの名前は role-<型>-<役>")
+        check(read(plugin.appendingPathComponent("skills/draw-map/SKILL.md")) == "---\nname: draw-map\n---\n地図を描く。"
+              && read(plugin.appendingPathComponent("skills/write-rules/SKILL.md")) == "ルールを書く。", "プラグインのスキルは、読んだ SKILL.md の中身")
+        let pluginItems = (FileManager.default.enumerator(atPath: plugin.path)?.allObjects as? [String] ?? []).sorted()
+        check(pluginItems == [".claude-plugin", ".claude-plugin/plugin.json", "skills", "skills/draw-map", "skills/draw-map/SKILL.md",
+                              "skills/write-rules", "skills/write-rules/SKILL.md"],
+              "プラグインには SKILL.md だけを書き、ほかのファイル（template.txt）は写さない（\(pluginItems)）")
+        let env = [DirectSource.agentEnvironment: "a", DirectSource.teamEnvironment: "a:claude,b:codex,c:codex",
+                   DirectSource.roleInstructionsEnvironment: files[.a]!.instructions.path, DirectSource.rolePluginEnvironment: plugin.path]
+        let rule = DirectSource.teamInstructions(role: .a, team: [(role: .a, kind: .claude), (role: .b, kind: .codex), (role: .c, kind: .codex)])
+        check(DirectSource.launchInstructions(environment: env, kind: .claude) == rule + "\n\n" + claudeText, "起動時の決まりは、送り方の決まりのあとに担当の決まり")
+        check(DirectSource.pluginArgs(environment: env) == ["--plugin-dir", plugin.path], "Claude には --plugin-dir でプラグインを渡す")
+        var plain = env
+        plain[DirectSource.roleInstructionsEnvironment] = nil
+        plain[DirectSource.rolePluginEnvironment] = nil
+        check(DirectSource.launchInstructions(environment: plain, kind: .claude) == rule && DirectSource.pluginArgs(environment: plain).isEmpty,
+              "担当の決まりが無ければ、送り方の決まりだけで、--plugin-dir も渡さない")
+        let cleared = try RoleLaunch.prepare(in: roles, preset: nil, team: team)
+        check(cleared.isEmpty && !FileManager.default.fileExists(atPath: roles.path), "役の型が無ければ、用意したものを消すだけ")
+    } catch { check(false, "担当の決まりを用意できなかった（\(error)）") }
 }
