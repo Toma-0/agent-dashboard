@@ -20,6 +20,8 @@ public struct PermissionJudge: Sendable {
         public let mayAllow: Bool
         /// 規則が持ち主に回した理由（決まった文）
         public let ruleReason: String
+        /// 判定の claude に渡す CLAUDE_CONFIG_DIR（ワークスペースの Claude のアカウント。AgentAccounts）。nil はいつもの
+        public let claudeConfigDir: String?
 
         /// AI に全部を見せられる長さか。切って渡すと、見ていない中身まで許可することになるので、許可は持ち主へ（PR #100 の指摘）
         public var isComplete: Bool {
@@ -30,7 +32,7 @@ public struct PermissionJudge: Sendable {
         public var effectiveMayAllow: Bool { mayAllow && isComplete }
 
         public init(tool: String, target: String?, change: String?, detail: String?, cwd: String?, folder: String,
-                    mayAllow: Bool, ruleReason: String) {
+                    mayAllow: Bool, ruleReason: String, claudeConfigDir: String? = nil) {
             self.tool = tool
             self.target = target
             self.change = change
@@ -39,6 +41,7 @@ public struct PermissionJudge: Sendable {
             self.folder = folder
             self.mayAllow = mayAllow
             self.ruleReason = ruleReason
+            self.claudeConfigDir = claudeConfigDir
         }
     }
 
@@ -105,6 +108,7 @@ public struct PermissionJudge: Sendable {
                 // 子の2人と同じ環境（CMUX_ を除き、PATH を整える。Finder から開いても node などが見つかるように。PR #100 の指摘）
                 var parent = ProcessInfo.processInfo.environment.filter { !$0.key.hasPrefix("CMUX_") }
                 parent["PATH"] = LineProcess.childPath(parent["PATH"])
+                if let dir = input.claudeConfigDir, let key = AgentAccounts.environmentKey(.claude) { parent[key] = dir }
                 let environment = parent
                 let out: String? = await withCheckedContinuation { done in
                     DispatchQueue.global(qos: .utility).async {

@@ -111,7 +111,8 @@ final class DirectModel: ObservableObject {
     /// 作る。作った組を選ぶ。plan は人数・種類・役の型・担当（PairNameSheet で選ぶ）
     func create(name: String, folder: URL, plan: PairPlan, worktree: Bool) async throws {
         let id = try await hub.createDirectPair(name: name, folder: folder, members: plan.members.map(\.kind), preset: plan.preset,
-                                                duties: plan.preset == nil ? [] : plan.members.map(\.duty), worktree: worktree)
+                                                duties: plan.preset == nil ? [] : plan.members.map(\.duty),
+                                                accounts: plan.accounts, worktree: worktree)
         await refresh()
         select(id)
     }

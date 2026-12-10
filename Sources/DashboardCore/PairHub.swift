@@ -264,8 +264,10 @@ public enum PairCombination: String, CaseIterable, Sendable {
 /// 直接の組を管理できる持ち主
 public protocol ManagedPairSource: PairSource {
     func createPair(name: String, folder: URL, a: AgentKind, b: AgentKind, worktree: Bool) async throws -> String
-    /// 人数（2〜5）・種類・役の型・担当を決めて作る（members は役 a・b・c… の順。preset が nil なら duties は空）
-    func createPair(name: String, folder: URL, members: [AgentKind], preset: String?, duties: [String?], worktree: Bool) async throws -> String
+    /// 人数（2〜5）・種類・役の型・担当・アカウントを決めて作る（members は役 a・b・c… の順。preset が nil なら duties は空。
+    /// accounts は種類ごとの AgentAccount の id で、無い種類はいつもの）
+    func createPair(name: String, folder: URL, members: [AgentKind], preset: String?, duties: [String?],
+                    accounts: [AgentKind: String], worktree: Bool) async throws -> String
     func openPair(_ pairId: String) async throws
     func closePair(_ pairId: String) async throws
     func removePair(_ pairId: String) async throws
@@ -362,8 +364,9 @@ public actor PairHub {
 
     /// 人数・種類・役の型・担当を決めて作る（members は役 a・b・c… の順の種類。duties は members と同じ順の担当の役の名前で、nil は担当なし）
     public func createDirectPair(name: String, folder: URL, members: [AgentKind], preset: String?, duties: [String?],
-                                 worktree: Bool = false) async throws -> String {
-        try await managed().createPair(name: name, folder: folder, members: members, preset: preset, duties: duties, worktree: worktree)
+                                 accounts: [AgentKind: String] = [:], worktree: Bool = false) async throws -> String {
+        try await managed().createPair(name: name, folder: folder, members: members, preset: preset, duties: duties,
+                                       accounts: accounts, worktree: worktree)
     }
 
     /// 保存した会話で、つなぎ直す

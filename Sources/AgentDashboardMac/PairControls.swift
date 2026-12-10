@@ -14,6 +14,8 @@ struct PairPlan: Equatable {
     var preset: String?
     /// 役 a・b・c… の順（2〜5 人。RolePresets.maxMembers）
     var members: [Member] = [Member(kind: .claude), Member(kind: .codex)]
+    /// 種類ごとのアカウント（AgentAccount の id）。無い種類はいつもの
+    var accounts: [AgentKind: String] = [:]
 }
 
 /// 作成時はフォルダを選ぶ。名前変更時は対象の組を開いた時点で固定する。
@@ -36,6 +38,9 @@ struct PairNameSheet: View {
     @State private var installed: Set<AgentKind>?
     @State private var busy = false
     @State private var error: String?
+    /// 登録したアカウント（AccountStore）。読めなければ nil（いつものだけ選べる）
+    @State private var accountList: [AgentAccount]? = []
+    @State private var showingAccounts = false
 
     init(pair: PairState? = nil, save: @escaping (String, URL?, PairPlan, Bool) async throws -> Void) {
         self.pair = pair
@@ -62,6 +67,7 @@ struct PairNameSheet: View {
                     Text(folder?.path ?? "未選択").lineLimit(2).truncationMode(.middle)
                 }
                 memberPicker
+                accountPicker
                 // リポジトリの隣に、このワークスペース用の worktree を作る（#67）
                 Toggle("worktree を作る（リポジトリの隣に、このワークスペース用のフォルダとブランチを作る）", isOn: $worktree)
                     .disabled(isRepository != true)
@@ -104,6 +110,38 @@ struct PairNameSheet: View {
             let loaded = await Task.detached(priority: .userInitiated) { RolePresets.load() }.value
             presets = loaded.presets
             presetProblems = loaded.problems
+            await reloadAccounts()
+        }
+        .sheet(isPresented: $showingAccounts) {
+            AccountsSheet { Task { await reloadAccounts() } }
+        }
+    }
+
+    /// 種類ごとのアカウント（人にいる種類だけ）。作ったあとは変えられない
+    @ViewBuilder private var accountPicker: some View {
+        ForEach([AgentKind.claude, .codex].filter { kind in plan.members.contains { $0.kind == kind } }, id: \.self) { kind in
+            Picker("\(kindName(kind)) のアカウント", selection: Binding(get: { plan.accounts[kind] }, set: { plan.accounts[kind] = $0 })) {
+                Text("いつもの").tag(String?.none)
+                ForEach((accountList ?? []).filter { $0.agentKind == kind }) { Text($0.name).tag(Optional($0.id)) }
+            }
+        }
+        HStack {
+            if accountList == nil {
+                Text("アカウントの一覧（accounts.json）を読めませんでした").font(.caption).foregroundStyle(DashboardTheme.pink)
+            } else {
+                Text("アカウントはあとから変えられません").font(.caption).foregroundStyle(DashboardTheme.muted)
+            }
+            Spacer()
+            Button("アカウントを管理…") { showingAccounts = true }
+        }
+    }
+
+    /// ファイルを読むので画面の外で。登録から消えたものを選んでいたら、いつものに戻す
+    private func reloadAccounts() async {
+        let loaded = await Task.detached(priority: .userInitiated) { () -> [AgentAccount]? in try? AccountStore().load() }.value
+        accountList = loaded
+        for (kind, id) in plan.accounts where !(loaded ?? []).contains(where: { $0.id == id && $0.agentKind == kind }) {
+            plan.accounts[kind] = nil
         }
     }
 

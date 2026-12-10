@@ -56,6 +56,10 @@ public struct StoredPair: Codable, Equatable, Sendable {
     /// ワークスペースを作ったときのフォルダの HEAD のコミット。変更の一覧で「作ってから全部」の比べる元にする。
     /// この欄より前に作ったワークスペース・リポジトリでない・コミットが無いときは nil（「コミット前だけ」で見る）
     public var baseCommit: String?
+    /// Claude・Codex の人が使うアカウント（AgentAccount の id。AccountStore に登録したもの）。無ければいつもの（何も渡さない）。
+    /// 作るときに決め、あとから変えない（会話の記録がアカウントのフォルダの中にあるため）
+    public var claudeAccount: String?
+    public var codexAccount: String?
 
     /// 役 a・b・c… の順の人。members が無いときは、前の形の値から作る（a が Claude、b が Codex の2人）
     public var resolvedMembers: [StoredMember] {

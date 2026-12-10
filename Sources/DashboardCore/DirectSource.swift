@@ -142,6 +142,8 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         /// 最後に「使っている」と見えた時（開いた・送った・子から知らせが届いた・見回りで作業中・答え待ち・起動中・確かめ中と見えた）。
         /// 使っていない組を閉じる見回りで使う
         var lastBusy = ContinuousClock.now
+        /// 許可の AI 判定（PermissionJudge）に使う Claude のアカウントの設定フォルダ。開いたときに確かめたもの。nil はいつもの
+        var judgeAccountFolder: String?
 
         init(stored: StoredPair) {
             self.stored = stored
@@ -361,6 +363,8 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
     private let factory: Factory
     /// 役の型のフォルダ（RolePresets.load で読む）
     private let presetsFolder: URL
+    /// アカウントの登録（AgentAccounts。ワークスペースごとの会社用・個人用）
+    private let accounts: AccountStore
     private var pairs: [String: Runtime] = [:]
     private var order: [String] = []
     /// 保存した一覧を読めなかった（このあいだは保存しない。ファイルはそのまま）
@@ -383,8 +387,10 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
     static let relayMaxBytes = 64 * 1024
 
     public init(store: PairStore = PairStore(), factory: Factory = .live, workRoot: URL = DirectSource.defaultWorkRoot,
-                board: WorkBoard? = WorkBoard(), presetsFolder: URL = RolePresets.defaultFolder) {
+                board: WorkBoard? = WorkBoard(), presetsFolder: URL = RolePresets.defaultFolder,
+                accounts: AccountStore = AccountStore()) {
         self.store = store
+        self.accounts = accounts
         self.factory = factory
         self.workRoot = workRoot
         self.presetsFolder = presetsFolder
@@ -557,8 +563,9 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
 
     /// 人数と種類を決めて作る。members は役 a・b・c… の順の種類（2〜5 人。RolePresets.maxMembers）。
     /// preset は役の型の名前。あれば duties に members と同じ順で担当の役の名前を入れる（nil は担当なし）。preset が nil なら duties は空
+    /// accounts は種類ごとのアカウント（AgentAccount の id）。無い種類はいつもの。人にいない種類のアカウントは使わない（保存しない）
     public func createPair(name: String, folder: URL, members kinds: [AgentKind], preset: String? = nil, duties: [String?] = [],
-                           worktree: Bool = false) async throws -> String {
+                           accounts chosenAccounts: [AgentKind: String] = [:], worktree: Bool = false) async throws -> String {
         guard (2...RolePresets.maxMembers).contains(kinds.count) else {
             throw PairHubError.failed("人数は 2〜\(RolePresets.maxMembers) 人にしてください")
         }
@@ -579,6 +586,9 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         } else if !duties.isEmpty {
             throw PairHubError.failed("役の型を選ばずに担当は決められません")
         }
+        // アカウントは、登録にあって種類が合い、フォルダがある（ログインの命令を動かした）ものだけ。人にいない種類のアカウントは使わない
+        let usedAccounts = chosenAccounts.filter { kinds.contains($0.key) }
+        _ = try accountEnvironment(claude: usedAccounts[.claude], codex: usedAccounts[.codex])
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: folder.path, isDirectory: &isDir), isDir.boolValue else {
             throw PairHubError.failed("フォルダが見つかりません")
@@ -611,6 +621,8 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
             StoredMember(role: item.0.rawValue, kind: item.1.rawValue, duty: preset == nil ? nil : duties[index])
         }
         stored.preset = preset
+        stored.claudeAccount = usedAccounts[.claude]
+        stored.codexAccount = usedAccounts[.codex]
         stored.worktreeRepository = made?.repository.path
         stored.worktreeLFS = lfs ? true : nil
         // 作業用の場所を用意できてから登録する（194番 必須1。失敗しても組を残さない）
@@ -643,8 +655,12 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
     public func openPair(_ pairId: String) async throws {
         guard let id = Self.rawId(pairId), let runtime = pairs[id] else { throw PairHubError.notFound }
         let folder = URL(fileURLWithPath: runtime.stored.folder)
+        // アカウントのフォルダも、今のつなぎを止める前に確かめる。無ければ起動しない（いつものアカウントで動かしてしまわないため）
+        let accountEnv = try accountEnvironment(runtime.stored)
         // 作業用の場所は、今のつなぎを止める前に用意する。作れなければ起動しない（189番 必須3）
         let dir = try prepareWorkDir(id)
+        // 許可の AI 判定も、ワークスペースの Claude のアカウントで動かす（ユーザーさんが 2026-12-10 に決めた）
+        pairs[id]?.judgeAccountFolder = accountEnv[.claude]?[AgentAccounts.environmentKey(.claude) ?? ""]
         pairs[id]?.closed = false
         pairs[id]?.lastBusy = .now
         pairs[id]?.relayWarning = nil
@@ -660,13 +676,40 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         // 担当の決まりも、今のつなぎを止める前に用意する。作れなければ起動しない
         let roleFiles = try prepareRoles(id, dir: dir, stored: runtime.stored, team: team)
         for role in MemberRole.allCases where runtime.members[role] != nil {
-            startMember(id: id, role: role, folder: folder, dir: dir, team: team, roleFiles: roleFiles)
+            startMember(id: id, role: role, folder: folder, dir: dir, team: team, roleFiles: roleFiles, accounts: accountEnv)
         }
+    }
+
+    /// 種類ごとに、子に足す環境変数（CLAUDE_CONFIG_DIR・CODEX_HOME）。いつものアカウントの種類は入れない。
+    /// 選んだアカウントが登録から消えた・フォルダが無いときは投げる（黙っていつものアカウントで動かさない）
+    private func accountEnvironment(_ stored: StoredPair) throws -> [AgentKind: [String: String]] {
+        try accountEnvironment(claude: stored.claudeAccount, codex: stored.codexAccount)
+    }
+
+    private func accountEnvironment(claude: String?, codex: String?) throws -> [AgentKind: [String: String]] {
+        let chosen = [(AgentKind.claude, claude), (.codex, codex)].compactMap { kind, id in id.map { (kind, $0) } }
+        guard !chosen.isEmpty else { return [:] }
+        let registered: [AgentAccount]
+        do { registered = try accounts.load() } catch { throw PairHubError.failed("アカウントの一覧（accounts.json）を読めませんでした") }
+        var result: [AgentKind: [String: String]] = [:]
+        for (kind, accountId) in chosen {
+            let label = kind == .claude ? "Claude" : "Codex"
+            guard let account = registered.first(where: { $0.id == accountId && $0.agentKind == kind }),
+                  let key = AgentAccounts.environmentKey(kind) else {
+                throw PairHubError.failed("\(label) のアカウントが見つかりません")
+            }
+            var isDir: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: account.folder, isDirectory: &isDir), isDir.boolValue else {
+                throw PairHubError.failed("\(label) のアカウント「\(account.name)」のフォルダがありません。アカウントの画面のログインの命令を先に動かしてください")
+            }
+            result[kind] = [key: account.folder]
+        }
+        return result
     }
 
     /// 1人を起動する（開いていれば止めてから）。保存した会話の ID があれば再開し、選んだモデルがあれば渡す（#135）
     private func startMember(id: String, role: MemberRole, folder: URL, dir: URL, team: [(role: MemberRole, kind: AgentKind)],
-                             roleFiles: [MemberRole: RoleLaunch.Files]) {
+                             roleFiles: [MemberRole: RoleLaunch.Files], accounts accountEnv: [AgentKind: [String: String]]) {
         guard let runtime = pairs[id], let old = runtime.members[role] else { return }
         let saved = runtime.stored.resolvedMembers.first { $0.role == role.rawValue }
         let kind = old.kind
@@ -685,6 +728,8 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         }
         if runtime.stored.worktreeLFS == true { environment[Self.worktreeLFSEnvironment] = "1" }
         if let model = saved?.model { environment[Self.modelEnvironment] = model }
+        // アカウント（CLAUDE_CONFIG_DIR・CODEX_HOME）。いつものなら足さない
+        environment.merge(accountEnv[kind] ?? [:]) { _, new in new }
         let connection = kind == .claude ? factory.claude(environment) : factory.codex(environment)
         var member = Member(kind: kind)
         member.stopping = stopping
@@ -842,8 +887,10 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
             runtime.members[r].map { (role: r, kind: $0.kind) }
         }
         let roleFiles = try prepareRoles(id, dir: dir, stored: stored, team: team)
+        let accountEnv = try accountEnvironment(stored)
         pairs[id]?.lastBusy = .now
-        startMember(id: id, role: role, folder: URL(fileURLWithPath: stored.folder), dir: dir, team: team, roleFiles: roleFiles)
+        startMember(id: id, role: role, folder: URL(fileURLWithPath: stored.folder), dir: dir, team: team, roleFiles: roleFiles,
+                    accounts: accountEnv)
         addScreen(id, role, mark: "↻", "モデルを「\(model ?? "決まりのまま")」に変えて、つなぎ直しました（会話は続きから）")
     }
 
@@ -1957,7 +2004,8 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
                         let mayAllow = PermissionTriage.aiMayAllow(tool: tool, command: command, cwd: cwd, allowable: request.allowable,
                                                                    folder: folder, cwdMayHaveMoved: member.cwdMayHaveMoved)
                         let input = PermissionJudge.Input(tool: tool, target: command, change: request.change, detail: detail, cwd: cwd,
-                                                          folder: folder, mayAllow: mayAllow, ruleReason: reason)
+                                                          folder: folder, mayAllow: mayAllow, ruleReason: reason,
+                                                          claudeConfigDir: pairs[id]?.judgeAccountFolder)
                         member.advice[request.id] = PermissionAdvice(state: .judging)
                         if input.effectiveMayAllow { member.judging.insert(request.id) }
                         let requestId = request.id

@@ -27,6 +27,7 @@ git diff --check
 .build/debug/dashboard-dump --onboarding-probe
 .build/debug/dashboard-dump --changes-parse-probe --changes-probe
 .build/debug/dashboard-dump --progress-feel-probe
+.build/debug/dashboard-dump --accounts-mock-probe "$PWD/scripts/mock-claude.py" "$PWD/scripts/mock-codex.py"
 ```
 
 - 本物の Claude・Codex を動かす試し（`--claude-probe`・`--codex-probe`・`--relay-real-probe`・`--image-real-probe`・`--partner-real-probe`）は利用枠を使うので、ユーザーさんに聞いてから動かす。

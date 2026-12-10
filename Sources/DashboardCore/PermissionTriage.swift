@@ -504,7 +504,10 @@ public enum PermissionTriage {
     static func isSecretPath(_ resolved: String) -> Bool {
         let parts = resolved.split(separator: "/").map { $0.lowercased() }
         for (index, name) in parts.enumerated() {
+            // .claude-…・.codex-… は、ワークスペースごとのアカウントの設定フォルダ（AgentAccounts。ログインが入る）。
+            // .claude-plugin はプラグインの決まった名前なので除く
             if secretNames.contains(name) || name.hasPrefix(".env") || name.hasPrefix("id_rsa")
+                || (name.hasPrefix(".claude-") && name != ".claude-plugin") || name.hasPrefix(".codex-")
                 || name.hasPrefix("id_ed25519") || name.hasPrefix("id_ecdsa") || name.hasPrefix("id_dsa")
                 || secretExtensions.contains((name as NSString).pathExtension) { return true }
             if name == ".config", index + 1 < parts.count, secretConfigNames.contains(parts[index + 1]) { return true }

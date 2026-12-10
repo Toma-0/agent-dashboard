@@ -2962,6 +2962,13 @@ if let index = CommandLine.arguments.firstIndex(of: "--board-mock-probe"), index
     exit(probeFailures.isEmpty ? 0 : 1)
 }
 
+// --accounts-mock-probe <mock-claude.py> <mock-codex.py>: ワークスペースごとのアカウント（AccountsProbe.swift）。一覧を出す前に分かれる
+if let index = CommandLine.arguments.firstIndex(of: "--accounts-mock-probe"), index + 2 < CommandLine.arguments.count {
+    await accountsMockProbe(mockClaude: CommandLine.arguments[index + 1], mockCodex: CommandLine.arguments[index + 2])
+    print(probeFailures.isEmpty ? "合格" : "不合格: \(probeFailures.count) 件")
+    exit(probeFailures.isEmpty ? 0 : 1)
+}
+
 // --changes-parse-probe・--changes-probe: ワークスペースの変更の一覧と差分（ChangesProbe.swift）。一覧を出す前に分かれる
 if CommandLine.arguments.contains("--changes-parse-probe") || CommandLine.arguments.contains("--changes-probe") {
     if CommandLine.arguments.contains("--changes-parse-probe") { changesParseProbe() }
