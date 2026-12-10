@@ -1,5 +1,21 @@
 import Foundation
 
+/// 役だけが使うスキル（役のフォルダの skills/<スキルの名前>/SKILL.md）
+public struct RoleSkill: Codable, Equatable, Sendable {
+    /// スキルの名前（フォルダの名前。英小文字・数字・ハイフン）
+    public let name: String
+    /// スキルのフォルダの場所（SKILL.md のほかのファイルも、ここにある）
+    public let folder: String
+    /// SKILL.md の中身
+    public let text: String
+
+    public init(name: String, folder: String, text: String) {
+        self.name = name
+        self.folder = folder
+        self.text = text
+    }
+}
+
 /// 役の型の1つの役（例: PJM・シナリオライター）
 public struct RoleDefinition: Codable, Equatable, Sendable {
     /// 役の名前（英小文字・数字・ハイフン。相方への送り方の宛先にも使うので、この形だけ受ける）
@@ -10,12 +26,15 @@ public struct RoleDefinition: Codable, Equatable, Sendable {
     public let duty: String
     /// この役を担える種類（claude・codex）。無ければどちらでも
     public let kinds: [String]?
+    /// この役だけが使うスキル（名前の順）。アプリに入っている型では空
+    public let skills: [RoleSkill]
 
-    public init(id: String, name: String, duty: String, kinds: [String]? = nil) {
+    public init(id: String, name: String, duty: String, kinds: [String]? = nil, skills: [RoleSkill] = []) {
         self.id = id
         self.name = name
         self.duty = duty
         self.kinds = kinds
+        self.skills = skills
     }
 
     /// この種類が担えるか
@@ -45,11 +64,16 @@ public struct RolePreset: Codable, Equatable, Sendable {
 ///     presets/<型の名前>/
 ///       preset.json              {"name": "表示名", "roles": [{"id": "役の名前", "name": "表示名", "kinds": ["codex"]}]}（kinds は無くてよい）
 ///       roles/<役の名前>/AGENTS.md  この役がすること・守る決まり
+///       roles/<役の名前>/skills/<スキルの名前>/SKILL.md  この役だけが使うスキル（無くても、いくつでもよい）
 public enum RolePresets {
     /// 1つのワークスペースの人数の上限
     public static let maxMembers = 5
     /// AGENTS.md の大きさの上限（起動時の決まりに入れるので、大きすぎるものは受けない）
     public static let maxAgentsBytes = 32 * 1024
+    /// 1つの役のスキルの数の上限
+    public static let maxSkills = 20
+    /// SKILL.md の大きさの上限（Codex には中身を起動時の決まりに入れるので、大きすぎるものは受けない）
+    public static let maxSkillBytes = 32 * 1024
 
     public static var defaultFolder: URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -129,7 +153,8 @@ public enum RolePresets {
         return (presets, problems)
     }
 
-    /// 型のフォルダを1つ読む。preset.json が読めない・役の名前の形が違う・AGENTS.md が読めない（無い・大きすぎる・UTF-8 でない）ときは nil
+    /// 型のフォルダを1つ読む。preset.json が読めない・役の名前の形が違う・AGENTS.md が読めない（無い・大きすぎる・UTF-8 でない）・
+    /// スキルが読めないときは nil
     static func read(id: String, at folder: URL) -> RolePreset? {
         guard let data = try? Data(contentsOf: folder.appendingPathComponent("preset.json")),
               let file = try? JSONDecoder().decode(PresetFile.self, from: data) else { return nil }
@@ -137,9 +162,10 @@ public enum RolePresets {
         for role in file.roles {
             // 役の名前はフォルダの名前に使うので、形を確かめてから場所を作る（../ などで外を読まないように）
             guard isValidName(role.id) else { return nil }
-            let agents = folder.appendingPathComponent("roles").appendingPathComponent(role.id).appendingPathComponent("AGENTS.md")
-            guard let text = readText(agents) else { return nil }
-            roles.append(RoleDefinition(id: role.id, name: role.name, duty: text, kinds: role.kinds))
+            let roleFolder = folder.appendingPathComponent("roles").appendingPathComponent(role.id)
+            guard let text = readText(roleFolder.appendingPathComponent("AGENTS.md"), maxBytes: maxAgentsBytes),
+                  let skills = readSkills(roleFolder.appendingPathComponent("skills")) else { return nil }
+            roles.append(RoleDefinition(id: role.id, name: role.name, duty: text, kinds: role.kinds, skills: skills))
         }
         return RolePreset(id: id, name: file.name, roles: roles)
     }
@@ -172,8 +198,26 @@ public enum RolePresets {
         let roles: [Role]
     }
 
-    private static func readText(_ url: URL) -> String? {
-        guard let data = try? Data(contentsOf: url), data.count <= maxAgentsBytes else { return nil }
+    /// 役の skills フォルダを読む。無ければ空。. で始まるものは見ない。スキルの名前の形が違う・SKILL.md が読めない（無い・空・大きすぎる・
+    /// UTF-8 でない）・数が上限を超えるときは nil
+    static func readSkills(_ folder: URL) -> [RoleSkill]? {
+        var isFolder: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: folder.path, isDirectory: &isFolder) else { return [] }
+        guard isFolder.boolValue, let names = try? FileManager.default.contentsOfDirectory(atPath: folder.path) else { return nil }
+        let visible = names.filter { !$0.hasPrefix(".") }.sorted()
+        guard visible.count <= maxSkills else { return nil }
+        var skills: [RoleSkill] = []
+        for name in visible {
+            guard isValidName(name) else { return nil }
+            let skillFolder = folder.appendingPathComponent(name)
+            guard let text = readText(skillFolder.appendingPathComponent("SKILL.md"), maxBytes: maxSkillBytes), !isBlank(text) else { return nil }
+            skills.append(RoleSkill(name: name, folder: skillFolder.path, text: text))
+        }
+        return skills
+    }
+
+    private static func readText(_ url: URL, maxBytes: Int) -> String? {
+        guard let data = try? Data(contentsOf: url), data.count <= maxBytes else { return nil }
         return String(data: data, encoding: .utf8)
     }
 

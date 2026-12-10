@@ -48,6 +48,10 @@ func rolePresetsProbe() {
     write("zz-trpg/roles/artist/AGENTS.md", "絵を作る。")
     write("aa-solo/preset.json", #"{"name": "一人", "roles": [{"id": "dev", "name": "実装"}]}"#)
     write("aa-solo/roles/dev/AGENTS.md", "作る。")
+    write("zz-trpg/roles/gm/skills/write-rules/SKILL.md", "ルールを書く。")
+    write("zz-trpg/roles/gm/skills/draw-map/SKILL.md", "---\nname: draw-map\n---\n地図を描く。")
+    write("zz-trpg/roles/gm/skills/draw-map/template.txt", "x")
+    write("zz-trpg/roles/gm/skills/.DS_Store", "x")
     // 合わない型
     write("Bad Name/preset.json", #"{"name": "名前の形が違う", "roles": [{"id": "a", "name": "A"}]}"#)
     write("Bad Name/roles/a/AGENTS.md", "x")
@@ -67,6 +71,17 @@ func rolePresetsProbe() {
     write("bad-kind/preset.json", #"{"name": "種類が違う", "roles": [{"id": "a", "name": "A", "kinds": ["watcher"]}]}"#)
     write("bad-kind/roles/a/AGENTS.md", "x")
     write(".DS_Store", "x")
+    // 合わないスキル
+    for (preset, path, text) in [("bad-skill-name", "Skill Name/SKILL.md", "x"), ("no-skill-md", "a-skill/README.md", "x"),
+                                 ("blank-skill", "a-skill/SKILL.md", " \n"),
+                                 ("big-skill", "a-skill/SKILL.md", String(repeating: "a", count: RolePresets.maxSkillBytes + 1))] {
+        write("\(preset)/preset.json", #"{"name": "スキルが合わない", "roles": [{"id": "a", "name": "A"}]}"#)
+        write("\(preset)/roles/a/AGENTS.md", "x")
+        write("\(preset)/roles/a/skills/\(path)", text)
+    }
+    write("too-many-skills/preset.json", #"{"name": "スキルが多すぎる", "roles": [{"id": "a", "name": "A"}]}"#)
+    write("too-many-skills/roles/a/AGENTS.md", "x")
+    for index in 0...RolePresets.maxSkills { write("too-many-skills/roles/a/skills/s\(index)/SKILL.md", "x") }
 
     let loaded = RolePresets.load(folder: folder)
     check(loaded.presets.map(\.id) == ["development", "murder-mystery", "aa-solo", "zz-trpg"],
@@ -75,12 +90,20 @@ func rolePresetsProbe() {
     check(trpg?.name == "TRPG 制作" && trpg?.roles.map(\.id) == ["gm", "artist"], "足した型の表示名と役は preset.json の順")
     check(trpg?.roles.first?.duty == "# GM\n進行を決める。\n", "役の説明は AGENTS.md の中身そのまま")
     check(trpg?.roles.last?.allows(.claude) == false, "足した型の種類の指定も効く")
+    let skills = trpg?.roles.first?.skills ?? []
+    check(skills.map(\.name) == ["draw-map", "write-rules"], "スキルは名前の順で、. で始まるものは見ない（\(skills.map(\.name))）")
+    check(skills.first?.text == "---\nname: draw-map\n---\n地図を描く。", "スキルの中身は SKILL.md そのまま")
+    check(skills.first?.folder == folder.appendingPathComponent("zz-trpg/roles/gm/skills/draw-map").path, "スキルのフォルダの場所を持つ")
+    check(trpg?.roles.last?.skills.isEmpty == true && builtIn.allSatisfy { $0.roles.allSatisfy(\.skills.isEmpty) },
+          "skills フォルダが無い役・アプリに入っている型のスキルは空")
     check(loaded.presets.first?.name == "開発", "アプリの型と同じ名前の型では、アプリの型を置き換えない")
-    let expected: [RolePresets.Problem] = [.invalidPreset(folder: nil), .invalidPreset(folder: "bad-kind"), .invalidPreset(folder: "big-agents"),
-                                            .invalidPreset(folder: "blank-agents"), .invalidPreset(folder: "broken-json"),
-                                            .duplicatePreset(folder: "development"), .invalidPreset(folder: "escape"),
-                                            .invalidPreset(folder: "no-agents"), .invalidPreset(folder: "no-json"),
-                                            .invalidPreset(folder: "no-roles"), .invalidPreset(folder: "same-role")]
+    let expected: [RolePresets.Problem] = [.invalidPreset(folder: nil), .invalidPreset(folder: "bad-kind"), .invalidPreset(folder: "bad-skill-name"),
+                                            .invalidPreset(folder: "big-agents"), .invalidPreset(folder: "big-skill"),
+                                            .invalidPreset(folder: "blank-agents"), .invalidPreset(folder: "blank-skill"),
+                                            .invalidPreset(folder: "broken-json"), .duplicatePreset(folder: "development"),
+                                            .invalidPreset(folder: "escape"), .invalidPreset(folder: "no-agents"), .invalidPreset(folder: "no-json"),
+                                            .invalidPreset(folder: "no-roles"), .invalidPreset(folder: "no-skill-md"),
+                                            .invalidPreset(folder: "same-role"), .invalidPreset(folder: "too-many-skills")]
     check(loaded.problems == expected, "合わない型・重なる型を、フォルダの名前の順に知らせる（\(loaded.problems.count) 件）")
     check(loaded.problems.allSatisfy { !$0.description.contains("Bad Name") && !$0.description.contains("../") },
           "名前の形が違うフォルダの名前・ファイルの中身は、知らせの文に入れない")
