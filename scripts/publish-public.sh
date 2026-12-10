@@ -76,7 +76,7 @@ return re.sub(rb"(?m)^Claude-Session:.*\n?", b"", message)
 # パイプで grep -q に渡すと、当たったところで grep が先に終わり、書く側が SIGPIPE で落ちて pipefail で「当たらない」に見えるので、
 # いったんファイルに書いてから読む
 # 当たった文字のうち、試しでよく使う置き場の名前（/Users/me/ など。だれの家でもないもの）だけなら、当たらないとみなす
-allowed_hit='^/(Users|home)/(me|user|you|example|test|alice|bob|name)/$'
+allowed_hit='^/(Users|home)/(me|user|you|someone|example|test|alice|bob|name)/$'
 scan() {
   local rc=0
   grep -IoE "$2" "$1" > "$work/hits" || rc=$?
