@@ -37,7 +37,7 @@ struct DirectPanePreview<Controls: View>: View {
         return PanePreview(kind: member.target.agent, title: title, status: member.status, selected: selected,
                            titleDetail: member.task ?? "", watched: false, ctx: member.contextPercent,
                            fiveHour: member.fiveHour, sevenDay: member.sevenDay, progress: member.progress,
-                           chat: rows, wrapsChat: true, sections: sections, select: select, controls: controls)
+                           chat: rows, wrapsChat: true, marksHuman: true, sections: sections, select: select, controls: controls)
             .task(id: member.target) {
                 while !Task.isCancelled {
                     let next: [String]
@@ -63,6 +63,8 @@ private struct PanePreview<Controls: View>: View {
     let progress: TaskProgress?
     let chat: [String]
     var wrapsChat = false
+    /// 人が送った文に色を付ける（直接のワークスペースだけ。#99）
+    var marksHuman = false
     let sections: ScreenSections
     let select: () -> Void
     @ViewBuilder let controls: () -> Controls
@@ -140,7 +142,8 @@ private struct PanePreview<Controls: View>: View {
                 let height = geometry.size.height
                 VStack(alignment: .leading, spacing: 0) {
                     HStack(spacing: 0) {
-                        PaneTerminal(lines: chat, kind: kind, muted: watched, wrapsLines: wrapsChat, select: select)
+                        PaneTerminal(lines: chat, kind: kind, muted: watched, wrapsLines: wrapsChat,
+                                     marksHuman: marksHuman, select: select)
                             .frame(maxHeight: .infinity)
                             .accessibilityLabel("\(title ?? kindName(kind)) のチャット")
                         if kind != .watcher {
@@ -547,13 +550,39 @@ enum PreviewTypography {
         }?.1
     }
 
-    static func text(_ lines: [String], kind: AgentKind, muted: Bool, wrapsLines: Bool = false) -> NSAttributedString {
+    /// 直接のワークスペースの画面で、人が送った文か（#99）。DirectSource は送った文を「› 」で始め、2行目からは「  」で字下げする。
+    /// 「› 」で始まっても、取り次ぎ（[Claude から]・[相方から]）・作業表（[作業表から]）・つながりの確かめは AI かアプリが送った文
+    static func humanBlock(starting line: String) -> Bool {
+        guard line == "›" || line.hasPrefix("› ") else { return false }
+        let body = line.dropFirst(2)
+        return !(body.hasPrefix("[つながりの確かめ] ")
+            || body.range(of: #"^\[[^\]\n]*から\] "#, options: .regularExpression) != nil)
+    }
+
+    /// marksHuman: 人が送った文のまとまりに背景の色を付ける（直接のワークスペースの画面だけ。#99）
+    static func text(_ lines: [String], kind: AgentKind, muted: Bool, wrapsLines: Bool = false,
+                     marksHuman: Bool = false) -> NSAttributedString {
         let result = NSMutableAttributedString()
         let paragraph = NSMutableParagraphStyle()
         paragraph.minimumLineHeight = lineHeight
         paragraph.lineBreakMode = wrapsLines ? .byWordWrapping : .byClipping
         let bold = NSFont.monospacedSystemFont(ofSize: 12, weight: .semibold)
+        var human = false
         for (index, line) in lines.enumerated() {
+            if marksHuman {
+                // 印の行でまとまりが変わる。字下げの行は前のまとまりの続き
+                if !line.hasPrefix("  ") { human = humanBlock(starting: line) }
+                if human {
+                    let value = line + (index == lines.count - 1 ? "" : "\n")
+                    result.append(NSAttributedString(string: value, attributes: [
+                        .font: line.hasPrefix("›") ? bold : font,
+                        .foregroundColor: rgb(0xFFE3F6),
+                        .backgroundColor: rgb(0x4A2452),
+                        .paragraphStyle: paragraph,
+                    ]))
+                    continue
+                }
+            }
             let tone = tone(for: line, kind: kind)
             let foreground: NSColor
             switch tone {

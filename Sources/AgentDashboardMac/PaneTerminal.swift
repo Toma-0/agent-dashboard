@@ -8,9 +8,13 @@ struct PaneTerminal: NSViewRepresentable {
     let muted: Bool
     var followsBottom = true
     var wrapsLines = false
+    /// 人が送った文に色を付ける（#99）
+    var marksHuman = false
     let select: () -> Void
 
-    func makeCoordinator() -> Coordinator { Coordinator(followsBottom: followsBottom, wrapsLines: wrapsLines) }
+    func makeCoordinator() -> Coordinator {
+        Coordinator(followsBottom: followsBottom, wrapsLines: wrapsLines, marksHuman: marksHuman)
+    }
 
     func makeNSView(context: Context) -> NSScrollView {
         Self.makeScroll(coordinator: context.coordinator)
@@ -79,9 +83,11 @@ struct PaneTerminal: NSViewRepresentable {
         let followsBottom: Bool
 
         let wrapsLines: Bool
+        let marksHuman: Bool
 
-        init(followsBottom: Bool = true, wrapsLines: Bool = false) {
+        init(followsBottom: Bool = true, wrapsLines: Bool = false, marksHuman: Bool = false) {
             self.wrapsLines = wrapsLines
+            self.marksHuman = marksHuman
             self.followsBottom = followsBottom
         }
 
@@ -116,7 +122,8 @@ struct PaneTerminal: NSViewRepresentable {
             guard !followsBottom || shown == nil || text.bounds.maxY - visible.maxY <= 2 else { return }
             applying = true
             defer { applying = false }
-            text.textStorage?.setAttributedString(PreviewTypography.text(latest.lines, kind: latest.kind, muted: latest.muted, wrapsLines: wrapsLines))
+            text.textStorage?.setAttributedString(PreviewTypography.text(latest.lines, kind: latest.kind, muted: latest.muted,
+                                                                         wrapsLines: wrapsLines, marksHuman: marksHuman))
             if let layout = text.layoutManager, let container = text.textContainer {
                 layout.ensureLayout(for: container)
                 let used = layout.usedRect(for: container)
