@@ -626,7 +626,9 @@ public final class CodexConnection: AgentConnection, @unchecked Sendable {
             kind = .permission(tool: "command", command: command, cwd: params["cwd"] as? String, detail: params["reason"] as? String)
             // 許可できるのは、次をすべて満たすものだけ（175番 必須2）。ほかは拒否だけ
             // - 命令が空でない文字列。種類が command（無い・型ちがいは不可）
-            // - 実行場所が、会話を始めたときに確かめた作業場所と同じ（無い・型ちがい・別の場所は不可）
+            // - 実行場所が、今ある場所として読める（無い・型ちがい・たどれない場所は不可）。
+            //   作業場所の外（別の worktree など）でもよい。その場所は画面に出し、PermissionTriage が必ず持ち主に回す
+            //   （AI・自動では許可しない）。外の命令が拒否しか押せず、commit・push が止まっていたため
             // - 追加の権限・ネットワークの許可が付いていない
             // - 返せる判断が無い、または一覧で accept を含む（一覧でない形は不可）
             let decisionsOK: Bool
@@ -637,7 +639,7 @@ public final class CodexConnection: AgentConnection, @unchecked Sendable {
             } else {
                 decisionsOK = false
             }
-            let cwdOK = (params["cwd"] as? String).flatMap(Self.realPath).map { $0 == threadCwd } ?? false
+            let cwdOK = (params["cwd"] as? String).flatMap(Self.realPath) != nil
             allowable = command.map { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? false
                 && params["kind"] as? String == "command"
                 && cwdOK

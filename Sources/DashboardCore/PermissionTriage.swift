@@ -29,7 +29,11 @@ public enum PermissionTriage {
             return .human(reason: "ファイルを書き換えます", highRisk: false)
         case "Bash", "command":
             guard let command else { return .human(reason: "命令が届いていません", highRisk: false) }
-            let verdict = classifyCommand(command, folder: cwd ?? folder)
+            // 作業フォルダの外で動く命令（Codex が別の worktree で commit するなど）は、中身によらず持ち主へ
+            if let cwd, !(isInside(cwd, folder: folder) || realPath(cwd) == realPath(folder)) {
+                return .human(reason: "作業フォルダの外で動く命令です", highRisk: true)
+            }
+            let verdict = classifyCommand(command, folder: cwd ?? folder, originFolder: folder)
             if verdict.isAutoAllow, cwd == nil, cwdMayHaveMoved {
                 return .human(reason: "前に読むだけと決められない命令を許可したので、どこで動くか決められません", highRisk: false)
             }
@@ -116,7 +120,9 @@ public enum PermissionTriage {
     /// gh api で付けてよい旗（-X・-f・-F・--input などを付けると書き込みになるので、ここにないものは持ち主へ）
     static let ghApiFlags: Set<String> = ["--paginate", "-i", "--include", "--silent", "--slurp"]
 
-    static func classifyCommand(_ command: String, folder: String) -> Verdict {
+    /// originFolder: 組の作業フォルダ。gh を自動で許可するのは、命令を動かす場所（folder）の origin が、組の作業フォルダの origin と
+    /// 同じときだけ（中の子リポジトリ・submodule で、別の origin のリポジトリを読ませないため。PR #108 の指摘）
+    static func classifyCommand(_ command: String, folder: String, originFolder: String? = nil) -> Verdict {
         let trimmed = command.trimmingCharacters(in: .whitespaces)
         let words = trimmed.split(separator: " ").map(String.init)
         guard let head = words.first else { return .human(reason: "命令が空です", highRisk: false) }
@@ -141,7 +147,9 @@ public enum PermissionTriage {
         case "git":
             readOnly = gitIsReadOnly(args, folder: folder)
         case "gh":
-            readOnly = ghIsReadOnly(args, repo: githubRepo(folder: folder))
+            let repo = githubRepo(folder: folder)
+            let sameOrigin = originFolder.map { githubRepo(folder: $0) == repo } ?? true
+            readOnly = ghIsReadOnly(args, repo: sameOrigin ? repo : nil)
         default:
             readOnly = false
         }

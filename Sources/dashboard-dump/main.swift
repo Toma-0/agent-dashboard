@@ -1794,16 +1794,21 @@ if let index = CommandLine.arguments.firstIndex(of: "--codex-mock-probe"), index
         } else { check(false, "確認が届かなかった") }
     } catch { check(false, "approval-extra: \(error)") }
 
-    print("== approval-bad: 場所が無い・別の場所・種類の型ちがい・種類が無い・空の命令・判断の一覧が一覧でない → どれも許可できない")
+    print("== approval-bad: 場所が無い・種類の型ちがい・種類が無い・空の命令・判断の一覧が一覧でない → 許可できない。作業場所の外（/）は許可できる形")
     do {
         let (c, log, folder) = make("approval-bad")
         try c.start(folder: folder, resume: nil)
         try c.send("go")
         _ = await log.wait(from: 0, timeout: 10, { _ in log.names(from: 0).filter { $0.hasPrefix("request(") }.count >= 6 })
         let rs = log.all.compactMap { if case .request(let r) = $0 { return r } else { return nil } }
-        check(rs.count == 6 && rs.allSatisfy { !$0.allowable }, "6件とも許可できない形と判定（\(rs.map(\.allowable))）")
+        let outside = rs.filter { if case .permission(_, _, "/"?, _) = $0.kind { return true } else { return false } }
+        check(rs.count == 6 && outside.count == 1 && outside.allSatisfy(\.allowable)
+              && rs.filter { !outside.map(\.id).contains($0.id) }.allSatisfy { !$0.allowable },
+              "作業場所の外の1件だけ許可できる形、ほかの5件は許可できない形と判定（\(rs.map(\.allowable))）")
         for r in rs {
-            expectThrow("許可 \(r.id)", .notAllowable) { try c.decide(requestId: r.id, generation: r.generation, allow: true) }
+            if !r.allowable {
+                expectThrow("許可 \(r.id)", .notAllowable) { try c.decide(requestId: r.id, generation: r.generation, allow: true) }
+            }
             try c.decide(requestId: r.id, generation: r.generation, allow: false)
         }
         _ = await log.wait(from: 0, timeout: 10, isTurnEnd)
@@ -2885,6 +2890,19 @@ if CommandLine.arguments.contains("--triage-probe") {
     if case .human(_, false) = verdict("Bash", "ls", allowable: false) { check(true, "許可できない形は、読むだけでも持ち主へ") }
     else { check(false, "許可できない形は、読むだけでも持ち主へ") }
     check(verdict("command", "ls", cwd: dir).isAutoAllow, "Codex の command も同じ規則")
+    check(verdict("command", "ls", cwd: "/") == .human(reason: "作業フォルダの外で動く命令です", highRisk: true),
+          "Codex の command で、場所が作業フォルダの外 → 読むだけでも持ち主へ（特に気をつけて）")
+    check(verdict("command", "git commit -m x", cwd: "/") == .human(reason: "作業フォルダの外で動く命令です", highRisk: true),
+          "作業フォルダの外の commit も持ち主へ（許可は押せる）")
+    // 中の子リポジトリ（別の origin）で動く gh は自動で許可しない。同じ origin の中の場所なら今までどおり（PR #108 の指摘）
+    let child = folder.appendingPathComponent("child")
+    try! fm.createDirectory(at: child.appendingPathComponent(".git"), withIntermediateDirectories: true)
+    try! Data("[core]\n\tbare = false\n[remote \"origin\"]\n\turl = https://github.com/other/x.git\n".utf8)
+        .write(to: child.appendingPathComponent(".git/config"))
+    if case .human(_, false) = verdict("command", "gh issue list", cwd: child.path) { check(true, "別の origin の子リポジトリで動く gh は持ち主へ") }
+    else { check(false, "別の origin の子リポジトリで動く gh は持ち主へ") }
+    check(verdict("command", "gh issue list", cwd: folder.appendingPathComponent("src").path).isAutoAllow,
+          "同じ origin の中の場所で動く gh は自動で許可")
     print("== gh の既定のリポジトリ（PR #77 の指摘）")
     check(PermissionTriage.originRepo(config: "[remote \"origin\"]\n\turl = git@github.com:O/R.git\n") == "o/r", "origin の URL を読む")
     check(PermissionTriage.originRepo(config: "[remote \"origin\"]\n\turl = https://github.com/o/r\n[remote \"upstream\"]\n\turl = https://github.com/x/y\n\tgh-resolved = base\n") == nil,
