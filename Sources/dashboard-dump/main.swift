@@ -305,6 +305,21 @@ if let index = CommandLine.arguments.firstIndex(of: "--claude-mock-probe"), inde
         try await ask("Skill 名前なし", "Skill", ["args": "x"], allowable: false, command: nil, detail: "x")
         try await ask("Skill 名前が空白だけ", "Skill", ["skill": " "], allowable: false, command: " ", detail: nil)
         try await ask("Skill 引数が文字でない", "Skill", ["skill": "pdf", "args": 3], allowable: false, command: "pdf", detail: nil)
+        // MCP の道具は許可でき、許可したら届いた中身をそのまま返す。画面には項目ごとに、短い1行の値はそのまま、
+        // 長い文・改行を含む文・入れ子は大きさだけ出す（送る本文を画面に出さない。AGENTS.md 10）
+        let mcpDetail = "この中身をそのまま渡します（長い文・入れ子は大きさだけ出します）"
+        try await ask("MCP 短い値", "mcp__claude_ai_Notion__notion-fetch", ["id": "https://www.notion.so/abc", "n": 2, "f": false],
+                      allowable: true, command: "f: false\nid: https://www.notion.so/abc\nn: 2", detail: mcpDetail)
+        try await ask("MCP 中身なし", "mcp__srv__ping", [:], allowable: true, command: "（中身なし）", detail: mcpDetail)
+        try await ask("MCP 本文と入れ子は大きさだけ", "mcp__srv__send",
+                      ["body": "一行目\n二行目", "long": String(repeating: "あ", count: 121), "edge": String(repeating: "い", count: 120),
+                       "list": [1, 2, 3], "obj": ["a": 1, "b": 2], "none": NSNull()], allowable: true,
+                      command: "body: （7 文字の文）\nedge: \(String(repeating: "い", count: 120))\nlist: （3 個の一覧）\n"
+                          + "long: （121 文字の文）\nnone: null\nobj: （2 項目のまとまり）", detail: mcpDetail)
+        try await ask("MCP 向きの指定を含む", "mcp__srv__q", ["a": "x\u{202E}y"], allowable: false, command: nil, detail: nil)
+        try await ask("MCP 隠れた本文に幅のない文字", "mcp__srv__q", ["a": ["b": "x\u{200B}"]], allowable: false, command: nil, detail: nil)
+        try await ask("MCP 改行を含む名前", "mcp__srv__q", ["a\nb: c": "x"], allowable: false, command: nil, detail: nil)
+        try await ask("MCP 幅のない文字を含む名前", "mcp__srv__q", ["a\u{200B}": "x"], allowable: false, command: nil, detail: nil)
         try await ask("ほかの道具", "NotebookEdit", ["notebook_path": "/tmp/n.ipynb", "new_source": "x"], allowable: false,
                       command: nil, detail: nil)
         await stopAndWait(c, log, "permission-file")

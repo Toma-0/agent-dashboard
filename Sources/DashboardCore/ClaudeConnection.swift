@@ -290,6 +290,14 @@ public final class ClaudeConnection: AgentConnection, @unchecked Sendable {
             allowable = Set(input.keys).isSubset(of: Self.allowableSkillKeys)
                 && input["skill"].map { FileValue.path.matches($0) } ?? false
                 && input["args"].map { $0 is String } ?? true
+        } else if tool.hasPrefix("mcp__") {
+            // MCP の道具（mcp__サーバー__道具）は、渡す中身を項目ごとの1行にまとめて、画面に出る command に入れる。
+            // 短い1行の値（ID・場所など）はそのまま、長い文・改行を含む文・入れ子は大きさだけを出す
+            // （送る本文を画面に出さない。AGENTS.md 10。Write が中身を出さず文字数だけ出すのと同じ）。
+            // 許可して返すのは届いた中身そのまま。JSON にできない中身・見た目を変える見えない文字（向きの指定など）を含む中身は拒否だけ
+            let shown = Self.mcpInputSummary(input)
+            kind = .permission(tool: tool, command: shown, cwd: nil, detail: shown == nil ? nil : Self.mcpDetail)
+            allowable = shown != nil
         } else {
             // Read・Write・Edit は対象の場所（file_path）を、画面に出る command に入れる（288番・#45。場所が見えないまま許可を押せないように）
             let fileTool = Self.fileToolKeys[tool]
@@ -311,6 +319,42 @@ public final class ClaudeConnection: AgentConnection, @unchecked Sendable {
         continuation.yield(.request(ConnectionRequest(id: id, generation: generation, kind: kind, allowable: allowable,
                                                       change: Self.fileToolChange(tool, input))))
         continuation.yield(.status(.waiting))
+    }
+
+    /// MCP の道具の確認で、画面に出す一言
+    static let mcpDetail = "この中身をそのまま渡します（長い文・入れ子は大きさだけ出します）"
+    /// MCP の道具の値で、そのまま画面に出す文の長さの上限（文字）。これより長い文は大きさだけ出す
+    static let mcpShownLimit = 120
+
+    /// MCP の道具に渡す中身を、画面に出す文にする。項目の名前の順に「名前: 値」を1行ずつ。中身が空なら「（中身なし）」。
+    /// JSON にできないとき・名前か値のどこかに見えない書式の文字（Unicode の Cf。向きの指定・幅のない文字など）があるとき・
+    /// 項目の名前に改行があるとき（画面の行を偽れる）は nil（拒否だけにする）
+    static func mcpInputSummary(_ input: [String: Any]) -> String? {
+        guard JSONSerialization.isValidJSONObject(input), !input.keys.contains(where: { $0.contains(where: \.isNewline) }),
+              let data = try? JSONSerialization.data(withJSONObject: input, options: [.sortedKeys]),
+              !String(decoding: data, as: UTF8.self).unicodeScalars.contains(where: { $0.properties.generalCategory == .format })
+        else { return nil }
+        if input.isEmpty { return "（中身なし）" }
+        return input.keys.sorted().map { "\($0): \(mcpValueSummary(input[$0]!))" }.joined(separator: "\n")
+    }
+
+    /// 値の見せ方。短い1行の文・数・真偽値・null はそのまま、ほかは大きさだけ
+    static func mcpValueSummary(_ value: Any) -> String {
+        switch value {
+        case let text as String:
+            if text.count <= mcpShownLimit, !text.contains(where: \.isNewline) { return text }
+            return "（\(text.count) 文字の文）"
+        case let n as NSNumber:
+            return boolValue(n).map { $0 ? "true" : "false" } ?? n.stringValue
+        case is NSNull:
+            return "null"
+        case let list as [Any]:
+            return "（\(list.count) 個の一覧）"
+        case let object as [String: Any]:
+            return "（\(object.count) 項目のまとまり）"
+        default:
+            return "（形の分からない値）"
+        }
     }
 
     /// ファイルの道具の項目の型（#45）
