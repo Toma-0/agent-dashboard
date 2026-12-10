@@ -151,6 +151,14 @@ final class DirectModel: ObservableObject {
         }
     }
 
+    /// ターボモードを切り替える（オンにするとオートモードもオン）
+    func setTurboMode(_ pairId: String, on: Bool) {
+        run { [self] in
+            try await hub.setDirectTurboMode(pairId, on: on)
+            await refresh()
+        }
+    }
+
     func open(_ pairId: String) async throws {
         try await hub.openDirectPair(pairId)
         await refresh()

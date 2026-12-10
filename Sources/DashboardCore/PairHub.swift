@@ -158,6 +158,9 @@ public struct PairState: Identifiable, Equatable, Sendable {
     public let capabilities: PairCapabilities
     /// オートモード（直接の組だけ。#130）。オンのあいだ、注意と作業フォルダの外のもの以外の許可の求めをアプリが許可する
     public var autoMode: Bool = false
+    /// ターボモード（直接の組だけ）。オンのときは autoMode もオン。オートモードに足して、ユーザーさんが選んだ範囲
+    /// （作業フォルダの中で消す・移す、git の手元の書き換え、中の隠しファイル、/tmp、外を読むだけ）もアプリが許可する
+    public var turboMode: Bool = false
     /// 「このワークスペースでは許可」で覚えた種類（直接の組だけ。#130）。名前の順
     public var workspaceRules: [String] = []
 }
@@ -271,6 +274,8 @@ public protocol ManagedPairSource: PairSource {
     func setModel(_ target: TargetKey, model: String?) async throws
     /// オートモードを切り替える（#130）。保存しない（アプリを開き直すと切れる）
     func setAutoMode(_ pairId: String, on: Bool) async throws
+    /// ターボモードを切り替える。オンにするとオートモードもオン。保存しない
+    func setTurboMode(_ pairId: String, on: Bool) async throws
     /// 予定の命令のうち、持ち主がチェックしたものをまとめて承認する（#132）。前の承認は置き換える。
     /// commands は今の予定にある・先に承認してよい形のものだけ（違えば断る）。空なら承認を消す。
     /// seen は画面で見せた予定の全部（今の予定と違えば断る）。承認は、予定が書き直されると（同じ命令でも）使わない
@@ -406,6 +411,11 @@ public actor PairHub {
     /// オートモードを切り替える（#130）
     public func setDirectAutoMode(_ pairId: String, on: Bool) async throws {
         try await managed(pairId).setAutoMode(pairId, on: on)
+    }
+
+    /// ターボモードを切り替える
+    public func setDirectTurboMode(_ pairId: String, on: Bool) async throws {
+        try await managed(pairId).setTurboMode(pairId, on: on)
     }
 
     // MARK: - 振り分け

@@ -131,6 +131,8 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         var dutyNames: [MemberRole: String] = [:]
         /// オートモード（#130）。保存しない（アプリを開き直すと切れる。切れている方が安全なため）
         var autoMode = false
+        /// ターボモード。オンのときは autoMode もオン（オートモードの範囲を含む）。保存しない（オートモードと同じ）
+        var turboMode = false
         /// 「このワークスペースでは許可」で覚えた種類（#130）。保存しない（オートモードと同じ）
         var workspaceRules: Set<String> = []
         /// 開いたあと、2人がつながったら ping・pong を始める（#16）
@@ -448,7 +450,7 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         }
         return PairState(id: pairId, name: runtime.stored.name, origin: .direct, folder: runtime.stored.folder,
                          baseCommit: runtime.stored.baseCommit, members: members, capabilities: .manage, autoMode: runtime.autoMode,
-                         workspaceRules: runtime.workspaceRules.sorted())
+                         turboMode: runtime.turboMode, workspaceRules: runtime.workspaceRules.sorted())
     }
 
     /// つなぎの要求を PendingRequest に移しかえる。質問の ID は並び順の番号
@@ -848,6 +850,22 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
     public func setAutoMode(_ pairId: String, on: Bool) async throws {
         guard let id = Self.rawId(pairId), pairs[id] != nil else { throw PairHubError.notFound }
         pairs[id]?.autoMode = on
+        // オートモードを切ったら、それを含むターボモードも切る
+        if !on { pairs[id]?.turboMode = false }
+        guard on, let folder = pairs[id]?.stored.folder else { return }
+        // オンにしたときに待っているものも、範囲に入るなら許可する
+        for (role, member) in pairs[id]?.members ?? [:] {
+            for request in member.pending {
+                autoModeAllow(id: id, role: role, request: request, folder: folder)
+            }
+        }
+    }
+
+    /// ターボモードを切り替える。オンにするとオートモードもオン、オフにするとオートモードだけ残る。保存しない
+    public func setTurboMode(_ pairId: String, on: Bool) async throws {
+        guard let id = Self.rawId(pairId), pairs[id] != nil else { throw PairHubError.notFound }
+        pairs[id]?.turboMode = on
+        if on { pairs[id]?.autoMode = true }
         guard on, let folder = pairs[id]?.stored.folder else { return }
         // オンにしたときに待っているものも、範囲に入るなら許可する
         for (role, member) in pairs[id]?.members ?? [:] {
@@ -964,14 +982,19 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
     }
 
     /// オートモードの範囲（PermissionTriage.autoModeMayAllow）に入る許可の求めなら、アプリが「今回だけ許可」を1回だけ送る（送り直さない）。
+    /// ターボモードのときは、ターボモードの範囲（PermissionTriage.turboModeMayAllow）にも入れば送る。
     /// 送ったら true。持ち主・AI が同じ要求に二度送らないよう、AI の待ちから外す
     @discardableResult
     private func autoModeAllow(id: String, role: MemberRole, request: ConnectionRequest, folder: String) -> Bool {
         guard pairs[id]?.autoMode == true, var member = pairs[id]?.members[role], member.state == .connected,
               let connection = member.connection,
-              case .permission(let tool, let command, let cwd, _) = request.kind,
-              PermissionTriage.autoModeMayAllow(tool: tool, command: command, cwd: cwd, allowable: request.allowable,
-                                                folder: folder, cwdMayHaveMoved: member.cwdMayHaveMoved) else { return false }
+              case .permission(let tool, let command, let cwd, _) = request.kind else { return false }
+        let turbo = pairs[id]?.turboMode == true
+        let byAuto = PermissionTriage.autoModeMayAllow(tool: tool, command: command, cwd: cwd, allowable: request.allowable,
+                                                       folder: folder, cwdMayHaveMoved: member.cwdMayHaveMoved)
+        guard byAuto || (turbo && PermissionTriage.turboModeMayAllow(tool: tool, command: command, cwd: cwd,
+                                                                    allowable: request.allowable, folder: folder,
+                                                                    cwdMayHaveMoved: member.cwdMayHaveMoved)) else { return false }
         let requestId = request.id, generation = member.generation
         member.judging.remove(requestId)
         // 持ち主の許可と同じく、読むだけと言い切れない Bash のあとは、場所が変わったかもしれないとみなす
@@ -980,7 +1003,8 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         let label = tool == "Bash" || tool == "command" ? "命令" : tool == "Read" ? "ファイルの読み取り" : "ファイルの書き換え"
         Task.detached(priority: .userInitiated) { [weak self] in
             let ok = (try? connection.decide(requestId: requestId, generation: generation, allow: true)) != nil
-            await self?.autoAllowed(id: id, role: role, generation: generation, ok: ok, reason: "オートモード", label: label)
+            await self?.autoAllowed(id: id, role: role, generation: generation, ok: ok, reason: byAuto ? "オートモード" : "ターボモード",
+                                    label: label)
         }
         return true
     }

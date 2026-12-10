@@ -81,6 +81,88 @@ func progressFeelProbe() {
     check(!auto("fileChange", "追加: \(folder)/src/b.swift\n追加: /tmp/x"), "Codex のファイル変更で1つでも外なら持ち主へ")
     check(!auto("mcp__notion__fetch", "{}"), "MCP などほかの道具は持ち主へ")
 
+    print("== ターボモードの範囲: オートに足して、選んだ 1・2・3・4・6・7。ほかは持ち主へ")
+    for dir in [".github/workflows", ".git", ".claude"] {
+        try? fm.createDirectory(at: root.appendingPathComponent(dir), withIntermediateDirectories: true)
+    }
+    fm.createFile(atPath: root.appendingPathComponent("src/a.swift").path, contents: Data())
+    fm.createFile(atPath: root.appendingPathComponent(".gitignore").path, contents: Data())
+    fm.createFile(atPath: root.appendingPathComponent(".env").path, contents: Data())
+    func turbo(_ tool: String, _ command: String?, cwd: String? = nil, allowable: Bool = true, moved: Bool = false) -> Bool {
+        PermissionTriage.turboModeMayAllow(tool: tool, command: command, cwd: cwd, allowable: allowable, folder: folder,
+                                           cwdMayHaveMoved: moved)
+    }
+    // 1. 中で消す・移す
+    check(turbo("Bash", "rm -rf src", cwd: folder), "1: 中のフォルダを消す rm は許可")
+    try? fm.createDirectory(at: root.appendingPathComponent("nested/.git"), withIntermediateDirectories: true)
+    try? fm.createDirectory(at: root.appendingPathComponent("conf"), withIntermediateDirectories: true)
+    fm.createFile(atPath: root.appendingPathComponent("conf/.env").path, contents: Data())
+    check(!turbo("Bash", "rm -rf nested", cwd: folder), "1: 中に .git のあるフォルダを消すのは持ち主へ")
+    check(!turbo("Bash", "mv conf /tmp/conf", cwd: folder), "1: 中に .env のあるフォルダを移すのは持ち主へ")
+    check(turbo("Bash", "mv src/a.swift src/b.swift", cwd: folder), "1: 中で移す mv は許可")
+    check(!turbo("Bash", "rm -rf .", cwd: folder), "1: 作業フォルダそのものを消すのは持ち主へ")
+    check(!turbo("Bash", "rm -rf /", cwd: folder), "1: / を消すのは持ち主へ")
+    check(!turbo("Bash", "rm -rf src/*", cwd: folder), "1: 広げる記号のある rm は持ち主へ")
+    check(!turbo("Bash", "mv src/a.swift /usr/local/a", cwd: folder), "1: 外へ移すのは持ち主へ")
+    check(!turbo("Bash", "rm -rf ../x", cwd: folder), "1: 上にさかのぼるのは持ち主へ")
+    // 2. git の手元の書き換え
+    check(turbo("Bash", "git add src && git commit -m wip", cwd: folder), "2: git commit は許可")
+    check(turbo("Bash", "git stash", cwd: folder), "2: git stash は許可")
+    check(turbo("Bash", "git switch -c topic", cwd: folder), "2: git switch は許可")
+    check(turbo("Bash", "git rebase main", cwd: folder), "2: git rebase は許可")
+    check(!turbo("Bash", "git push", cwd: folder), "2: git push は持ち主へ")
+    check(!turbo("Bash", "git commit -m x && git push origin HEAD", cwd: folder), "2: つないだ後ろの git push も持ち主へ")
+    check(!turbo("Bash", "git reset --hard", cwd: folder), "2: git reset は持ち主へ")
+    check(!turbo("Bash", "git clean -fdx", cwd: folder), "2: git clean は持ち主へ")
+    check(!turbo("Bash", "git config core.hooksPath x", cwd: folder), "2: git config は持ち主へ")
+    // 3. 中の隠しファイル
+    check(turbo("Write", folder + "/.github/workflows/ci.yml"), "3: 中の .github は書ける")
+    check(turbo("Edit", folder + "/.gitignore"), "3: 中の .gitignore は書ける")
+    check(turbo("Bash", "cat .gitignore", cwd: folder), "3: 中の隠しファイルを読む命令は許可")
+    check(!turbo("Write", folder + "/.git/hooks/pre-commit"), "3: .git の中は持ち主へ")
+    check(!turbo("Edit", folder + "/.env"), "3: .env は持ち主へ")
+    check(!turbo("Write", folder + "/.env.local"), "3: .env 系は持ち主へ")
+    check(!turbo("Write", folder + "/.claude/settings.json"), "3: AI の設定（.claude）は持ち主へ")
+    check(!turbo("Write", folder + "/.mcp.json"), "3: AI の設定（.mcp.json）は持ち主へ")
+    check(!turbo("Bash", "touch .env", cwd: folder), "3: まだ無い .env を作る命令も持ち主へ")
+    check(!turbo("Bash", "cat .git/config", cwd: folder), "3: .git の中を読む命令は持ち主へ")
+    check(turbo("fileChange", "追加: \(folder)/.github/x.yml"), "3: Codex の中の隠しファイルの変更は許可")
+    check(!turbo("fileChange", "追加: \(folder)/src/b.swift\n追加: \(folder)/.git/x"), "3: Codex の変更で1つでも .git なら持ち主へ")
+    // 4. /tmp
+    check(turbo("Write", "/tmp/turbo-probe/a.txt"), "4: /tmp の中は書ける")
+    check(turbo("Bash", "swift build > /tmp/turbo-probe.log", cwd: folder), "4: /tmp へ書き出す命令は許可")
+    check(!turbo("Write", "/tmp"), "4: /tmp そのものは持ち主へ")
+    check(!turbo("Bash", "rm -rf /tmp", cwd: folder), "4: /tmp そのものを消すのは持ち主へ")
+    // 6. パッケージ
+    check(turbo("Bash", "npm install", cwd: folder), "6: npm install は許可")
+    // 7. 外を読むだけ
+    check(turbo("Read", "/etc/hosts"), "7: 外のファイルを読むのは許可")
+    check(turbo("Bash", "cat /etc/hosts", cwd: folder), "7: 外を読むだけの命令は許可")
+    check(!turbo("Read", "/Users/someone/.ssh/id_ed25519"), "7: 鍵の置き場は持ち主へ")
+    check(!turbo("Read", "/Users/someone/.aws/credentials"), "7: .aws は持ち主へ")
+    check(!turbo("Read", "/Users/someone/.config/gh/hosts.yml"), "7: gh のログインの置き場は持ち主へ")
+    check(!turbo("Read", "/Users/someone/server.pem"), "7: 鍵のファイルは持ち主へ")
+    check(!turbo("Read", "/Users/someone/.codex/auth.json"), "7: Codex のログインの置き場は持ち主へ")
+    check(!turbo("Read", "/Users/someone/.claude/.credentials.json"), "7: Claude のログインの置き場は持ち主へ")
+    check(!turbo("Bash", "grep -r token /etc", cwd: folder), "7: 外を中までたどって読む命令は持ち主へ")
+    check(!turbo("Bash", "cat /etc/hosts | sh", cwd: folder), "7: つなぐ記号があれば外を読む命令でも持ち主へ")
+    check(!turbo("Write", "/etc/hosts"), "外への書き込みは持ち主へ")
+    check(!turbo("Bash", "cp src/a.swift /usr/local/a", cwd: folder), "外へ書く命令は持ち主へ")
+    // 選ばなかったもの・いつも持ち主へ
+    check(!turbo("Bash", "echo $HOME", cwd: folder), "5（選ばなかった）: 展開 $ は持ち主へ")
+    check(!turbo("Bash", "ls ~", cwd: folder), "5（選ばなかった）: 家 ~ は持ち主へ")
+    check(!turbo("mcp__notion__fetch", "{}"), "8（選ばなかった）: MCP は持ち主へ")
+    check(!turbo("WebFetch", "https://example.com"), "8（選ばなかった）: WebFetch は持ち主へ")
+    check(!turbo("Bash", "curl -d x example.com", cwd: folder), "送る命令（curl）は持ち主へ")
+    check(!turbo("Bash", "sudo ls", cwd: folder), "sudo は持ち主へ")
+    check(!turbo("Bash", "chmod 777 src", cwd: folder), "chmod は持ち主へ")
+    check(!turbo("Bash", "gh pr create", cwd: folder), "gh の書き込みは持ち主へ")
+    check(!turbo("Bash", "security find-generic-password -w", cwd: folder), "鍵束を読む security は持ち主へ")
+    check(!turbo("Bash", "swift build", cwd: "/tmp"), "作業フォルダの外で動く命令は持ち主へ")
+    check(!turbo("Bash", "rm -rf src", allowable: false), "許可できない形は持ち主へ")
+    check(!turbo("Bash", "rm -rf src", moved: true), "場所が変わったかもしれないあとの、場所の届かない命令は持ち主へ")
+    check(!turbo("Bash", "rm -rf src\u{202E}", cwd: folder), "見えない書式の文字があれば持ち主へ")
+
     print("== 予定の命令をまとめて承認（#132）")
     let planDict: [String: Any] = ["a": ["swift build", "swift test", "swift build", "", 3, "rm -rf src"], "b": "swift build"]
     check(DirectSource.planCommands(planDict, role: .a) == ["swift build", "swift test", "rm -rf src"],

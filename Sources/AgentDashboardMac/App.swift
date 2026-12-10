@@ -505,12 +505,25 @@ struct DashboardView: View {
                 }
                 Spacer()
                 if pair.capabilities.contains(.manage) {
-                    // オートモード（#130）。注意と作業フォルダの外のものは、オンでも持ち主が決める
-                    Toggle("オートモード", isOn: Binding(get: { pair.autoMode }, set: { direct.setAutoMode(pair.id, on: $0) }))
-                        .toggleStyle(.switch)
-                        .controlSize(.small)
-                        .fixedSize()
-                        .help("オンのあいだ「今回だけ許可」できる確認をアプリが許可します。注意の印が付くものと作業フォルダの外のものは、今までどおりあなたが決めます。アプリを開き直すとオフに戻ります")
+                    // オフ / オート（#130） / ターボ。ターボはオートの範囲を含む。どちらも保存しない
+                    Picker("許可", selection: Binding(
+                        get: { pair.turboMode ? 2 : pair.autoMode ? 1 : 0 },
+                        set: { mode in
+                            switch mode {
+                            case 2: direct.setTurboMode(pair.id, on: true)
+                            case 1: if pair.turboMode { direct.setTurboMode(pair.id, on: false) } else { direct.setAutoMode(pair.id, on: true) }
+                            default: direct.setAutoMode(pair.id, on: false)
+                            }
+                        })) {
+                        Text("オフ").tag(0)
+                        Text("オート").tag(1)
+                        Text("ターボ").tag(2)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .controlSize(.small)
+                    .fixedSize()
+                    .help("オート: 「今回だけ許可」できる確認のうち、注意の印が付くものと作業フォルダの外のもの以外をアプリが許可します。ターボ: オートに足して、作業フォルダの中で消す・移す、git の手元の書き換え（push は除く）、中の隠しファイル（.git・.env・AI の設定は除く）、/tmp の読み書き、外を読むだけ（鍵の置き場は除く）もアプリが許可します。アプリを開き直すとオフに戻ります")
                 }
                 if !pair.workspaceRules.isEmpty {
                     // 「このワークスペースでは許可」で覚えた種類（#130）。選ぶと外す

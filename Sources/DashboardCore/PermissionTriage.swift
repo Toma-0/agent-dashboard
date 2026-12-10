@@ -383,6 +383,174 @@ public enum PermissionTriage {
         }
     }
 
+    // MARK: - ターボモード
+
+    /// ターボモード（ワークスペースごと。オートモードを含む）で、アプリが「今回だけ許可」を押してよいか。
+    /// ユーザーさんが決めた範囲（2026-12-10）: オートモードに足して
+    /// 1. 作業フォルダの中のファイルを消す・移す（rm・rmdir・mv。* などの広げる記号があるときは持ち主へ）
+    /// 2. git の手元だけの書き換え（commit・stash・checkout・switch・restore・merge・rebase・cherry-pick）
+    /// 3. 作業フォルダの中の隠しファイル（.git/・.env 系・AI の設定 .claude/・.codex/・.mcp.json は除く）
+    /// 4. /tmp の中の読み書き
+    /// 6. パッケージを入れる（npm install など。オートモードでもすでに許可している）
+    /// 7. 作業フォルダの外を読むだけ（鍵・合言葉の置き場は除く）
+    /// 選ばなかったもの（展開 $ ` ~ の入った命令・MCP などほかの道具）と、git push・gh・送る命令・sudo・chmod・kill・
+    /// 作業フォルダの外への書き込み（/tmp を除く）・秘密情報・作業フォルダの外で動く命令は、今までどおり持ち主へ
+    public static func turboModeMayAllow(tool: String, command: String?, cwd: String?, allowable: Bool, folder: String,
+                                         cwdMayHaveMoved: Bool = false) -> Bool {
+        guard allowable, let root = realPath(folder) else { return false }
+        switch tool {
+        case "Read", "Write", "Edit":
+            guard let path = command, !path.isEmpty, !path.hasPrefix("~"), !path.split(separator: "/").contains("..") else {
+                return false
+            }
+            // 相対の場所は Claude の今の場所から読まれる。場所が変わったかもしれないときは決められない
+            if !path.hasPrefix("/"), cwdMayHaveMoved { return false }
+            let absolute = path.hasPrefix("/") ? path : (root as NSString).appendingPathComponent(path)
+            return tool == "Read" ? turboReadable(absolute) : turboWritable(absolute, root: root)
+        case "fileChange":
+            guard let command, !command.isEmpty else { return false }
+            let paths = command.split(separator: "\n").flatMap { line -> [String] in
+                guard let colon = line.range(of: ": ") else { return [""] }
+                return line[colon.upperBound...].components(separatedBy: " → ")
+            }
+            return !paths.isEmpty && paths.allSatisfy {
+                $0.hasPrefix("/") && !$0.split(separator: "/").contains("..") && turboWritable($0, root: root)
+            }
+        case "Bash", "command":
+            guard let command, !command.isEmpty, command.count <= aiCommandLimit else { return false }
+            // 作業フォルダの外で動く命令は、持ち主だけが決める（PR #108 で決めたまま）
+            if let cwd { guard isInside(cwd, folder: folder) || realPath(cwd) == root else { return false } }
+            else if cwdMayHaveMoved { return false }
+            // 見えない書式の文字・制御文字は、画面の見た目と中身がずれるので持ち主へ
+            guard !command.unicodeScalars.contains(where: { $0.properties.generalCategory == .format
+                || $0.properties.generalCategory == .control }) else { return false }
+            // gh は読むだけと決まりで分かるもの（classify の autoAllow）だけ。書き込みは持ち主へ
+            if case .autoAllow = classify(tool: tool, command: command, cwd: cwd, allowable: allowable, folder: folder,
+                                          cwdMayHaveMoved: cwdMayHaveMoved) { return true }
+            let words = command.split { !turboWordCharacters.contains($0) }.map { ($0 as NSString).lastPathComponent }
+            // 消す・移す命令は、広げる記号（* ? [ ]）があると、どこまで消すか決められないので持ち主へ
+            if words.contains(where: turboFileHeads.contains), command.contains(where: { "*?[]{}".contains($0) }) { return false }
+            // 外を読むだけの命令（頭が読むだけの命令で、つなぐ・書き出す記号が無い）は、鍵・合言葉の置き場でなければ外も読める
+            let head = (command.split(separator: " ").first.map(String.init) ?? "")
+            // 外を読むときは、中をたどる旗（grep -r・ls -R・--directories=recurse）を付けられない（鍵の置き場までたどるため）
+            let readsOnly = turboOutsideReaders.contains(head) && command.allSatisfy { plainCharacters.contains($0) }
+                && !command.split(separator: " ").contains { $0.hasPrefix("-") && ($0.contains("r") || $0.contains("R")) }
+                && !command.contains("recurse")
+            if mentionsProtectedName(command) { return false }
+            // git -c（設定をその場で変えて外の道具を動かせる）は持ち主へ
+            let plainWords = command.split(separator: " ").map(String.init)
+            if zip(plainWords, plainWords.dropFirst()).contains(where: { pair in (pair.0 as NSString).lastPathComponent == "git" && pair.1 == "-c" }) {
+                return false
+            }
+            guard commandStaysHome(command, folder: folder, cwd: cwd, blockedWords: turboBlockedWords,
+                                   blockedGit: turboBlockedGit, blockPackageActions: false,
+                                   pathAllowed: { readsOnly ? turboReadable($0) : turboWritable($0, root: root) }) else {
+                return false
+            }
+            // 消す・移す命令は、指したフォルダの中身ごと動かす。中に .git・.env・鍵・AI の設定があれば持ち主へ（PR #143 の指摘）
+            if words.contains(where: turboFileHeads.contains) {
+                let base = cwd ?? root
+                for word in command.split(whereSeparator: { !turboWordCharacters.contains($0) }).map(String.init)
+                where !word.hasPrefix("-") {
+                    let absolute = word.hasPrefix("/") ? word : (base as NSString).appendingPathComponent(word)
+                    if hasProtectedDescendant(absolute) { return false }
+                }
+            }
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// commandStaysHome で言葉を分ける文字（命令の言葉を取り出すため）
+    static let turboWordCharacters = Set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_./:@,=+%")
+    /// ターボで許可する、ファイルを消す・移す命令
+    static let turboFileHeads: Set<String> = ["rm", "rmdir", "mv"]
+    /// ターボでもどこにあっても持ち主へ回す言葉（送る・権限・止める・鍵を出す・ほかの命令を動かす・設定を変える・gh）
+    static let turboBlockedWords: Set<String> = riskyHeads.subtracting(turboFileHeads).union([
+        "gh", "nc", "ncat", "netcat", "telnet", "ftp", "sftp", "security", "osascript", "launchctl", "crontab", "defaults",
+        "pkill", "shred", "eval",
+    ])
+    /// ターボでも git の後ろにあれば持ち主へ回す言葉（送る・消して戻せない・設定を変える）
+    static let turboBlockedGit: Set<String> = ["push", "reset", "clean", "rm", "revert", "filter-branch", "gc", "prune",
+                                               "config", "update-ref", "submodule", "remote", "worktree"]
+    /// ターボで作業フォルダの外も読める、読むだけの命令の頭
+    static let turboOutsideReaders: Set<String> = ["ls", "cat", "head", "tail", "wc", "grep", "file", "stat"]
+
+    /// 鍵・合言葉の置き場の名前（区切りのどこかがこれなら、読むのも書くのも持ち主へ）
+    static let secretNames: Set<String> = [".ssh", ".aws", ".gnupg", ".kube", ".docker", ".azure", ".netrc", ".npmrc",
+                                           ".pypirc", ".git-credentials", ".credentials.json", "keychains", ".password-store",
+                                           ".1password", ".git", ".claude", ".codex", "auth.json"]
+    /// ~/.config の下の、ログインの合言葉が入る置き場
+    static let secretConfigNames: Set<String> = ["gh", "gcloud", "hub", "op"]
+    static let secretExtensions: Set<String> = ["pem", "key", "p12", "pfx", "keychain", "keychain-db", "kdbx"]
+
+    /// 鍵・合言葉が入っていそうな場所か（リンクをたどったあとの場所で確かめる）
+    static func isSecretPath(_ resolved: String) -> Bool {
+        let parts = resolved.split(separator: "/").map { $0.lowercased() }
+        for (index, name) in parts.enumerated() {
+            if secretNames.contains(name) || name.hasPrefix(".env") || name.hasPrefix("id_rsa")
+                || name.hasPrefix("id_ed25519") || name.hasPrefix("id_ecdsa") || name.hasPrefix("id_dsa")
+                || secretExtensions.contains((name as NSString).pathExtension) { return true }
+            if name == ".config", index + 1 < parts.count, secretConfigNames.contains(parts[index + 1]) { return true }
+        }
+        return false
+    }
+
+    /// 命令の言葉のどこかが、鍵・合言葉の置き場や AI の設定の名前か（まだ無いファイルを作る形 touch .env なども持ち主へ）
+    static func mentionsProtectedName(_ command: String) -> Bool {
+        command.split { !turboWordCharacters.contains($0) }.contains { word in
+            word.split(separator: "=").contains { part in
+                isSecretPath(String(part)) || part.split(separator: "/").contains { agentConfigNames.contains($0.lowercased()) }
+            }
+        }
+    }
+
+    /// 中を見るファイルの数の上限。これを超えるフォルダは、中に守るものが無いと言い切れないので持ち主へ
+    static let descendantLimit = 20000
+
+    /// フォルダ（リンクはたどらない）の中に、鍵・合言葉の置き場・AI の設定（.git・.env・.claude など）があるか。
+    /// 多すぎて見きれないときも true。フォルダでないもの・無いものは false
+    static func hasProtectedDescendant(_ path: String) -> Bool {
+        // attributesOfItem はリンクをたどらない（リンクそのものの種類を返す）
+        guard let type = try? FileManager.default.attributesOfItem(atPath: path)[.type] as? FileAttributeType,
+              type == .typeDirectory else { return false }
+        guard let walker = FileManager.default.enumerator(atPath: path) else { return true }
+        var count = 0
+        while let inner = walker.nextObject() as? String {
+            count += 1
+            if count > descendantLimit { return true }
+            if isSecretPath(inner) || inner.split(separator: "/").contains(where: { agentConfigNames.contains($0.lowercased()) }) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// ターボで読んでよい場所: 鍵・合言葉の置き場でなければどこでも（7）
+    static func turboReadable(_ absolute: String) -> Bool {
+        guard absolute.hasPrefix("/") else { return false }
+        if absolute == "/dev/null" { return true }
+        return !isSecretPath(resolve((absolute as NSString).standardizingPath))
+    }
+
+    /// AI の設定の名前（書き換えると、アプリを通さずに許可を足したり MCP を足したりできる）
+    static let agentConfigNames: Set<String> = [".claude", ".codex", ".mcp.json"]
+
+    /// ターボで書いてよい場所: 作業フォルダの中（隠しファイルもよい。3）か /tmp の中（4）。
+    /// どちらも .git/・.env 系・鍵の置き場・AI の設定は除く
+    static func turboWritable(_ absolute: String, root: String) -> Bool {
+        guard absolute.hasPrefix("/") else { return false }
+        if absolute == "/dev/null" { return true }
+        let resolved = resolve((absolute as NSString).standardizingPath)
+        guard !isSecretPath(resolved) else { return false }
+        for base in [root, realPath("/tmp")].compactMap({ $0 }) where resolved == base || resolved.hasPrefix(base + "/") {
+            let inner = resolved.dropFirst(base.count).split(separator: "/")
+            return !inner.isEmpty && !inner.contains { agentConfigNames.contains($0.lowercased()) }
+        }
+        return false
+    }
+
     /// 「このワークスペースでは許可」で覚える種類（#130）。nil なら覚えられない（ボタンを出さない）。
     /// ユーザーさんが決めた範囲（2026-12-10）: 同じ種類の命令（引数がちがってもよい）。注意と作業フォルダの外のものは除く。
     /// - オートモードと同じ範囲（autoModeMayAllow）に入るものだけ。覚えたあとに来た確認も、来た場所でもう一度確かめる
@@ -444,7 +612,7 @@ public enum PermissionTriage {
     /// cwd: 命令を動かす場所（届かないときは作業フォルダ）。相対の場所はここから読み、リンクをたどって作業フォルダの中かを確かめる
     static func commandStaysHome(_ command: String, folder: String, cwd: String? = nil,
                                  blockedWords: Set<String> = aiBlockedWords, blockedGit: Set<String> = aiBlockedGit,
-                                 blockPackageActions: Bool = true) -> Bool {
+                                 blockPackageActions: Bool = true, pathAllowed: ((String) -> Bool)? = nil) -> Bool {
         // 展開（$・`）・家（~）・改行は持ち主へ
         guard !command.contains("$"), !command.contains("`"), !command.contains("~"), !command.contains("\n"),
               !command.contains("\r") else { return false }
@@ -458,9 +626,14 @@ public enum PermissionTriage {
             if name == "git", next.contains(where: blockedGit.contains) { return false }
             if blockPackageActions, packageManagers.contains(name), next.contains(where: aiBlockedPackageActions.contains) { return false }
             if word.contains("..") || word.contains("://") { return false }
-            // 隠しファイル（. で始まる区切り。. だけの区切りは今の場所なのでよい）
-            if word.split(separator: "/").contains(where: { $0.hasPrefix(".") && $0 != "." }) { return false }
-            if word.hasPrefix("/"), word != "/dev/null", !isInside(word, folder: folder) { return false }
+            // pathAllowed があるとき（ターボモード）は、隠しファイルかどうかも含めて場所の確かめを pathAllowed に任せる
+            if let pathAllowed {
+                if word.hasPrefix("/"), !pathAllowed(word) { return false }
+            } else {
+                // 隠しファイル（. で始まる区切り。. だけの区切りは今の場所なのでよい）
+                if word.split(separator: "/").contains(where: { $0.hasPrefix(".") && $0 != "." }) { return false }
+                if word.hasPrefix("/"), word != "/dev/null", !isInside(word, folder: folder) { return false }
+            }
             // 相対の場所（/ を含む・今あるファイルやリンクの名前。--out=x の = の後ろも）は、動かす場所から読んで、
             // リンクをたどった先が作業フォルダの中の隠しファイルでない場所か（道具のない AI には確かめられない。PR #100 の指摘）
             for part in word.split(separator: "=").map(String.init) {
@@ -468,14 +641,17 @@ public enum PermissionTriage {
                 if part.hasPrefix("-") { if part.contains("/") { return false } else { continue } }
                 // 旗の値の絶対の場所（--x=/y）も、リンクをたどって中かを確かめる（PR #100 の指摘）
                 if part.hasPrefix("/") {
-                    if part != "/dev/null", !isInside(part, folder: folder) { return false }
+                    if let pathAllowed { if !pathAllowed(part) { return false } }
+                    else if part != "/dev/null", !isInside(part, folder: folder) { return false }
                     continue
                 }
                 guard let base = cwd ?? realPath(folder) else { return false }
                 let absolute = (base as NSString).appendingPathComponent(part)
                 var info = stat()
                 let exists = lstat(absolute, &info) == 0
-                if (exists || part.contains("/")) && !isInside(absolute, folder: folder) { return false }
+                guard exists || part.contains("/") else { continue }
+                if let pathAllowed { if !pathAllowed(absolute) { return false } }
+                else if !isInside(absolute, folder: folder) { return false }
             }
         }
         return true
