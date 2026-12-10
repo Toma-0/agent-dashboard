@@ -2806,6 +2806,13 @@ if CommandLine.arguments.contains("--onboarding-probe") {
     exit(probeFailures.isEmpty ? 0 : 1)
 }
 
+// --pane-order-probe: 会話のペインの並び（PaneOrder、#117）の試し（PaneOrderProbe.swift）。一覧を出す前に分かれる
+if CommandLine.arguments.contains("--pane-order-probe") {
+    paneOrderProbe()
+    print(probeFailures.isEmpty ? "合格" : "不合格: \(probeFailures.count) 件")
+    exit(probeFailures.isEmpty ? 0 : 1)
+}
+
 // --role-presets-probe: 役の型（RolePresets）の読み取りの試し（RolePresetsProbe.swift）。一覧を出す前に分かれる
 if CommandLine.arguments.contains("--role-presets-probe") {
     rolePresetsProbe()

@@ -133,20 +133,32 @@ struct DashboardView: View {
     @State private var dismissedDirectQuestions: Set<RequestKey> = []
     private var activeDirectQuestion: PendingRequest? { direct.pending.first { $0.key == openDirectQuestion } }
 
+    /// 前の「左右の入れ替え」の値。並びを覚えていないワークスペースの、はじめの並びにだけ使う（#117）
     @AppStorage("conversationCodexOnLeft") private var codexOnLeft = false
+    /// ワークスペースごとに覚えた会話のペインの並び（ワークスペースの ID → 役の順。#117）
+    @AppStorage("conversationPaneOrders") private var paneOrdersData = Data()
 
-    private var conversationOrder: [AgentKind] {
-        codexOnLeft ? [.codex, .claude] : [.claude, .codex]
+    /// 会話のペインの役の順（覚えた並び。無ければ種類の並び → 役の順）
+    private func paneOrder(_ pair: PairState) -> [String] {
+        PaneOrder.arrange(members: pair.members.compactMap { member in member.target.role.map { (role: $0, kind: member.target.agent) } },
+                          saved: PaneOrder.decode(paneOrdersData)[pair.id], codexFirst: codexOnLeft)
     }
 
-    private var swapColumnsButton: some View {
-        Button {
-            codexOnLeft.toggle()
-        } label: {
-            Label("左右を入れ替え", systemImage: "arrow.left.arrow.right")
-        }
-        .buttonStyle(DashboardButtonStyle(primary: false))
-        .help("Claude と Codex の会話の列を入れ替える")
+    /// 会話のペインを、覚えた並びの順にする。役の無い人は後ろ
+    private func orderedMembers(_ pair: PairState) -> [MemberState] {
+        let order = paneOrder(pair)
+        return pair.members.enumerated().sorted { lhs, rhs in
+            let left = lhs.element.target.role.flatMap { order.firstIndex(of: $0) } ?? order.count + lhs.offset
+            let right = rhs.element.target.role.flatMap { order.firstIndex(of: $0) } ?? order.count + rhs.offset
+            return left < right
+        }.map(\.element)
+    }
+
+    /// 役のペインを offset だけ動かし、そのワークスペースの並びとして覚える
+    private func movePane(_ pair: PairState, role: String, by offset: Int) {
+        var orders = PaneOrder.decode(paneOrdersData)
+        orders[pair.id] = PaneOrder.moved(paneOrder(pair), role: role, by: offset)
+        paneOrdersData = PaneOrder.encode(orders)
     }
 
     @State private var successGlow = false
@@ -440,7 +452,6 @@ struct DashboardView: View {
                 DeliverablesButton(pair: pair, messages: direct.messages,
                                    open: { image in openedImage = ConversationImageSelection(image: image, pairID: pair.id) },
                                    openFile: { file in openedFile = DeliverableFileSelection(file: file, folder: pair.folder) })
-                swapColumnsButton
                 PairManagementMenu(pair: pair) { action in manage(action, pair) }
                     .fixedSize()
                 if pair.capabilities.contains(.manage),
@@ -450,11 +461,12 @@ struct DashboardView: View {
             }
             GeometryReader { geometry in
                 PaneColumns(count: pair.members.count, size: geometry.size) { width in
-                    // 種類の並び（左右の入れ替え）に従い、同じ種類の中は役 a・b の順（#27）
-                    ForEach(conversationOrder.flatMap { kind in pair.members.filter { $0.target.agent == kind } },
-                            id: \.target) { member in
+                    // ワークスペースごとに覚えた並び（#117）。覚えていなければ種類の並び → 役の順（#27）
+                    let order = paneOrder(pair)
+                    ForEach(orderedMembers(pair), id: \.target) { member in
                         let role = member.target.role ?? ""
                         let name = pair.displayName(member.target)
+                        let position = order.firstIndex(of: role)
                         DirectPanePreview(member: member, hub: direct.hub, selected: direct.selectedRole == role,
                                           draft: direct.draft, title: name, select: {
                             guard !direct.composing, !direct.sending, !role.isEmpty else { return }
@@ -480,6 +492,16 @@ struct DashboardView: View {
                                 }
                                 MemberHistoryButton(kind: member.target.agent, messages: direct.messages, target: member.target,
                                                     title: name, sameKind: pair.hasRepeatedDirectKind)
+                                if order.count > 1, let position {
+                                    Button { movePane(pair, role: role, by: -1) } label: { Image(systemName: "chevron.left") }
+                                        .disabled(position == 0)
+                                        .accessibilityLabel("\(name) のペインを左へ動かす")
+                                        .help("このペインを左へ動かす（ワークスペースごとに覚えます）")
+                                    Button { movePane(pair, role: role, by: 1) } label: { Image(systemName: "chevron.right") }
+                                        .disabled(position == order.count - 1)
+                                        .accessibilityLabel("\(name) のペインを右へ動かす")
+                                        .help("このペインを右へ動かす（ワークスペースごとに覚えます）")
+                                }
                             }
                             .buttonStyle(.borderless)
                         }
