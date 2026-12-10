@@ -1370,8 +1370,9 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         case .started(let sessionId, let version, _):
             member.conversation = sessionId
             // 役のところに記録する。Claude＋Codex の組なら、前の形の欄（claudeSession・codexThread）にも入れる（#26）
-            pairs[id]?.stored.record(role: role, conversation: sessionId, version: version,
-                                     legacy: uniqueRole(of: kind, in: id) == role)
+            // pairs を書き換えている途中に pairs を読まないよう、先に決める（Swift 6.4 の排他アクセスの検査で止まった）
+            let legacy = uniqueRole(of: kind, in: id) == role
+            pairs[id]?.stored.record(role: role, conversation: sessionId, version: version, legacy: legacy)
             do { try persist(storedList()) } catch {
                 saveWarning = "会話の ID を保存できませんでした（アプリを閉じたあと、今回の会話を再開できないかもしれません）"
             }
