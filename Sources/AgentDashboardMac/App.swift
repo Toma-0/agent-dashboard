@@ -592,6 +592,9 @@ struct DashboardView: View {
                         .lineLimit(1).truncationMode(.middle)
                 }
                 Spacer()
+                DeliverablesButton(pair: pair, messages: direct.messages) { image in
+                    openedImage = ConversationImageSelection(image: image, pairID: pair.id)
+                }
                 swapColumnsButton
                 PairManagementMenu(pair: pair) { action in manage(action, pair) }
                     .fixedSize()

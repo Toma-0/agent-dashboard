@@ -38,6 +38,62 @@ struct ConversationImages: View {
     }
 }
 
+/// ワークスペースの成果物: AI が作った会話の画像を、新しい順に一覧にする（役の作り替えの段階4。だれが作ったかも出す）。
+/// 押すと、会話の画像と同じ拡大・送信の画面を開く
+struct DeliverablesButton: View {
+    let pair: PairState
+    let messages: [PairMessage]
+    let open: (PairImage) -> Void
+    @State private var shown = false
+
+    /// AI の発言の画像だけ（人が送った画像・相方に渡した画像は、同じファイルを2回出さない）
+    private var items: [(image: PairImage, maker: String?)] {
+        var seen = Set<String>()
+        var list: [(image: PairImage, maker: String?)] = []
+        for message in messages.reversed() {
+            guard case .agent(let kind) = message.from else { continue }
+            let maker = message.fromRole.flatMap { role in pair.members.first { $0.target.role == role } }
+                .map { pair.displayName($0.target) } ?? kindName(kind)
+            for image in message.images.reversed() where seen.insert(image.path).inserted {
+                list.append((image: image, maker: maker))
+            }
+        }
+        return list
+    }
+
+    var body: some View {
+        let list = items
+        Button { shown = true } label: { Label("成果物 \(list.count)", systemImage: "photo.on.rectangle") }
+            .disabled(list.isEmpty)
+            .help("AI が作った画像を、新しい順に見る")
+            .popover(isPresented: $shown) {
+                ScrollView {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 12)], alignment: .leading, spacing: 12) {
+                        ForEach(list.indices, id: \.self) { index in
+                            let item = list[index]
+                            VStack(alignment: .leading, spacing: 4) {
+                                LocalImagePreview(path: item.image.path, maxPixels: 360) { image in
+                                    Button { shown = false; open(item.image) } label: {
+                                        Image(decorative: image, scale: 1).resizable().scaledToFit()
+                                            .frame(width: 150, height: 110).clipShape(RoundedRectangle(cornerRadius: 6))
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel("画像を拡大・送信")
+                                    .accessibilityValue(item.image.caption ?? URL(fileURLWithPath: item.image.path).lastPathComponent)
+                                }
+                                if let maker = item.maker {
+                                    Text(verbatim: maker).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                                }
+                            }
+                        }
+                    }
+                    .padding(12)
+                }
+                .frame(width: 520, height: 380)
+            }
+    }
+}
+
 struct ConversationImageSelection: Identifiable {
     let id = UUID()
     let image: PairImage
