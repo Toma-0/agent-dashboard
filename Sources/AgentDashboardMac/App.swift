@@ -172,95 +172,109 @@ struct DashboardView: View {
     @State private var successGlow = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    @State private var sidebarVisible = true
+    @State private var overview = false
+
     private var conversationContent: some View {
-        GeometryReader { geometry in
-            VStack(alignment: .leading, spacing: 12) {
-                pairList.frame(height: min(28 + CGFloat(max(3, direct.pairs.count)) * 23,
-                                           geometry.size.height * 0.34))
-                if let directPair = direct.selectedPair {
-                    directPairView(directPair)
-                        .id(directPair.id)
+        HStack(spacing: 0) {
+            if sidebarVisible {
+                pairList.frame(width: 238)
+                Divider().overlay(DashboardTheme.line)
+            }
+            VStack(spacing: 0) {
+                workspaceHeader
+                Divider().overlay(DashboardTheme.sky.opacity(0.35))
+                if let closeError { Text(closeError).foregroundStyle(DashboardTheme.warning).padding(8) }
+                if let pair = direct.selectedPair {
+                    directPairView(pair).id(pair.id)
+                } else {
+                    VStack(spacing: 16) {
+                        Image(systemName: "bubble.left.and.text.bubble.right")
+                            .font(.system(size: 38, weight: .light)).foregroundStyle(DashboardTheme.blue)
+                        Text("どの作業を始めますか？").font(.system(size: 24, weight: .semibold))
+                        Text("左の一覧から選ぶか、ワークスペースを作成してください。")
+                            .font(.system(size: 15)).foregroundStyle(DashboardTheme.muted)
+                        Button { directSheet = .create } label: { Label("新しいワークスペース", systemImage: "plus") }
+                            .buttonStyle(DashboardButtonStyle(primary: true)).padding(.top, 6)
+                    }.frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
-            .padding(.horizontal, 20)
-            .padding(.vertical, 14)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            HStack(spacing: 14) {
-                if let closeError {
-                    Text(closeError).foregroundStyle(DashboardTheme.warning)
-                }
-                Spacer()
-                Button {
-                    showingOnboarding = true
-                } label: {
-                    Text("準備")
-                        .font(.system(size: 14, weight: .semibold))
-                        .frame(minWidth: 62, minHeight: 36)
-                }
-                .buttonStyle(DashboardButtonStyle(primary: false))
-                .help("起動までの準備（要るものがそろっているか）を確かめる")
-                Button {
-                    showingIssues = true
-                } label: {
-                    Text("残りの作業")
-                        .font(.system(size: 14, weight: .semibold))
-                        .frame(minWidth: 62, minHeight: 36)
-                }
-                .buttonStyle(DashboardButtonStyle(primary: false))
-                .help("選んでいるワークスペースのフォルダの GitHub リポジトリ（git の origin）の、開いている issue を親 → 子の形で見る")
-                Button {
-                    guard let pair = direct.selectedPair, let folder = pair.folder else { return }
-                    openWindow(id: "changes", value: ChangesTarget(pairID: pair.id, name: pair.name, folder: folder,
-                                                                 baseCommit: pair.baseCommit, useEditor: pair.useEditor))
-                } label: {
-                    Text(direct.selectedPair?.useEditor == true ? "コードエディタ" : "変更")
-                        .font(.system(size: 14, weight: .semibold))
-                        .frame(minWidth: 62, minHeight: 36)
-                }
-                .buttonStyle(DashboardButtonStyle(primary: false))
-                .disabled(direct.selectedPair?.folder == nil)
-                .help(direct.selectedPair?.useEditor == true ? "コードと変更履歴を開く" : "変更を別のウィンドウで見る")
-                Button {
-                    showingInbox = true
-                } label: {
-                    let count = direct.pairs.reduce(0) { sum, pair in sum + pair.members.reduce(0) { $0 + $1.pending.count } }
-                    Text(count == 0 ? "判断待ち" : "判断待ち \(count) 件")
-                        .font(.system(size: 14, weight: .semibold))
-                        .monospacedDigit()
-                        .frame(minWidth: 62, minHeight: 36)
-                }
-                .buttonStyle(DashboardButtonStyle(primary: false))
-                .help("持ち主が決める許可・質問を、ワークスペースをまたいで見る（読むだけの許可はアプリが済ませます）")
-                Button {
-                    showingWorkBoard = true
-                } label: {
-                    Text("作業表")
-                        .font(.system(size: 14, weight: .semibold))
-                        .frame(minWidth: 62, minHeight: 36)
-                }
-                .buttonStyle(DashboardButtonStyle(primary: false))
-                .help("ワークスペースをまたいで分け合う作業を見る・置く")
-                ForEach(Feedback.Kind.allCases, id: \.self) { kind in
-                    Button {
-                        feedbackKind = kind
-                        showingFeedback = true
-                    } label: {
-                        Text(kind == .problem ? "問題報告" : "要望")
-                            .font(.system(size: 14, weight: .semibold))
-                            .frame(minWidth: 62, minHeight: 36)
+        .foregroundStyle(DashboardTheme.ink)
+        .background(DashboardTheme.terminal)
+    }
+
+    private var workspaceHeader: some View {
+        HStack(spacing: 14) {
+            Button { sidebarVisible.toggle() } label: {
+                Image(systemName: "sidebar.left").font(.system(size: 17)).frame(width: 24, height: 28)
+            }
+            .buttonStyle(.plain).help("一覧の表示を切り替える")
+            .accessibilityLabel("ワークスペース一覧の表示を切り替える")
+            if let pair = direct.selectedPair {
+                Text(pair.name).font(.system(size: 17, weight: .semibold)).lineLimit(1)
+                    .help(pair.folder ?? pair.name)
+                Spacer(minLength: 4)
+                if !sidebarVisible {
+                    Button { showingInbox = true } label: {
+                        Label("判断待ち \(pendingCount)", systemImage: "tray")
                     }
-                    .buttonStyle(DashboardButtonStyle(primary: false))
                 }
+                Button {
+                    guard let folder = pair.folder else { return }
+                    openWindow(id: "changes", value: ChangesTarget(pairID: pair.id, name: pair.name, folder: folder,
+                                                                  baseCommit: pair.baseCommit, useEditor: pair.useEditor))
+                } label: {
+                    Label(pair.useEditor ? "コードエディタ" : "変更", systemImage: "chevron.left.forwardslash.chevron.right")
+                }
+                .disabled(pair.folder == nil)
+                DeliverablesButton(pair: pair, messages: direct.messages,
+                                   open: { openedImage = ConversationImageSelection(image: $0, pairID: pair.id) },
+                                   openFile: { openedFile = DeliverableFileSelection(file: $0, folder: pair.folder) })
+                PairManagementMenu(pair: pair) { action in manage(action, pair) }.id(pair.id)
+                Menu {
+                    if pair.capabilities.contains(.manage) {
+                        if pair.preset == "fix" { Button("PR 監視") { watchPair = pair } }
+                        Button("仮想端末") { devicePair = pair }
+                    }
+                    Button("残りの作業") { showingIssues = true }
+                    if !pair.workspaceRules.isEmpty {
+                        Menu("許可した種類 \(pair.workspaceRules.count)") {
+                            ForEach(pair.workspaceRules, id: \.self) { rule in
+                                Button(rule + " を外す") { direct.removeWorkspaceRule(pair.id, rule: rule) }
+                            }
+                        }
+                    }
+                    if pair.capabilities.contains(.manage),
+                       pair.members.contains(where: { $0.connection == .connected || $0.connection == .connecting }) {
+                        Divider()
+                        Button("ワークスペースを閉じる…") {
+                            closeError = nil
+                            workspaceToClose = .direct(pair)
+                        }.disabled(closingWorkspace || direct.sending || direct.composing)
+                    }
+                } label: { Image(systemName: "ellipsis.circle").font(.system(size: 17)) }
+                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().accessibilityLabel("ワークスペースの操作")
+            } else {
+                Text("Agent Dashboard").font(.headline)
+                Spacer()
             }
-            .font(.caption)
-            .padding(.horizontal, 20)
-            .padding(.bottom, 7)
         }
+        .buttonStyle(.borderless)
+        .padding(.horizontal, 18).frame(height: 52)
         .background {
-            LinearGradient(colors: [DashboardTheme.terminalHeader, DashboardTheme.canvas],
-                           startPoint: .topTrailing, endPoint: .bottomLeading)
-                .ignoresSafeArea()
+            LinearGradient(colors: [DashboardTheme.marine, DashboardTheme.terminalHeader, DashboardTheme.surface],
+                           startPoint: .leading, endPoint: .trailing)
+            Canvas { context, size in
+                var traces = Path()
+                for y in stride(from: CGFloat(2), to: size.height, by: 4) {
+                    traces.move(to: CGPoint(x: 0, y: y))
+                    traces.addLine(to: CGPoint(x: size.width, y: y))
+                }
+                context.stroke(traces, with: .color(DashboardTheme.sky.opacity(0.06)), lineWidth: 1)
+            }
+            .allowsHitTesting(false)
         }
     }
 
@@ -315,6 +329,9 @@ struct DashboardView: View {
         .onChange(of: direct.selectedPairID) { _, _ in
             openedImage = nil
             openedFile = nil
+            if direct.member(direct.selectedRole) == nil {
+                direct.selectedRole = direct.selectedPair?.members.first?.target.role ?? "a"
+            }
         }
         .onChange(of: direct.pending.map(\.key)) { _, keys in
             dismissedDirectQuestions.formIntersection(keys)
@@ -373,6 +390,7 @@ struct DashboardView: View {
         .sheet(isPresented: $showingInbox, onDismiss: { showNextQuestion() }) {
             HumanInboxSheet(direct: direct) { pair, request in
                 selectDirect(pair.id)
+                if let role = request.key.target.role { direct.selectedRole = role }
                 dismissedDirectQuestions.remove(request.key)
                 openDirectQuestion = request.key
             }
@@ -411,241 +429,338 @@ struct DashboardView: View {
         direct.select(id)
     }
 
+    private var pendingCount: Int {
+        direct.pairs.reduce(0) { sum, pair in sum + pair.members.reduce(0) { $0 + $1.pending.count } }
+    }
+
     private var pairList: some View {
-        VStack(spacing: 0) {
-            pairRow {
-                Text("ワークスペース")
-                Button { directSheet = .create } label: { Image(systemName: "plus") }
-                    .buttonStyle(.plain)
-                    .help("ワークスペースを作成する")
-                    .accessibilityLabel("ワークスペースを作成する")
-                Spacer()
-            } claude: {
-                Text("Claude")
-            } codex: {
-                Text("Codex")
-            } count: {
-                Text("要対応")
+        VStack(alignment: .leading, spacing: 8) {
+            Button { directSheet = .create } label: {
+                Label("新しいワークスペース", systemImage: "square.and.pencil")
+                    .font(.system(size: 14, weight: .medium))
+                    .padding(.horizontal, 12).frame(maxWidth: .infinity, minHeight: 40, alignment: .leading)
+                    .foregroundStyle(DashboardTheme.sky)
+                    .background(DashboardTheme.blueTint.opacity(0.65), in: RoundedRectangle(cornerRadius: 10))
+                    .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(DashboardTheme.sky.opacity(0.4)))
             }
-            .font(.system(size: 11, weight: .semibold))
-            .foregroundStyle(DashboardTheme.muted)
-            .background(DashboardTheme.surface)
+            .disabled(direct.composing || direct.sending)
+            Button { showingInbox = true } label: {
+                HStack {
+                    Label("判断待ち", systemImage: "tray")
+                    Spacer()
+                    if pendingCount > 0 {
+                        Text("\(pendingCount)").monospacedDigit().foregroundStyle(DashboardTheme.pink)
+                            .padding(.horizontal, 7).padding(.vertical, 2)
+                            .background(DashboardTheme.pink.opacity(0.14), in: Capsule())
+                    }
+                }.padding(.horizontal, 12).frame(height: 32).contentShape(Rectangle())
+            }
+            Button { showingWorkBoard = true } label: {
+                Label("作業表", systemImage: "checklist").padding(.horizontal, 12)
+                    .frame(maxWidth: .infinity, minHeight: 32, alignment: .leading).contentShape(Rectangle())
+            }
+            Divider().padding(.vertical, 6)
+            Text("ワークスペース").font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(DashboardTheme.muted).padding(.horizontal, 12)
             if let error = direct.sourceErrors[.direct] {
                 Text(error).font(.caption).foregroundStyle(DashboardTheme.warning)
             }
             ScrollView {
-                LazyVStack(spacing: 0) {
+                LazyVStack(spacing: 5) {
                     ForEach(direct.pairs) { pair in
-                        Button { selectDirect(pair.id) } label: {
-                            pairRow {
-                                Text(pair.name).lineLimit(1)
-                                // AI が書いた進み具合の合計（#133）。行の高さ（23）に収まるよう、名前の横に細く出す。だれも書いていなければ出さない
-                                if let progress = pair.progress {
-                                    WorkspaceProgressBar(done: progress.done, total: progress.total, compact: true)
-                                        .frame(width: 90)
-                                }
-                            } claude: {
-                                directStatus(pair, .claude)
-                            } codex: {
-                                directStatus(pair, .codex)
-                            } count: {
-                                let count = pair.members.reduce(0) { $0 + $1.pending.count }
-                                Text(count == 0 ? "—" : "\(count) 件")
-                                    .monospacedDigit()
-                                    .foregroundStyle(count == 0 ? DashboardTheme.muted : DashboardTheme.pink)
-                            }
-                            .background(pair.id == direct.selectedPairID ? DashboardTheme.blueTint : DashboardTheme.paper)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityAddTraits(pair.id == direct.selectedPairID ? .isSelected : [])
-                        .disabled(direct.sending || direct.composing)
-                        // 一覧の右クリックからも名前を変えられるようにする（#120。見出しの「ワークスペース設定」だけだと見つけにくい）
-                        .contextMenu {
-                            if pair.capabilities.contains(.manage) {
-                                Button("名前を変更") { manage(.rename, pair) }
-                            }
-                        }
+                        workspaceRow(pair)
                     }
                 }
             }
+            Divider()
+            RemainingLimits(pairs: direct.pairs)
+                .padding(.horizontal, 8).padding(.vertical, 4)
+            Divider()
+            HStack {
+                Button { showingOnboarding = true } label: { Label("準備", systemImage: "gearshape") }
+                Spacer()
+                Menu("フィードバック") {
+                    ForEach(Feedback.Kind.allCases, id: \.self) { kind in
+                        Button(kind == .problem ? "問題報告" : "要望") {
+                            feedbackKind = kind
+                            showingFeedback = true
+                        }
+                    }
+                }.menuStyle(.borderlessButton).fixedSize()
+            }
+            .font(.system(size: 13)).padding(.horizontal, 10).frame(height: 32)
         }
-        .dashboardSurface()
+        .font(.system(size: 14))
+        .buttonStyle(.plain)
+        .padding(.horizontal, 10).padding(.vertical, 12)
+        .background(DashboardTheme.canvas)
     }
 
-    @ViewBuilder private func directStatus(_ pair: PairState, _ kind: AgentKind) -> some View {
-        let members = pair.members.filter { $0.target.agent == kind }
-        if members.count > 1 {
-            // 同じ種類が2人（#27）: 猫を重ねて人数を出す
-            HStack(spacing: -14) {
-                ForEach(members, id: \.target) { member in PaneCat(kind: kind, status: member.status) }
-            }
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel("\(kindName(kind)) \(members.count)人")
-        } else if let member = members.first {
-            HStack(spacing: 4) {
-                PaneCat(kind: kind, status: member.status)
-                switch member.connection {
-                case .connected: AgentStatusLabel(kind: kind, state: member.status)
-                case .connecting: Text("起動中").font(.system(size: 11)).foregroundStyle(DashboardTheme.muted)
-                case .disconnected, .failed: Text("切断").font(.system(size: 11)).foregroundStyle(DashboardTheme.muted)
+    private func workspaceRow(_ pair: PairState) -> some View {
+        let pending = pair.members.flatMap(\.pending)
+        let waiting = PendingRequest.waitingLabel(for: pending)
+        let running = pair.members.filter { $0.connection == .connected && $0.status == .running }.count
+        let active = pair.members.contains { $0.connection == .connected || $0.connection == .connecting }
+        let selected = pair.id == direct.selectedPairID
+        return Button { selectDirect(pair.id) } label: {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 8) {
+                    Text(pair.name).lineLimit(1).font(.system(size: 14, weight: selected ? .semibold : .regular))
+                    Spacer(minLength: 0)
+                    if !pending.isEmpty { Text("\(pending.count)").foregroundStyle(DashboardTheme.pink) }
+                }
+                let cats = HStack(spacing: 6) {
+                    ForEach([AgentKind.claude, .codex], id: \.self) { kind in
+                        let members = pair.members.filter { $0.target.agent == kind }
+                        if !members.isEmpty {
+                            HStack(spacing: -11) {
+                                ForEach(members, id: \.target) { member in
+                                    let connected = member.connection == .connected
+                                    PaneCat(kind: kind, status: connected ? member.status : .unknown)
+                                        .opacity(connected ? 1 : 0.45)
+                                }
+                            }
+                            .accessibilityElement(children: .ignore)
+                            .accessibilityLabel("\(kindName(kind)) \(members.count)人")
+                        }
+                    }
+                }
+                let status = Text(waiting ?? (!active ? "未接続" : running > 0 ? "\(running)人が作業中" : "\(pair.members.count)人 · 待機中"))
+                    .foregroundStyle(waiting == nil ? DashboardTheme.muted : DashboardTheme.pink)
+                    .font(.system(size: 12))
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 6) {
+                        cats
+                        Spacer(minLength: 0)
+                        status.fixedSize()
+                    }
+                    VStack(alignment: .leading, spacing: 2) {
+                        cats
+                        status.fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                if waiting == nil, let progress = pair.progress {
+                    WorkspaceProgressBar(done: progress.done, total: progress.total, compact: true)
                 }
             }
-        } else {
-            Text("—").foregroundStyle(DashboardTheme.muted)
+            .padding(.horizontal, 12).padding(.vertical, 7)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(DashboardTheme.blueTint.opacity(selected ? 0.8 : 0), in: RoundedRectangle(cornerRadius: 10))
+            .overlay(alignment: .leading) {
+                if selected {
+                    Capsule().fill(DashboardTheme.sky).frame(width: 3)
+                        .padding(.vertical, 10).shadow(color: DashboardTheme.sky.opacity(0.8), radius: 4)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .disabled(direct.sending || direct.composing)
+        .contextMenu {
+            if pair.capabilities.contains(.manage) {
+                Button("名前を変更") { manage(.rename, pair) }
+            }
         }
     }
 
-    // MARK: - 直接の組
+    private func selectMember(_ role: String) {
+        guard !direct.composing, !direct.sending, !role.isEmpty else { return }
+        direct.selectedRole = role
+        focusRequest += 1
+    }
+
+    private func memberTabs(_ pair: PairState, compact: Bool) -> some View {
+        HStack(spacing: 7) {
+            ForEach(orderedMembers(pair), id: \.target) { member in
+                let role = member.target.role ?? ""
+                let chosen = direct.selectedRole == role
+                let name = pair.displayName(member.target)
+                let tint = member.pending.isEmpty
+                    ? (member.target.agent == .claude ? DashboardTheme.violet : DashboardTheme.sky)
+                    : DashboardTheme.pink
+                Button { selectMember(role) } label: {
+                    HStack(spacing: 7) {
+                        PaneCat(kind: member.target.agent, status: member.status)
+                        Text(compact && !chosen ? role : name).lineLimit(1)
+                        if !member.pending.isEmpty {
+                            Image(systemName: "exclamationmark.bubble.fill").foregroundStyle(DashboardTheme.pink)
+                        }
+                    }
+                    .font(.system(size: 13, weight: chosen ? .semibold : .regular))
+                    .padding(.horizontal, 11).frame(height: 35)
+                    .foregroundStyle(chosen ? DashboardTheme.ink : DashboardTheme.muted)
+                    .background(tint.opacity(chosen ? 0.14 : 0), in: Capsule())
+                    .overlay {
+                        if chosen {
+                            Capsule().strokeBorder(tint.opacity(0.85))
+                                .shadow(color: tint.opacity(0.6), radius: 4)
+                        }
+                    }
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain).help(name).accessibilityLabel(name)
+                .accessibilityAddTraits(chosen ? .isSelected : [])
+                .disabled(role.isEmpty)
+            }
+        }.fixedSize()
+    }
+
+    private func memberBar(_ pair: PairState) -> some View {
+        HStack(spacing: 10) {
+            ViewThatFits(in: .horizontal) {
+                memberTabs(pair, compact: false)
+                memberTabs(pair, compact: true)
+                Menu {
+                    ForEach(orderedMembers(pair), id: \.target) { member in
+                        Button(pair.displayName(member.target)) { selectMember(member.target.role ?? "") }
+                    }
+                } label: {
+                    Text(direct.member(direct.selectedRole).map { pair.displayName($0.target) } ?? "担当を選択")
+                        .lineLimit(1)
+                }.menuStyle(.borderlessButton)
+            }
+            .disabled(direct.composing || direct.sending)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            Divider().frame(height: 18)
+            Button { overview.toggle() } label: {
+                Label(overview ? "会話表示" : "全員表示", systemImage: overview ? "bubble.left" : "rectangle.split.3x1")
+                    .font(.system(size: 13, weight: .medium))
+            }.buttonStyle(.plain).fixedSize()
+        }.padding(.horizontal, 16).frame(height: 48)
+    }
 
     private func directPairView(_ pair: PairState) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("画面の末尾 · \(pair.name)").font(.headline)
-                if let folder = pair.folder {
-                    Text(verbatim: folder).font(.caption).foregroundStyle(DashboardTheme.muted)
-                        .lineLimit(1).truncationMode(.middle)
+        VStack(spacing: 0) {
+            memberBar(pair).background(DashboardTheme.paper)
+            if overview {
+                overviewGrid(pair).padding(.horizontal, 12)
+            } else if let member = direct.member(direct.selectedRole) {
+                HStack(spacing: 12) {
+                    if let waiting = PendingRequest.waitingLabel(for: member.pending) {
+                        Text(waiting).foregroundStyle(DashboardTheme.pink)
+                    } else {
+                        switch member.connection {
+                        case .connected: AgentStatusLabel(kind: member.target.agent, state: member.status)
+                        case .connecting: Text("接続中")
+                        case .failed(let reason), .disconnected(let reason):
+                            Text(reason).foregroundStyle(DashboardTheme.warning).lineLimit(1).help(reason)
+                        }
+                    }
+                    if let progress = member.progress {
+                        TaskProgressRing(done: progress.done, total: progress.total)
+                    }
+                    Spacer(minLength: 0)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 14) {
+                            ActivityDetails(hub: direct.hub, member: member)
+                            memberControls(pair, member: member)
+                        }.buttonStyle(.borderless).frame(height: 32)
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
+                    .defaultScrollAnchor(.trailing)
+                    .id(member.target)
                 }
-                if let progress = pair.progress {
-                    WorkspaceProgressBar(done: progress.done, total: progress.total, compact: false)
-                        .frame(maxWidth: 220)
-                }
+                .font(.system(size: 13))
+                .padding(.horizontal, 22).padding(.bottom, 6)
+                .background(DashboardTheme.paper)
+                Divider().overlay(DashboardTheme.line)
+                FocusedConversation(pair: pair, member: member, messages: direct.messages,
+                                    openImage: { openedImage = ConversationImageSelection(image: $0, pairID: pair.id) },
+                                    openFile: { openedFile = DeliverableFileSelection(file: $0, folder: pair.folder) })
+                    .id(member.target)
+            } else {
                 Spacer()
-                if pair.capabilities.contains(.manage) {
-                    if pair.preset == "fix" {
-                        Button("PR 監視") { watchPair = pair }
-                    }
-                    Button("仮想端末") { devicePair = pair }
-                    // オフ / オート（#130） / ターボ。ターボはオートの範囲を含む。どちらも保存しない
-                    Picker("許可", selection: Binding(
-                        get: { pair.turboMode ? 2 : pair.autoMode ? 1 : 0 },
-                        set: { mode in
-                            switch mode {
-                            case 2: direct.setTurboMode(pair.id, on: true)
-                            case 1: if pair.turboMode { direct.setTurboMode(pair.id, on: false) } else { direct.setAutoMode(pair.id, on: true) }
-                            default: direct.setAutoMode(pair.id, on: false)
-                            }
-                        })) {
-                        Text("オフ").tag(0)
-                        Text("オート").tag(1)
-                        Text("ターボ").tag(2)
-                    }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                    .controlSize(.small)
-                    .fixedSize()
-                    .help("担当ごとの指定がある場合は、その指定が優先されます。オート: 「今回だけ許可」できる確認のうち、注意の印が付くものと作業フォルダの外のもの以外をアプリが許可します。ターボ: オートに足して、作業フォルダの中で消す・移す、git の手元の書き換え（push は除く）、中の隠しファイル（.git・.env・AI の設定は除く）、/tmp の読み書き、外を読むだけ（鍵の置き場は除く）もアプリが許可します。アプリを開き直すとオフに戻ります")
-                }
-                if !pair.workspaceRules.isEmpty {
-                    // 「このワークスペースでは許可」で覚えた種類（#130）。選ぶと外す
-                    Menu("許可した種類 \(pair.workspaceRules.count)") {
-                        ForEach(pair.workspaceRules, id: \.self) { rule in
-                            Button {
-                                direct.removeWorkspaceRule(pair.id, rule: rule)
-                            } label: {
-                                Text(verbatim: rule + " を外す")
-                            }
-                        }
-                    }
-                    .fixedSize()
-                    .help("このワークスペースで「このワークスペースでは許可」した種類。選ぶと外します（アプリを開き直すと忘れます）")
-                }
-                DeliverablesButton(pair: pair, messages: direct.messages,
-                                   open: { image in openedImage = ConversationImageSelection(image: image, pairID: pair.id) },
-                                   openFile: { file in openedFile = DeliverableFileSelection(file: file, folder: pair.folder) })
-                PairManagementMenu(pair: pair) { action in manage(action, pair) }
-                    .fixedSize()
-                if pair.capabilities.contains(.manage),
-                   pair.members.contains(where: { $0.connection == .connected || $0.connection == .connecting }) {
-                    closeButton(.direct(pair))
-                }
-            }
-            GeometryReader { geometry in
-                PaneColumns(count: pair.members.count, size: geometry.size) { width in
-                    // 起動時は役の順。起動中に並べ替えたときだけ、その順を使う。
-                    let order = paneOrder(pair)
-                    ForEach(orderedMembers(pair), id: \.target) { member in
-                        let role = member.target.role ?? ""
-                        let name = pair.displayName(member.target)
-                        let position = order.firstIndex(of: role)
-                        DirectPanePreview(member: member, hub: direct.hub, selected: direct.selectedRole == role,
-                                          draft: direct.draft, title: name, select: {
-                            guard !direct.composing, !direct.sending, !role.isEmpty else { return }
-                            direct.selectedRole = role
-                            focusRequest += 1
-                        }) {
-                            HStack(spacing: 6) {
-                                switch member.connection {
-                                case .failed, .disconnected:
-                                    Button("つなぎ直す", action: direct.reconnect)
-                                case .connected where member.status == .running:
-                                    Button("停止") { direct.interrupt(role) }
-                                        .accessibilityLabel("\(name) の作業を止める")
-                                default: EmptyView()
-                                }
-                                if let image = direct.messages.last(where: {
-                                    $0.involves(member.target) && !$0.images.isEmpty
-                                })?.images.last {
-                                    Button { openedImage = ConversationImageSelection(image: image, pairID: pair.id) } label: {
-                                        Image(systemName: "photo")
-                                    }
-                                    .accessibilityLabel("\(name) の最新の画像を拡大・送信")
-                                }
-                                MemberAccessMenu(member: member, name: name, choose: direct.setAccess)
-                                MemberModelMenu(member: member, name: name) { direct.setModel(role, model: $0) }
-                                MemberHistoryButton(kind: member.target.agent, messages: direct.messages, target: member.target,
-                                                    title: name, sameKind: pair.hasRepeatedDirectKind)
-                                // AI が見せた予定の命令を、まとめて承認する（#132）
-                                PlanButton(member: member, title: name, approve: direct.approvePlan)
-                                if order.count > 1, let position {
-                                    Button { movePane(pair, role: role, by: -1) } label: { Image(systemName: "chevron.left") }
-                                        .disabled(position == 0)
-                                        .accessibilityLabel("\(name) のペインを左へ動かす")
-                                        .help("このペインを左へ動かす（ワークスペースごとに覚えます）")
-                                    Button { movePane(pair, role: role, by: 1) } label: { Image(systemName: "chevron.right") }
-                                        .disabled(position == order.count - 1)
-                                        .accessibilityLabel("\(name) のペインを右へ動かす")
-                                        .help("このペインを右へ動かす（ワークスペースごとに覚えます）")
-                                }
-                            }
-                            .buttonStyle(.borderless)
-                        }
-                        .frame(width: width, height: geometry.size.height)
-                    }
-                }
-            }
-            .frame(minHeight: 112, maxHeight: .infinity)
-            .sheet(item: $openedImage) { selection in
-                ConversationImageSheet(selection: selection, model: direct)
-            }
-            .sheet(item: $openedFile) { selection in
-                DeliverableHTMLSheet(selection: selection)
             }
             if !direct.pending.isEmpty && !direct.composing {
-                pendingBar(pair.name) {
-                    ForEach(pair.members, id: \.target) { member in
-                        if let request = direct.pending.first(where: { $0.key.target == member.target }) {
-                            requestButton(pair.displayName(member.target)) { openDirectQuestion = request.key }
+                HStack(spacing: 12) {
+                    Button("判断待ち \(direct.pending.count) 件") { showingInbox = true }
+                        .buttonStyle(DashboardButtonStyle(primary: false))
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack {
+                            ForEach(pair.members, id: \.target) { member in
+                                if let request = direct.pending.first(where: { $0.key.target == member.target }) {
+                                    Button {
+                                        openDirectQuestion = request.key
+                                    } label: {
+                                        Text(pair.displayName(member.target) + " · " +
+                                             (PendingRequest.waitingLabel(for: [request]) ?? "確認待ち"))
+                                    }.buttonStyle(DashboardButtonStyle(primary: false))
+                                }
+                            }
                         }
-                    }
-                }
+                    }.fixedSize(horizontal: false, vertical: true)
+                }.padding(16)
             } else {
-                composer
+                composer.frame(maxWidth: 790).padding(.horizontal, 22).padding(.vertical, 14)
             }
+        }
+        .sheet(item: $openedImage) { selection in
+            ConversationImageSheet(selection: selection, model: direct)
+        }
+        .sheet(item: $openedFile) { selection in
+            DeliverableHTMLSheet(selection: selection)
         }
     }
 
-    private func closeButton(_ target: WorkspaceToClose) -> some View {
-        Button {
-            closeError = nil
-            workspaceToClose = target
-        } label: {
-            Image(systemName: "xmark").frame(width: 20, height: 20)
+    @ViewBuilder private func memberControls(_ pair: PairState, member: MemberState) -> some View {
+        let role = member.target.role ?? ""
+        let name = pair.displayName(member.target)
+        switch member.connection {
+        case .failed, .disconnected:
+            Button("つなぎ直す", action: direct.reconnect)
+        case .connected where member.status == .running:
+            Button("停止") { direct.interrupt(role) }
+                .accessibilityLabel("\(name) の作業を止める")
+        default: EmptyView()
         }
-        .buttonStyle(.borderless)
-        .accessibilityLabel("「\(target.title)」を閉じる")
-        .help("ワークスペースを閉じる")
-        .disabled(closingWorkspace || direct.sending || direct.composing)
+        if let image = direct.messages.last(where: {
+            $0.involves(member.target) && !$0.images.isEmpty
+        })?.images.last {
+            Button { openedImage = ConversationImageSelection(image: image, pairID: pair.id) } label: {
+                Image(systemName: "photo")
+            }
+            .accessibilityLabel("\(name) の最新の画像を拡大・送信")
+        }
+        MemberAccessMenu(member: member, name: name, choose: direct.setAccess)
+        MemberModelMenu(member: member, name: name) { direct.setModel(role, model: $0) }
+        MemberHistoryButton(kind: member.target.agent, messages: direct.messages, target: member.target,
+                            title: name, sameKind: pair.hasRepeatedDirectKind)
+        // AI が見せた予定の命令を、まとめて承認する（#132）
+        PlanButton(member: member, title: name, approve: direct.approvePlan)
+    }
+
+    private func overviewGrid(_ pair: PairState) -> some View {
+        GeometryReader { geometry in
+            PaneColumns(count: pair.members.count, size: geometry.size, selectedRole: direct.selectedRole) { width in
+                // 起動時は役の順。起動中に並べ替えたときだけ、その順を使う。
+                let order = paneOrder(pair)
+                ForEach(orderedMembers(pair), id: \.target) { member in
+                    let role = member.target.role ?? ""
+                    let name = pair.displayName(member.target)
+                    let position = order.firstIndex(of: role)
+                    DirectPanePreview(member: member, hub: direct.hub, selected: direct.selectedRole == role,
+                                      draft: direct.draft, title: name, select: { selectMember(role) }) {
+                        HStack(spacing: 6) {
+                            memberControls(pair, member: member)
+                            if order.count > 1, let position {
+                                Button { movePane(pair, role: role, by: -1) } label: { Image(systemName: "chevron.left") }
+                                    .disabled(position == 0)
+                                    .accessibilityLabel("\(name) のペインを左へ動かす")
+                                    .help("このペインを左へ動かす（ワークスペースごとに覚えます）")
+                                Button { movePane(pair, role: role, by: 1) } label: { Image(systemName: "chevron.right") }
+                                    .disabled(position == order.count - 1)
+                                    .accessibilityLabel("\(name) のペインを右へ動かす")
+                                    .help("このペインを右へ動かす（ワークスペースごとに覚えます）")
+                            }
+                        }
+                        .buttonStyle(.borderless)
+                    }
+                    .frame(width: width, height: geometry.size.height)
+                    .id(role)
+                }
+            }
+        }
+        .frame(minHeight: 112, maxHeight: .infinity)
     }
 
     @MainActor private func closeWorkspace(_ target: WorkspaceToClose) async {
@@ -673,20 +788,6 @@ struct DashboardView: View {
         }
     }
 
-    private func pairRow<Name: View, Claude: View, Codex: View, Count: View>(
-        @ViewBuilder name: () -> Name, @ViewBuilder claude: () -> Claude,
-        @ViewBuilder codex: () -> Codex, @ViewBuilder count: () -> Count
-    ) -> some View {
-        HStack(spacing: 12) {
-            HStack(spacing: 8, content: name).frame(maxWidth: .infinity, alignment: .leading)
-            claude().frame(width: 100, alignment: .leading)
-            codex().frame(width: 100, alignment: .leading)
-            count().frame(width: 66, alignment: .trailing)
-        }
-        .padding(.horizontal, 12).frame(height: 23)
-        .overlay(alignment: .bottom) { DashboardTheme.line.opacity(0.45).frame(height: 1) }
-    }
-
     private func showNextQuestion() {
         guard workspaceToClose == nil, !closingWorkspace, directReview == nil, !direct.composing, !direct.sending else { return }
         guard !showingInbox, openDirectQuestion == nil else { return }
@@ -698,18 +799,6 @@ struct DashboardView: View {
         }) {
             openDirectQuestion = next.key
         }
-    }
-
-    private func pendingBar<Buttons: View>(_ name: String, @ViewBuilder buttons: () -> Buttons) -> some View {
-        HStack {
-            Text("回答待ち · \(name)").font(.headline)
-            Spacer()
-            buttons()
-        }.padding(12).dashboardSurface()
-    }
-
-    private func requestButton(_ name: String, action: @escaping () -> Void) -> some View {
-        Button("\(name) の質問を開く", action: action).buttonStyle(DashboardButtonStyle(primary: false))
     }
 
     private func questionFrame<Content: View>(_ name: String, recipient: String,
@@ -741,50 +830,51 @@ struct DashboardView: View {
             directReview = DirectSendReview(name: selected.name, target: recipient.target,
                                             recipient: selected.displayName(recipient.target), text: direct.draft)
         }
-        return VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 7) {
-                if let name = directPair?.name,
-                   let recipient = member.flatMap({ m in directPair?.displayName(m.target) }) {
-                    Label("\(name) / \(recipient)", systemImage: "paperplane")
-                        .font(.subheadline.weight(.semibold)).foregroundStyle(accent).lineLimit(1)
-                } else {
-                    Text("送信先を選んでください").foregroundStyle(.secondary)
-                }
-                Spacer()
-                Button(action: review) {
-                    Label("送信を確認", systemImage: "paperplane")
-                }
-                .buttonStyle(DashboardButtonStyle(primary: true)).disabled(!canReview)
-                .overlay { successOutline(showUnlitBorder: false) }
-            }
+        return VStack(alignment: .leading, spacing: 8) {
             Composer(text: draft, composing: composing, enabled: enabled,
                      focusRequest: focusRequest, onSubmit: review, onKey: { _ in })
-                .frame(height: 16 + 18 * CGFloat(min(4, max(1, rows))))
-                .background(DashboardTheme.surface, in: RoundedRectangle(cornerRadius: 8))
-                .overlay { successOutline(showUnlitBorder: true) }
+                .frame(height: 20 + 21 * CGFloat(min(4, max(1, rows))))
                 .overlay(alignment: .topLeading) {
                     if draft.wrappedValue.isEmpty && !composing.wrappedValue {
-                        Text(member?.connection != .connected ? "つながっていません" : "送信する文章")
-                            .foregroundStyle(.secondary).padding(.leading, 12).padding(.top, 8)
+                        Text(member?.connection != .connected ? "つながっていません" : "メッセージを入力")
+                            .font(.system(size: 16)).foregroundStyle(DashboardTheme.muted).padding(.leading, 12).padding(.top, 8)
                             .allowsHitTesting(false).accessibilityHidden(true)
                     }
                 }
-            HStack(spacing: 10) {
-                if let feedback {
-                    Label(feedback, systemImage: failed ? "exclamationmark.circle" : "checkmark.circle")
-                        .foregroundStyle(failed ? DashboardTheme.warning : DashboardTheme.muted)
-                    Spacer(minLength: 4)
+            HStack(spacing: 12) {
+                if let member, let directPair {
+                    Label(directPair.displayName(member.target), systemImage: "paperplane")
+                        .font(.system(size: 12, weight: .medium)).lineLimit(1)
+                        .foregroundStyle(member.target.agent == .claude ? DashboardTheme.violet : DashboardTheme.sky)
                 }
-                Text("Enter で確認 · Shift+Enter で改行")
-                    .foregroundStyle(.secondary)
-            }.font(.caption)
-        }.padding(7).dashboardSurface()
+                Spacer()
+                if let feedback {
+                    Text(feedback).font(.callout).foregroundStyle(failed ? DashboardTheme.warning : DashboardTheme.muted)
+                        .lineLimit(2).help(feedback)
+                } else {
+                    Text("Enter で確認 · Shift+Enter で改行").font(.caption).foregroundStyle(DashboardTheme.muted)
+                        .lineLimit(1).layoutPriority(-1)
+                }
+                Button(action: review) {
+                    Image(systemName: "arrow.up").font(.system(size: 16, weight: .bold))
+                        .frame(width: 32, height: 32)
+                        .foregroundStyle(canReview ? DashboardTheme.canvas : DashboardTheme.muted)
+                        .background(canReview ? DashboardTheme.sky : DashboardTheme.blueTint, in: Circle())
+                }
+                .buttonStyle(.plain).disabled(!canReview)
+                .help("送信内容を確認").accessibilityLabel("送信内容を確認")
+            }
+            .padding(.leading, 10).padding(.trailing, 4)
+        }
+        .padding(9)
+        .background(DashboardTheme.surface, in: RoundedRectangle(cornerRadius: 19))
+        .overlay { successOutline(showUnlitBorder: true) }
     }
 
     private func successOutline(showUnlitBorder: Bool) -> some View {
         let lit = successGlow && !direct.failed
-        return RoundedRectangle(cornerRadius: 8)
-            .strokeBorder(lit ? DashboardTheme.sky : showUnlitBorder ? DashboardTheme.line : .clear,
+        return RoundedRectangle(cornerRadius: 19)
+            .strokeBorder(lit ? DashboardTheme.sky : showUnlitBorder ? DashboardTheme.blue.opacity(0.58) : .clear,
                           lineWidth: lit ? 2 : 1)
             .shadow(color: lit && !reduceMotion ? DashboardTheme.sky.opacity(0.72) : .clear, radius: 5)
             .allowsHitTesting(false)

@@ -129,6 +129,11 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
     private struct Runtime {
         var stored: StoredPair
         var delegationUnavailable = Set<MemberRole>()
+
+        func defaultMode(for role: MemberRole) -> MemberAccess? {
+            if stored.defaultAccess == .delegated && delegationUnavailable.contains(role) { return .ask }
+            return stored.defaultAccess?.mode
+        }
         /// 役ごと（#26）
         var members: [MemberRole: Member]
         var messages: [PairMessage] = []
@@ -141,11 +146,7 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         var relayWarning: String?
         /// 担当の役の画面に出す名前（開くときに役の型から読む。画面の名前に添えるため）
         var dutyNames: [MemberRole: String] = [:]
-        /// オートモード（#130）。保存しない（アプリを開き直すと切れる。切れている方が安全なため）
-        var autoMode = false
-        /// ターボモード。オンのときは autoMode もオン（オートモードの範囲を含む）。保存しない（オートモードと同じ）
-        var turboMode = false
-        /// 「このワークスペースでは許可」で覚えた種類（#130）。保存しない（オートモードと同じ）
+        /// 「このワークスペースでは許可」で覚えた種類（#130）。保存しない
         var workspaceRules: Set<String> = []
         /// 開いたあと、2人がつながったら ping・pong を始める（#16）
         var pingRequested = false
@@ -259,9 +260,8 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
     /// 起動時に渡す決まり: 送り方の決まり（partnerInstructions）に、担当の決まり（AGENT_DASHBOARD_ROLE_INSTRUCTIONS のファイル）を足す
     public static func launchInstructions(environment: [String: String], kind: AgentKind) -> String {
         var base = partnerInstructions(environment: environment, kind: kind) + "\n\n" + planInstructions(environment: environment)
-        if kind == .codex {
-            base += "\n\n人の判断や入力が必要なときは、通常モードでも request_user_input で選択肢を示し、自由記述も受け付けて回答を待つ。質問をコマンド実行の許可で代用しない。"
-        }
+        let questionTool = kind == .claude ? "AskUserQuestion" : "request_user_input"
+        base += "\n\n利用者の判断や入力が必要なときは、通常モードでも必ず \(questionTool) を使う。決めてほしいこと、選択肢と影響を短く示し、自由入力も受け付ける。文章だけの問いかけや実行許可で代用しない。回答に依存する作業は回答まで止める。取消・中断・無回答を同意とみなさず、決定済みのことは聞き直さない。"
         guard let path = environment[roleInstructionsEnvironment], let data = FileManager.default.contents(atPath: path),
               let text = String(data: data, encoding: .utf8) else { return base }
         return base + "\n\n" + text + "\n\n" + deliverInstructions
@@ -497,6 +497,7 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
                                           fiveHour: m.fiveHour, sevenDay: m.sevenDay, task: task, progress: progress, pending: pending,
                                           duty: runtime.dutyNames[role], plan: plan)
             memberState.access = m.state == .connected && !runtime.closed ? m.access : nil
+            memberState.defaultAccess = runtime.stored.defaultAccess
             memberState.supportsDelegation = m.canDelegate && !runtime.delegationUnavailable.contains(role)
             memberState.model = m.replacementModel ?? runtime.stored.resolvedMembers.first { $0.role == role.rawValue }?.model
             memberState.models = Self.modelChoices(kind: m.kind, codexModels: m.models)
@@ -506,8 +507,8 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
                          baseCommit: runtime.stored.baseCommit, preset: runtime.stored.preset,
                          monitorRole: runtime.stored.resolvedMembers.first { $0.duty == "monitor" }?.role,
                          useEditor: runtime.stored.useEditor == true,
-                         recentFiles: runtime.recentFiles, members: members, capabilities: .manage, autoMode: runtime.autoMode,
-                         turboMode: runtime.turboMode, workspaceRules: runtime.workspaceRules.sorted())
+                         recentFiles: runtime.recentFiles, members: members, capabilities: .manage,
+                         workspaceRules: runtime.workspaceRules.sorted())
     }
 
     /// つなぎの要求を PendingRequest に移しかえる。質問の ID は並び順の番号
@@ -621,12 +622,18 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
     /// preset は役の型の名前。あれば duties に members と同じ順で担当の役の名前を入れる（nil は担当なし）。preset が nil なら duties は空
     /// accounts は種類ごとのアカウント（AgentAccount の id）。無い種類はいつもの。人にいない種類のアカウントは使わない（保存しない）
     public func createPair(name: String, folder: URL, members kinds: [AgentKind], preset: String? = nil, duties: [String?] = [],
-                           accounts chosenAccounts: [AgentKind: String] = [:], worktree: Bool = false, useEditor: Bool = false) async throws -> String {
+                           accounts chosenAccounts: [AgentKind: String] = [:], worktree: Bool = false, useEditor: Bool = false,
+                           defaultAccess: WorkspaceAccess? = nil) async throws -> String {
         guard (2...RolePresets.maxMembers).contains(kinds.count) else {
             throw PairHubError.failed("人数は 2〜\(RolePresets.maxMembers) 人にしてください")
         }
         guard kinds.allSatisfy({ $0 == .claude || $0 == .codex }) else {
             throw PairHubError.failed("組み合わせは Claude か Codex から選んでください")
+        }
+        if defaultAccess == .delegated {
+            let supports = factory.supportsDelegation
+            let available = await Task.detached { Set(kinds).allSatisfy(supports) }.value
+            guard available else { throw PairHubError.failed("全員が「代わりに承認」に対応している必要があります。") }
         }
         var definitions: [String: RoleDefinition] = [:]
         if let preset {
@@ -676,6 +683,7 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         var stored = StoredPair(id: id, name: name, folder: workFolder.path)
         stored.baseCommit = baseCommit
         stored.useEditor = useEditor ? true : nil
+        stored.defaultAccess = defaultAccess
         stored.members = zip(MemberRole.allCases, kinds).enumerated().map { index, item in
             let duty = preset == nil ? nil : duties[index]
             let definition = duty.flatMap { definitions[$0] }
@@ -779,8 +787,9 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
     /// 1人を起動する（開いていれば止めてから）。保存した会話の ID があれば再開し、選んだモデルがあれば渡す（#135）
     private func startMember(id: String, role: MemberRole, folder: URL, dir: URL, team: [(role: MemberRole, kind: AgentKind)],
                              roleFiles: [MemberRole: RoleLaunch.Files], accounts accountEnv: [AgentKind: [String: String]],
-                             access: MemberAccess? = nil) {
+                             access override: MemberAccess? = nil) {
         guard let runtime = pairs[id], let old = runtime.members[role] else { return }
+        let access = override ?? runtime.defaultMode(for: role)
         let saved = runtime.stored.resolvedMembers.first { $0.role == role.rawValue }
         let kind = old.kind
         let previous = old.connection
@@ -830,7 +839,15 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
                     connection.stop()
                     return
                 }
-                if let access {
+                var mode = access
+                if mode == .delegated && !supportsDelegation(kind) {
+                    guard await self?.useManualApproval(id: id, role: role, generation: generation) == true else {
+                        connection.stop()
+                        return
+                    }
+                    mode = .ask
+                }
+                if let access = mode {
                     guard let configured = connection as? MemberAccessConnection else { throw PairHubError.notSupported }
                     try configured.start(folder: folder, resume: resume, access: access)
                 } else {
@@ -991,7 +1008,7 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
             }
         }
         try validate()
-        guard pairs[id]?.members[role]?.access != access else { return }
+        guard let pair = pairs[id], pair.members[role]?.access != (access ?? pair.defaultMode(for: role)) else { return }
         if access == .full {
             guard await factory.authenticateFullAccess(target) else { throw PairHubError.failed("本人確認が完了しなかったため変更しませんでした") }
             try validate()
@@ -1012,34 +1029,6 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         pairs[id]?.lastBusy = .now
         startMember(id: id, role: role, folder: URL(fileURLWithPath: stored.folder), dir: dir, team: team, roleFiles: roleFiles,
                     accounts: accountEnv, access: access)
-    }
-
-    public func setAutoMode(_ pairId: String, on: Bool) async throws {
-        guard let id = Self.rawId(pairId), pairs[id] != nil else { throw PairHubError.notFound }
-        pairs[id]?.autoMode = on
-        // オートモードを切ったら、それを含むターボモードも切る
-        if !on { pairs[id]?.turboMode = false }
-        guard on, let folder = pairs[id]?.stored.folder else { return }
-        // オンにしたときに待っているものも、範囲に入るなら許可する
-        for (role, member) in pairs[id]?.members ?? [:] {
-            for request in member.pending {
-                autoModeAllow(id: id, role: role, request: request, folder: folder)
-            }
-        }
-    }
-
-    /// ターボモードを切り替える。オンにするとオートモードもオン、オフにするとオートモードだけ残る。保存しない
-    public func setTurboMode(_ pairId: String, on: Bool) async throws {
-        guard let id = Self.rawId(pairId), pairs[id] != nil else { throw PairHubError.notFound }
-        pairs[id]?.turboMode = on
-        if on { pairs[id]?.autoMode = true }
-        guard on, let folder = pairs[id]?.stored.folder else { return }
-        // オンにしたときに待っているものも、範囲に入るなら許可する
-        for (role, member) in pairs[id]?.members ?? [:] {
-            for request in member.pending {
-                autoModeAllow(id: id, role: role, request: request, folder: folder)
-            }
-        }
     }
 
     /// plan.json（plan.sh が書く）の、その役の予定の命令。文字の並びでないものは読まない。同じ命令は1回だけ
@@ -1106,7 +1095,7 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
     }
 
     /// 覚えた種類（「このワークスペースでは許可」）に当たる確認なら、アプリが「今回だけ許可」を1回だけ送る（#130。送り直さない）。
-    /// 来た場所でもオートモードと同じ範囲に入るものだけ。送ったら true
+    /// 来た場所でも事前承認の範囲に入るものだけ。送ったら true
     @discardableResult
     private func ruleAllow(id: String, role: MemberRole, request: ConnectionRequest, folder: String) -> Bool {
         guard let rules = pairs[id]?.workspaceRules, !rules.isEmpty, var member = pairs[id]?.members[role], member.access == nil,
@@ -1128,7 +1117,7 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
     }
 
     /// 承認した予定の命令と字まで同じ命令の確認なら、アプリが「今回だけ許可」を1回だけ送る（#132。送り直さない）。
-    /// 今の予定にも残っていて、来た場所でもオートモードと同じ範囲に入るものだけ。送ったら true
+    /// 今の予定にも残っていて、来た場所でも事前承認の範囲に入るものだけ。送ったら true
     @discardableResult
     private func planAllow(id: String, role: MemberRole, request: ConnectionRequest, folder: String) -> Bool {
         guard var member = pairs[id]?.members[role], member.state == .connected, let connection = member.connection,
@@ -1136,7 +1125,7 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
               case .permission(let tool, let sent, let cwd, _) = request.kind, tool == "Bash" || tool == "command",
               let command = sent, member.approvedPlan.contains(command),
               member.approvedPlanRevision != nil, currentPlan(id: id, role: role).revision == member.approvedPlanRevision,
-              PermissionTriage.autoModeMayAllow(tool: tool, command: command, cwd: cwd, allowable: request.allowable,
+              PermissionTriage.mayPreapprove(tool: tool, command: command, cwd: cwd, allowable: request.allowable,
                                                 folder: folder, cwdMayHaveMoved: member.cwdMayHaveMoved) else { return false }
         let requestId = request.id, generation = member.generation
         member.judging.remove(requestId)
@@ -1145,34 +1134,6 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         Task.detached(priority: .userInitiated) { [weak self] in
             let ok = (try? connection.decide(requestId: requestId, generation: generation, allow: true)) != nil
             await self?.autoAllowed(id: id, role: role, generation: generation, ok: ok, reason: "まとめて承認した予定", label: "命令")
-        }
-        return true
-    }
-
-    /// オートモードの範囲（PermissionTriage.autoModeMayAllow）に入る許可の求めなら、アプリが「今回だけ許可」を1回だけ送る（送り直さない）。
-    /// ターボモードのときは、ターボモードの範囲（PermissionTriage.turboModeMayAllow）にも入れば送る。
-    /// 送ったら true。持ち主・AI が同じ要求に二度送らないよう、AI の待ちから外す
-    @discardableResult
-    private func autoModeAllow(id: String, role: MemberRole, request: ConnectionRequest, folder: String) -> Bool {
-        guard pairs[id]?.autoMode == true, var member = pairs[id]?.members[role], member.access == nil, member.state == .connected,
-              let connection = member.connection,
-              case .permission(let tool, let command, let cwd, _) = request.kind else { return false }
-        let turbo = pairs[id]?.turboMode == true
-        let byAuto = PermissionTriage.autoModeMayAllow(tool: tool, command: command, cwd: cwd, allowable: request.allowable,
-                                                       folder: folder, cwdMayHaveMoved: member.cwdMayHaveMoved)
-        guard byAuto || (turbo && PermissionTriage.turboModeMayAllow(tool: tool, command: command, cwd: cwd,
-                                                                    allowable: request.allowable, folder: folder,
-                                                                    cwdMayHaveMoved: member.cwdMayHaveMoved)) else { return false }
-        let requestId = request.id, generation = member.generation
-        member.judging.remove(requestId)
-        // 持ち主の許可と同じく、読むだけと言い切れない Bash のあとは、場所が変わったかもしれないとみなす
-        if tool == "Bash", !PermissionTriage.keepsDirectory(command ?? "", folder: folder) { member.cwdMayHaveMoved = true }
-        pairs[id]?.members[role] = member
-        let label = tool == "Bash" || tool == "command" ? "命令" : tool == "Read" ? "ファイルの読み取り" : "ファイルの書き換え"
-        Task.detached(priority: .userInitiated) { [weak self] in
-            let ok = (try? connection.decide(requestId: requestId, generation: generation, allow: true)) != nil
-            await self?.autoAllowed(id: id, role: role, generation: generation, ok: ok, reason: byAuto ? "オートモード" : "ターボモード",
-                                    label: label)
         }
         return true
     }
@@ -1998,6 +1959,14 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         startPingIfReady(id)
     }
 
+    private func useManualApproval(id: String, role: MemberRole, generation: Int) -> Bool {
+        guard let pair = pairs[id], !pair.closed, pair.members[role]?.generation == generation,
+              pair.members[role]?.state == .connecting else { return false }
+        pairs[id]?.delegationUnavailable.insert(role)
+        pairs[id]?.members[role]?.access = .ask
+        return true
+    }
+
     private func markDelegationAvailable(id: String, role: MemberRole, generation: Int) {
         guard let pair = pairs[id], !pair.closed, pair.members[role]?.generation == generation,
               pair.members[role]?.state == .connected else { return }
@@ -2168,11 +2137,9 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
             } else {
                 member.pending.append(request)
                 member.pendingDates[request.id] = Date()
-                // オートモードの範囲なら、持ち主に回さずアプリが許可する（#130）。答えが届くまでは待ちの一覧に残る
                 if let folder = pairs[id]?.stored.folder {
                     pairs[id]?.members[role] = member
-                    if autoModeAllow(id: id, role: role, request: request, folder: folder)
-                        || ruleAllow(id: id, role: role, request: request, folder: folder)
+                    if ruleAllow(id: id, role: role, request: request, folder: folder)
                         || planAllow(id: id, role: role, request: request, folder: folder) {
                         member = pairs[id]?.members[role] ?? member
                         break

@@ -63,14 +63,15 @@ func accountsMockProbe(mockClaude: String, mockCodex: String) async {
     print("== 鍵の置き場として守る")
     let triageRoot = base.appendingPathComponent("triage")
     try? fm.createDirectory(at: triageRoot, withIntermediateDirectories: true)
-    func turbo(_ tool: String, _ command: String) -> Bool {
-        PermissionTriage.turboModeMayAllow(tool: tool, command: command, cwd: triageRoot.path, allowable: true, folder: triageRoot.path)
+    func mayPreapprove(_ tool: String, _ command: String) -> Bool {
+        PermissionTriage.mayPreapprove(tool: tool, command: command, cwd: triageRoot.path, allowable: true, folder: triageRoot.path)
     }
-    check(turbo("Read", "/etc/hosts"), "比べる元: ターボでは外のファイルを読める")
-    check(!turbo("Read", "/Users/someone/.claude-personal/.credentials.json"), "ターボでも .claude-… の中は読ませない")
-    check(!turbo("Read", "/Users/someone/.codex-personal/config.toml"), "ターボでも .codex-… の中は読ませない")
-    check(!turbo("Bash", "cat /Users/someone/.claude-personal/settings.json"), "ターボでも .claude-… の中を cat させない")
-    check(turbo("Read", "/Users/someone/work/.claude-plugin/plugin.json"), ".claude-plugin は今までどおり（読める）")
+    check(mayPreapprove("Read", triageRoot.appendingPathComponent("notes.txt").path), "作業先の通常ファイルは事前承認の対象")
+    for name in [".claude-personal", ".codex-personal"] {
+        let file = triageRoot.appendingPathComponent(name + "/settings.json").path
+        check(!mayPreapprove("Read", file), "アカウントの設定は読み取りを事前承認しない")
+        check(!mayPreapprove("Bash", "cat " + file), "アカウントの設定を読む命令は事前承認しない")
+    }
 
     print("== Codex の起動の指定: node_repl を切る指定は、設定にあるときだけ")
     let emptyHome = base.appendingPathComponent("codex-empty")
@@ -84,9 +85,11 @@ func accountsMockProbe(mockClaude: String, mockCodex: String) async {
           == ["-c", "mcp_servers.node_repl.enabled=false", "--disable", "plugins", "-c", "features.default_mode_request_user_input=true"],
           "config.toml に node_repl があるアカウントには足す")
 
-    check(DirectSource.launchInstructions(environment: [:], kind: .codex).contains("request_user_input")
-          && !DirectSource.launchInstructions(environment: [:], kind: .claude).contains("request_user_input"),
-          "通常の質問を入力待ちにする案内は Codex だけ")
+    for (kind, tool, other) in [(AgentKind.codex, "request_user_input", "AskUserQuestion"),
+                                (.claude, "AskUserQuestion", "request_user_input")] {
+        let instructions = DirectSource.launchInstructions(environment: [:], kind: kind)
+        check(instructions.contains(tool) && !instructions.contains(other), "\(kind) の正式な質問手段を案内")
+    }
 
     print("== 登録の保存")
     let accounts = AccountStore(url: base.appendingPathComponent("store/accounts.json"))

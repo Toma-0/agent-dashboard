@@ -122,7 +122,8 @@ final class DirectModel: ObservableObject {
     func create(name: String, folder: URL, plan: PairPlan, worktree: Bool) async throws {
         let id = try await hub.createDirectPair(name: name, folder: folder, members: plan.members.map(\.kind), preset: plan.preset,
                                                 duties: plan.preset == nil ? [] : plan.members.map(\.duty),
-                                                accounts: plan.accounts, worktree: worktree, useEditor: plan.useEditor)
+                                                accounts: plan.accounts, worktree: worktree, useEditor: plan.useEditor,
+                                                defaultAccess: plan.defaultAccess)
         await refresh()
         select(id)
     }
@@ -150,22 +151,6 @@ final class DirectModel: ObservableObject {
     func removeWorkspaceRule(_ pairId: String, rule: String) {
         run { [self] in
             try await hub.removeWorkspaceRule(pairId, rule: rule)
-            await refresh()
-        }
-    }
-
-    /// オートモードを切り替える（#130）
-    func setAutoMode(_ pairId: String, on: Bool) {
-        run { [self] in
-            try await hub.setDirectAutoMode(pairId, on: on)
-            await refresh()
-        }
-    }
-
-    /// ターボモードを切り替える（オンにするとオートモードもオン）
-    func setTurboMode(_ pairId: String, on: Bool) {
-        run { [self] in
-            try await hub.setDirectTurboMode(pairId, on: on)
             await refresh()
         }
     }

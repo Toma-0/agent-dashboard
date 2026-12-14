@@ -10,12 +10,16 @@ private let panelBorder = DashboardTheme.line
 struct PaneColumns<Content: View>: View {
     let count: Int
     let size: CGSize
+    let selectedRole: String
     @ViewBuilder let content: (CGFloat) -> Content
 
     var body: some View {
-        let spacing: CGFloat = 8
-        let width = max(215, (size.width - CGFloat(max(0, count - 1)) * spacing) / CGFloat(max(1, count)))
-        ScrollView(.horizontal) { HStack(spacing: spacing) { content(width) } }
+        let spacing: CGFloat = 12
+        let width = max(370, (size.width - CGFloat(max(0, count - 1)) * spacing) / CGFloat(max(1, count)))
+        ScrollViewReader { reader in
+            ScrollView(.horizontal) { HStack(spacing: spacing) { content(width) } }
+                .onChange(of: selectedRole, initial: true) { _, role in reader.scrollTo(role) }
+        }
     }
 }
 
@@ -37,7 +41,9 @@ struct DirectPanePreview<Controls: View>: View {
         return PanePreview(kind: member.target.agent, title: title, status: member.status, selected: selected,
                            titleDetail: member.task ?? "", watched: false, ctx: member.contextPercent,
                            fiveHour: member.fiveHour, sevenDay: member.sevenDay, progress: member.progress,
-                           chat: rows, wrapsChat: true, marksHuman: true, sections: sections, select: select, controls: controls)
+                           chat: rows, wrapsChat: true, marksHuman: true,
+                           waitingLabel: PendingRequest.waitingLabel(for: member.pending),
+                           sections: sections, select: select, controls: controls)
             .task(id: member.target) {
                 while !Task.isCancelled {
                     let next: [String]
@@ -65,6 +71,7 @@ private struct PanePreview<Controls: View>: View {
     var wrapsChat = false
     /// 人が送った文に色を付ける（直接のワークスペースだけ。#99）
     var marksHuman = false
+    var waitingLabel: String? = nil
     let sections: ScreenSections
     let select: () -> Void
     @ViewBuilder let controls: () -> Controls
@@ -75,6 +82,7 @@ private struct PanePreview<Controls: View>: View {
 
     private var frameState: (label: String, color: Color) {
         if kind == .watcher { return ("見張り中", DashboardTheme.violet) }
+        if let waitingLabel { return (waitingLabel, DashboardTheme.pink) }
         switch status {
         case .waiting: return ("入力待ち", DashboardTheme.pink)
         case .running: return ("作業中", DashboardTheme.blue)
@@ -126,6 +134,14 @@ private struct PanePreview<Controls: View>: View {
                     context.stroke(traces, with: .color(DashboardTheme.sky.opacity(0.07)), lineWidth: 1)
                 }
                 .allowsHitTesting(false)
+            }
+            if let waitingLabel {
+                Text(waitingLabel)
+                    .font(.caption.bold())
+                    .foregroundStyle(DashboardTheme.pink)
+                    .padding(.horizontal, 10).padding(.vertical, 4)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(DashboardTheme.pink.opacity(0.12))
             }
             if kind != .watcher {
                 GeometryReader { geometry in
@@ -277,6 +293,70 @@ private struct PanePreview<Controls: View>: View {
 
 }
 
+private let limitRed = DashboardTheme.color(0xFF626F)
+private let limitYellow = DashboardTheme.color(0xFFD368)
+
+struct RemainingLimits: View {
+    let claudeFiveHour: Double?
+    let claudeSevenDay: Double?
+    let codexSevenDay: Double?
+
+    init(pairs: [PairState]) {
+        let connected = pairs.flatMap(\.members).filter { $0.connection == .connected }
+        func remaining(_ agent: AgentKind, _ window: KeyPath<MemberState, Double?>) -> Double? {
+            let used = connected.compactMap { member -> Double? in
+                guard member.target.agent == agent, let value = member[keyPath: window], value.isFinite else { return nil }
+                return value
+            }.max()
+            return used.map { min(100, max(0, 100 - $0)) }
+        }
+        claudeFiveHour = remaining(.claude, \.fiveHour)
+        claudeSevenDay = remaining(.claude, \.sevenDay)
+        codexSevenDay = remaining(.codex, \.sevenDay)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("残りの利用枠").font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(DashboardTheme.muted)
+            row(.claude, "5h", claudeFiveHour)
+            row(.claude, "7d", claudeSevenDay, showName: false)
+            row(.codex, "7d", codexSevenDay)
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .help("接続中の全担当から、期間ごとに使用率が最も高い人の残りを表示します。— は未取得です。")
+    }
+
+    private func row(_ agent: AgentKind, _ window: String, _ remaining: Double?, showName: Bool = true) -> some View {
+        let readout = remaining.map { $0.formatted(.number.precision(.fractionLength(0...1))) + "%" } ?? "—"
+        let tint = remaining.map { $0 <= 10 ? limitRed : $0 <= 30 ? limitYellow : DashboardTheme.mint } ?? DashboardTheme.muted
+        let active = remaining.map { Int(($0 / 5).rounded(.up)) } ?? 0
+        return HStack(spacing: 6) {
+            Text(showName ? kindName(agent) : "")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(agent == .claude ? DashboardTheme.violet : DashboardTheme.sky)
+                .frame(width: 47, alignment: .leading)
+            Text(window).foregroundStyle(DashboardTheme.muted)
+            Canvas { context, size in
+                let step = size.width / 20
+                let gap = min(1.4, step * 0.3)
+                for index in 0..<20 {
+                    let rect = CGRect(x: CGFloat(index) * step, y: 0, width: step - gap, height: size.height)
+                    context.fill(Path(roundedRect: rect, cornerRadius: 1),
+                                 with: .color(index < active ? tint : tint.opacity(0.15)))
+                }
+            }
+            .frame(height: 10)
+            Text(readout).foregroundStyle(tint).frame(width: 43, alignment: .trailing)
+        }
+        .font(.system(size: 12, weight: .semibold, design: .monospaced))
+        .lineLimit(1)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(kindName(agent)) \(window) の残り")
+        .accessibilityValue(remaining == nil ? "未取得" : readout)
+    }
+}
+
 private struct LimitLevelMeter: View {
     let label: String
     let value: Double?
@@ -351,8 +431,8 @@ private struct LimitLevelMeter: View {
 
     private func segmentColor(_ index: Int) -> Color {
         switch index {
-        case 18...: return DashboardTheme.color(0xFF626F)
-        case 14...: return DashboardTheme.color(0xFFD368)
+        case 18...: return limitRed
+        case 14...: return limitYellow
         default: return DashboardTheme.mint
         }
     }

@@ -34,6 +34,18 @@ public struct StoredMember: Codable, Equatable, Sendable {
     }
 }
 
+/// 組に保存できる承認方法。フルアクセスは本人確認した接続に限る。
+public enum WorkspaceAccess: String, Codable, Sendable {
+    case ask, delegated
+
+    public var mode: MemberAccess {
+        switch self {
+        case .ask: .ask
+        case .delegated: .delegated
+        }
+    }
+}
+
 /// 直接の組の保存。リポジトリの外（~/Library/Application Support/AgentDashboard/direct-pairs.json）に置く。秘密は入れない
 public struct StoredPair: Codable, Equatable, Sendable {
     /// 頭（direct:）なしの UUID
@@ -63,6 +75,7 @@ public struct StoredPair: Codable, Equatable, Sendable {
     public var claudeAccount: String?
     public var codexAccount: String?
     public var useEditor: Bool?
+    public var defaultAccess: WorkspaceAccess?
 
     /// 役 a・b・c… の順の人。members が無いときは、前の形の値から作る（a が Claude、b が Codex の2人）
     public var resolvedMembers: [StoredMember] {

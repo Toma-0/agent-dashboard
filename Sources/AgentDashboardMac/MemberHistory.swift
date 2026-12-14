@@ -15,7 +15,7 @@ struct MemberHistoryButton: View {
 
     var body: some View {
         Group {
-            Button("History") {
+            Button("履歴") {
                 let memberMessages = messages?.filter { message in
                     target.map { message.involves($0) }
                         ?? (message.source == kind || message.from == .agent(kind) || message.to == .agent(kind))

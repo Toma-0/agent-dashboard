@@ -83,6 +83,21 @@ public struct PendingRequest: Identifiable, Equatable, Sendable {
     public let key: RequestKey
     public let kind: Kind
     public let date: Date?
+    public static func waitingLabel(for requests: [PendingRequest]) -> String? {
+        var question = false
+        var permission = false
+        for request in requests {
+            switch request.kind {
+            case .question: question = true
+            case .permission: permission = true
+            case .unsupported: break
+            }
+        }
+        if question && permission { return "ユーザーの入力待ち・実行許可待ち" }
+        if question { return "ユーザーの入力待ち" }
+        if permission { return "実行許可待ち" }
+        return nil
+    }
     /// 直接のワークスペースの許可の求めだけ。持ち主に回した理由（PermissionTriage）。画面に出す決まった文
     public internal(set) var triage: PermissionTriage.Verdict? = nil
     /// 直接のワークスペースの許可の求めだけ。AI の説明（PermissionJudge）。AI の文なので「開く」の中だけに出す
@@ -99,7 +114,7 @@ public enum MemberConnection: Equatable, Sendable {
     case failed(String)
 }
 
-/// 組の設定を個別に上書きする。この接続だけで使い、保存しない。
+/// 担当の接続に適用する承認方法。個別の変更は保存しない。
 public enum MemberAccess: String, CaseIterable, Sendable {
     case ask = "承認を求める"
     case delegated = "代わりに承認"
@@ -126,6 +141,7 @@ public struct MemberState: Equatable, Sendable {
     /// 直接の組だけ。選べるモデル（決まりのまま＝nil は含めない。Codex は届くまで空）
     public var models: [String] = []
     public var access: MemberAccess? = nil
+    public var defaultAccess: WorkspaceAccess? = nil
     public var supportsDelegation = false
     /// 直接の組だけ。AI が plan.sh で見せた、これから動かす予定の命令（#132）。書いた順
     public var plan: [PlanItem] = []
@@ -169,11 +185,6 @@ public struct PairState: Identifiable, Equatable, Sendable {
     public var recentFiles: [String] = []
     public let members: [MemberState]
     public let capabilities: PairCapabilities
-    /// オートモード（直接の組だけ。#130）。オンのあいだ、注意と作業フォルダの外のもの以外の許可の求めをアプリが許可する
-    public var autoMode: Bool = false
-    /// ターボモード（直接の組だけ）。オンのときは autoMode もオン。オートモードに足して、ユーザーさんが選んだ範囲
-    /// （作業フォルダの中で消す・移す、git の手元の書き換え、中の隠しファイル、/tmp、外を読むだけ）もアプリが許可する
-    public var turboMode: Bool = false
     /// 「このワークスペースでは許可」で覚えた種類（直接の組だけ。#130）。名前の順
     public var workspaceRules: [String] = []
 }
@@ -280,7 +291,7 @@ public protocol ManagedPairSource: PairSource {
     /// 人数（2〜5）・種類・役の型・担当・アカウントを決めて作る（members は役 a・b・c… の順。preset が nil なら duties は空。
     /// accounts は種類ごとの AgentAccount の id で、無い種類はいつもの）
     func createPair(name: String, folder: URL, members: [AgentKind], preset: String?, duties: [String?],
-                    accounts: [AgentKind: String], worktree: Bool, useEditor: Bool) async throws -> String
+                    accounts: [AgentKind: String], worktree: Bool, useEditor: Bool, defaultAccess: WorkspaceAccess?) async throws -> String
     func openPair(_ pairId: String) async throws
     func closePair(_ pairId: String) async throws
     func removePair(_ pairId: String) async throws
@@ -288,10 +299,6 @@ public protocol ManagedPairSource: PairSource {
     /// 人のモデルを変える（#135。nil は決まりに戻す）。開いていれば、その人だけ会話の続きからつなぎ直す
     func setModel(_ target: TargetKey, model: String?) async throws
     func setAccess(_ target: TargetKey, access: MemberAccess?) async throws
-    /// オートモードを切り替える（#130）。保存しない（アプリを開き直すと切れる）
-    func setAutoMode(_ pairId: String, on: Bool) async throws
-    /// ターボモードを切り替える。オンにするとオートモードもオン。保存しない
-    func setTurboMode(_ pairId: String, on: Bool) async throws
     /// 予定の命令のうち、持ち主がチェックしたものをまとめて承認する（#132）。前の承認は置き換える。
     /// commands は今の予定にある・先に承認してよい形のものだけ（違えば断る）。空なら承認を消す。
     /// seen は画面で見せた予定の全部（今の予定と違えば断る）。承認は、予定が書き直されると（同じ命令でも）使わない
@@ -395,9 +402,10 @@ public actor PairHub {
 
     /// 人数・種類・役の型・担当を決めて作る（members は役 a・b・c… の順の種類。duties は members と同じ順の担当の役の名前で、nil は担当なし）
     public func createDirectPair(name: String, folder: URL, members: [AgentKind], preset: String?, duties: [String?],
-                                 accounts: [AgentKind: String] = [:], worktree: Bool = false, useEditor: Bool = false) async throws -> String {
+                                 accounts: [AgentKind: String] = [:], worktree: Bool = false, useEditor: Bool = false,
+                                 defaultAccess: WorkspaceAccess? = nil) async throws -> String {
         try await managed().createPair(name: name, folder: folder, members: members, preset: preset, duties: duties,
-                                       accounts: accounts, worktree: worktree, useEditor: useEditor)
+                                       accounts: accounts, worktree: worktree, useEditor: useEditor, defaultAccess: defaultAccess)
     }
 
     /// 保存した会話で、つなぎ直す
@@ -444,16 +452,6 @@ public actor PairHub {
 
     public func removeWorkspaceRule(_ pairId: String, rule: String) async throws {
         try await managed(pairId).removeWorkspaceRule(pairId, rule: rule)
-    }
-
-    /// オートモードを切り替える（#130）
-    public func setDirectAutoMode(_ pairId: String, on: Bool) async throws {
-        try await managed(pairId).setAutoMode(pairId, on: on)
-    }
-
-    /// ターボモードを切り替える
-    public func setDirectTurboMode(_ pairId: String, on: Bool) async throws {
-        try await managed(pairId).setTurboMode(pairId, on: on)
     }
 
     // MARK: - 振り分け

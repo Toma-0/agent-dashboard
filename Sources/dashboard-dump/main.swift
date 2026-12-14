@@ -712,6 +712,7 @@ if CommandLine.arguments.contains("--hub-mock-probe"), let index = CommandLine.a
         try await hub2.send("please ask", to: c1)
         check(await until(10) { await member(hub2, .claude)?.pending.isEmpty == false }, "Claude の質問が出た")
         let q = await member(hub2, .claude)!.pending[0]
+        check(PendingRequest.waitingLabel(for: [q]) == "ユーザーの入力待ち", "正式な質問だけならユーザーの入力待ち")
         await expectHub("番号の違う答え", .invalidAnswer) { try await hub2.answer(q.key, answers: ["1": ["青"]]) }
         await expectHub("答えが2つ", .invalidAnswer) { try await hub2.answer(q.key, answers: ["0": ["青", "水色"]]) }
         await expectHub("選択肢と自分で書いた答えを混ぜる", .invalidAnswer) { try await hub2.answer(q.key, answers: ["0": ["青", "赤"]]) }
@@ -720,6 +721,7 @@ if CommandLine.arguments.contains("--hub-mock-probe"), let index = CommandLine.a
         try await hub2.answer(q.key, answers: ["0": ["青"]])
         check(await until(10) { await texts(hub2, pairId).contains(#"answer={"好きな色は？": "青"}"#) }, "Claude に質問の文で答えが届いた")
         check(await member(hub2, .claude)?.pending.isEmpty == true, "質問は片づいた")
+        check(PendingRequest.waitingLabel(for: await member(hub2, .claude)!.pending) == nil, "回答後は入力待ち表示が消える")
 
         // 選択肢のほかに、自分で書いた答えでも答えられる（Claude の質問はいつも書いてよい）
         let c1b = await member(hub2, .claude)!.target
@@ -739,6 +741,8 @@ if CommandLine.arguments.contains("--hub-mock-probe"), let index = CommandLine.a
         try await hub2.send("please approve", to: x0)
         check(await until(10) { await member(hub2, .codex)?.pending.isEmpty == false }, "Codex の確認が出た")
         let a = await member(hub2, .codex)!.pending[0]
+        check(PendingRequest.waitingLabel(for: [a]) == "実行許可待ち", "実行許可を質問と区別する")
+        check(PendingRequest.waitingLabel(for: [a, q]) == "ユーザーの入力待ち・実行許可待ち", "両方の待ちを表示する")
         if case .permission(_, let command, let cwd, _, let allowable) = a.kind {
             check(command == "ls" && cwd != nil && allowable, "命令・場所つき、許可できる形")
         } else { check(false, "確認の形が違う") }

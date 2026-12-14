@@ -50,6 +50,16 @@ func rolePresetsProbe() {
                 let noDuty = try files[.c].map { try String(contentsOf: $0.instructions, encoding: .utf8) } ?? ""
                 let claudeDuty = try files[.a].map { try String(contentsOf: $0.instructions, encoding: .utf8) } ?? ""
                 let text = role.skills.first?.text ?? ""
+                let submits = (preset.id == "development" && role.id == "pdm") || (preset.id == "fix" && role.id == "github")
+                check(text.contains("Ready for review") == submits && profile.contains("Ready for review") == submits,
+                      "\(name)/\(role.id) の PR 提出権限を手順と役割で区別")
+                if submits {
+                    let stages = ["動作確認が未実施", "必ず Draft", "必要なテスト", "Ready for review"]
+                    let positions = stages.compactMap { text.range(of: $0)?.lowerBound }
+                    check(positions.count == stages.count && positions == positions.sorted()
+                          && text.contains("head SHA") && text.contains("スキップ"),
+                          "\(name)/\(role.id) に動作確認から最新のテスト合格までの提出順を渡す")
+                }
                 check(codex.contains(profile) && claudeDuty.contains(profile) == role.allows(.claude)
                       && !noDuty.contains(profile) && !text.contains(profile)
                       && profiles.filter { $0 != profile }.allSatisfy { !codex.contains($0) && !claudeDuty.contains($0) },
@@ -293,9 +303,11 @@ func rolePresetsProbe() {
                    DirectSource.roleInstructionsEnvironment: files[.a]!.instructions.path, DirectSource.rolePluginEnvironment: plugin.path]
         let rule = DirectSource.teamInstructions(role: .a, team: [(role: .a, kind: .claude), (role: .b, kind: .codex), (role: .c, kind: .codex)])
         let planRule = DirectSource.planInstructions(environment: env)
+        let questionRule = "利用者の判断や入力が必要なときは、通常モードでも必ず AskUserQuestion を使う。決めてほしいこと、選択肢と影響を短く示し、自由入力も受け付ける。文章だけの問いかけや実行許可で代用しない。回答に依存する作業は回答まで止める。取消・中断・無回答を同意とみなさず、決定済みのことは聞き直さない。"
+        let common = [rule, planRule, questionRule].joined(separator: "\n\n")
         check(DirectSource.launchInstructions(environment: env, kind: .claude)
-              == rule + "\n\n" + planRule + "\n\n" + claudeText + "\n\n" + DirectSource.deliverInstructions,
-              "起動時の決まりは、送り方の決まり・予定の命令の見せ方のあとに担当の決まり、最後に成果物の渡し方")
+              == common + "\n\n" + claudeText + "\n\n" + DirectSource.deliverInstructions,
+              "送り方・予定・質問のあとに担当の決まり、最後に成果物の渡し方")
         check(planRule.contains("bash ~/.claude/agent-dashboard/scripts/plan.sh a \"<命令1>\" \"<命令2>\" ...") && planRule.contains("`plan.sh a`"),
               "予定の命令の見せ方に、自分の役の名前（a）で plan.sh の形がある")
         check(DirectSource.deliverInstructions.contains("bash ~/.claude/agent-dashboard/scripts/deliver.sh <ファイルの場所> \"<ひとこと>\"")
@@ -304,9 +316,9 @@ func rolePresetsProbe() {
         var plain = env
         plain[DirectSource.roleInstructionsEnvironment] = nil
         plain[DirectSource.rolePluginEnvironment] = nil
-        check(DirectSource.launchInstructions(environment: plain, kind: .claude) == rule + "\n\n" + planRule
+        check(DirectSource.launchInstructions(environment: plain, kind: .claude) == common
               && DirectSource.pluginArgs(environment: plain).isEmpty,
-              "担当の決まりが無ければ、送り方の決まりと予定の命令の見せ方だけで、--plugin-dir も渡さない")
+              "担当なしでも質問の手順を渡し、--plugin-dir は渡さない")
         let cleared = try RoleLaunch.prepare(in: roles, preset: nil, team: team)
         check(cleared.isEmpty && !FileManager.default.fileExists(atPath: roles.path), "役の型が無ければ、用意したものを消すだけ")
     } catch { check(false, "担当の決まりを用意できなかった（\(error)）") }
@@ -372,6 +384,13 @@ func memberAccessProbe(base: URL, folder: URL, factory: DirectSource.Factory, mo
     }
     do {
         let denied = make("unsupported", confirm: false, supported: false)
+        do {
+            _ = try await denied.createDirectPair(name: "unsupported", folder: folder, members: [.claude, .codex],
+                                                   preset: nil, duties: [], defaultAccess: .delegated)
+            check(false, "非対応の組に代行を指定できてしまった")
+        } catch {
+            check(await denied.snapshot().pairs.isEmpty, "代行に非対応なら組を登録しない")
+        }
         let deniedID = try await denied.createDirectPair(name: "unsupported", folder: folder)
         guard await ready(denied, supported: false), let t = await member("b", in: denied)?.target else { throw PairHubError.notFound }
         for access in [MemberAccess.delegated, .full] {
@@ -399,6 +418,50 @@ func memberAccessProbe(base: URL, folder: URL, factory: DirectSource.Factory, mo
             return b.connection == .connected && !b.supportsDelegation
         }, "代行が非対応の担当は選択不可")
         try await rejecting.removeDirectPair(otherID)
+
+        let defaults = make("defaults", confirm: true, supported: true)
+        let defaultsID = try await defaults.createDirectPair(name: "defaults", folder: folder, members: [.claude, .codex],
+                                                              preset: nil, duties: [], defaultAccess: .delegated)
+        guard await ready(defaults, supported: true) else { throw PairHubError.notFound }
+        for (role, expected) in [("a", "auto"), ("b", "workspace-write/on-request/auto_review")] {
+            guard let current = await member(role, in: defaults) else { throw PairHubError.notFound }
+            check(current.access == .delegated && current.defaultAccess == .delegated, "\(role) に組の代行を適用")
+            try await defaults.send("access-settings", to: current.target)
+            check(await until(10) {
+                await defaults.history(pairId: defaultsID).contains { $0.from != .user && $0.text == expected }
+            }, "\(role) に作成時から代行を渡す")
+            guard await ready(defaults, supported: true) else { throw PairHubError.notFound }
+        }
+        guard let firstA = await member("a", in: defaults) else { throw PairHubError.notFound }
+        try await defaults.setDirectAccess(firstA.target, access: .ask)
+        guard await ready(defaults, supported: true), let changed = await member("a", in: defaults) else { throw PairHubError.notFound }
+        check(changed.access == .ask && changed.defaultAccess == .delegated, "個別指定で組の既定は変えない")
+        check(await member("b", in: defaults)?.access == .delegated, "個別指定で相方の承認方法は変えない")
+        try await defaults.setDirectAccess(changed.target, access: nil)
+        guard await ready(defaults, supported: true), let restored = await member("a", in: defaults) else { throw PairHubError.notFound }
+        check(restored.access == .delegated, "組の既定の代行に戻す")
+        try await defaults.setDirectAccess(restored.target, access: .full)
+        guard await ready(defaults, supported: true) else { throw PairHubError.notFound }
+        check(await member("a", in: defaults)?.access == .full, "本人確認後に個別のフルアクセスを適用")
+        try await defaults.closeDirectPair(defaultsID)
+        let reopened = make("defaults", confirm: false, supported: true)
+        try await reopened.openDirectPair(defaultsID)
+        guard await ready(reopened, supported: true) else { throw PairHubError.notFound }
+        check(await reopened.snapshot().pairs.first?.members.map(\.access) == [.delegated, .delegated],
+              "保存から読み直すとフルアクセスは残らず全員が組の既定に戻る")
+        try await reopened.closeDirectPair(defaultsID)
+        let unavailable = make("defaults", confirm: false, supported: false)
+        try await unavailable.openDirectPair(defaultsID)
+        guard await ready(unavailable, supported: false) else { throw PairHubError.notFound }
+        check(await unavailable.snapshot().pairs.first?.members.map(\.access) == [.ask, .ask],
+              "再接続時に代行が使えなければ本人に確認する")
+        try await unavailable.removeDirectPair(defaultsID)
+        let manual = make("manual", confirm: false, supported: false)
+        let manualID = try await manual.createDirectPair(name: "manual", folder: folder, members: [.claude, .codex],
+                                                        preset: nil, duties: [], defaultAccess: .ask)
+        guard await ready(manual, supported: false) else { throw PairHubError.notFound }
+        check(await manual.snapshot().pairs.first?.members.map(\.access) == [.ask, .ask], "全員に承認を求める設定で作成")
+        try await manual.removeDirectPair(manualID)
 
         let id = try await hub.createDirectPair(name: "access", folder: folder)
         guard await ready(hub, supported: true) else { throw PairHubError.notFound }
@@ -428,12 +491,11 @@ func memberAccessProbe(base: URL, folder: URL, factory: DirectSource.Factory, mo
                 check(await member("a", in: hub)?.access == .delegated, "相方の個別設定は維持")
             }
             if mode == .ask {
-                try await hub.setDirectTurboMode(id, on: true)
                 guard let a = await member("a", in: hub) else { throw PairHubError.notFound }
                 try await hub.send("permission-settings", to: a.target)
                 guard await until(8, { await member("a", in: hub)?.pending.count == 1 }),
                       let pending = await member("a", in: hub)?.pending.first else { throw PairHubError.changedQuestion }
-                check(pending.workspaceRule == nil, "人の承認なら組のターボ中も自動許可せず、組への許可登録も出さない")
+                check(pending.workspaceRule == nil, "人の承認なら自動許可せず、組への許可登録も出さない")
                 do { try await hub.setDirectAccess(pending.key.target, access: .full); check(false, "答え待ちに切り替えた") }
                 catch { check(error as? PairHubError == .changedStatus, "答え待ちの切り替えを断る") }
                 try await hub.decide(pending.key, allow: false)

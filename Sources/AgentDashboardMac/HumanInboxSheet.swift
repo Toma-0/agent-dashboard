@@ -96,6 +96,7 @@ struct HumanInboxSheet: View {
                 // 実行内容は詳細を展開したときだけ表示する。
                 switch row.request.kind {
                 case let .permission(tool, command, cwd, detail, _):
+                    Text("実行許可待ち").font(.subheadline.bold())
                     DisclosureGroup("実行内容") {
                         VStack(alignment: .leading, spacing: 4) {
                             Text(verbatim: tool)
@@ -108,7 +109,7 @@ struct HumanInboxSheet: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 case .question:
-                    Text("質問への回答").font(.subheadline)
+                    Text("ユーザーの入力待ち").font(.subheadline.bold()).foregroundStyle(DashboardTheme.pink)
                 case .unsupported:
                     Text("このアプリでは答えられない依頼").font(.subheadline)
                 }

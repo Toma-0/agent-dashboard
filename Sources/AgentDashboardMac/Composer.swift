@@ -212,7 +212,7 @@ struct Composer: NSViewRepresentable {
         editor.drawsBackground = false
         editor.textColor = NSColor(DashboardTheme.ink)
         editor.insertionPointColor = NSColor(DashboardTheme.blue)
-        editor.font = .systemFont(ofSize: 14)
+        editor.font = .systemFont(ofSize: 16)
         editor.textContainerInset = NSSize(width: 7, height: 8)
         editor.isVerticallyResizable = true
         editor.isHorizontallyResizable = false

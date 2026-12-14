@@ -13,6 +13,7 @@ struct PairPlan: Equatable {
     /// 役の型の名前。nil は型なし（担当の決まりを渡さない）
     var preset: String?
     var useEditor = false
+    var defaultAccess: WorkspaceAccess? = .delegated
     /// 役 a・b・c… の順（2〜5 人。RolePresets.maxMembers）
     var members: [Member] = [Member(kind: .claude), Member(kind: .codex)]
     /// 種類ごとのアカウント（AgentAccount の id）。無い種類はいつもの
@@ -37,6 +38,8 @@ struct PairNameSheet: View {
     @State private var worktree = false
     /// この Mac で見つかった種類（Onboarding.installedKinds）。nil は確かめ中。見つからない種類の人がいれば作成できない
     @State private var installed: Set<AgentKind>?
+    @State private var delegationKinds: Set<AgentKind>?
+    @State private var choseAccess = false
     @State private var busy = false
     @State private var error: String?
     /// 登録したアカウント（AccountStore）。読めなければ nil（いつものだけ選べる）
@@ -69,6 +72,7 @@ struct PairNameSheet: View {
                 }
                 memberPicker
                 accountPicker
+                accessPicker
                 Toggle("コードエディタを使用する", isOn: $plan.useEditor)
                 // リポジトリの隣に、このワークスペース用の worktree を作る（#67）
                 Toggle("worktree を作る（リポジトリの隣に、このワークスペース用のフォルダとブランチを作る）", isOn: $worktree)
@@ -96,7 +100,7 @@ struct PairNameSheet: View {
                 }
                 .keyboardShortcut(.defaultAction)
                 .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || (pair == nil && folder == nil)
-                          || (pair == nil && !missingKinds.isEmpty))
+                          || (pair == nil && (!missingKinds.isEmpty || (plan.defaultAccess == .delegated && canDelegate != true))))
             }
         }
         .disabled(busy).interactiveDismissDisabled(busy).padding(20).frame(width: 460)
@@ -113,9 +117,52 @@ struct PairNameSheet: View {
             presets = loaded.presets
             presetProblems = loaded.problems
             await reloadAccounts()
+            delegationKinds = await Task.detached(priority: .userInitiated) {
+                let supports = DirectSource.Factory.live.supportsDelegation
+                return kinds.filter { supports($0) }
+            }.value
         }
         .sheet(isPresented: $showingAccounts) {
             AccountsSheet { Task { await reloadAccounts() } }
+        }
+    }
+
+    private var canDelegate: Bool? {
+        guard let delegationKinds else { return nil }
+        return plan.members.allSatisfy { delegationKinds.contains($0.kind) }
+    }
+
+    private var accessPicker: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Picker("既定の承認方法", selection: Binding(get: { plan.defaultAccess }, set: {
+                plan.defaultAccess = $0
+                choseAccess = true
+            })) {
+                Text("従来の組の設定").tag(WorkspaceAccess?.none)
+                Text(MemberAccess.ask.rawValue).tag(Optional(WorkspaceAccess.ask))
+                Text(MemberAccess.delegated.rawValue).tag(Optional(WorkspaceAccess.delegated))
+                    .disabled(canDelegate != true)
+            }
+            Text(accessHint).font(.caption).foregroundStyle(DashboardTheme.muted)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .onChange(of: canDelegate) { _, available in
+            if available == false && plan.defaultAccess == .delegated {
+                plan.defaultAccess = .ask
+                choseAccess = false
+            } else if available == true && !choseAccess {
+                plan.defaultAccess = .delegated
+            }
+        }
+    }
+
+    private var accessHint: String {
+        if canDelegate == nil { return "「代わりに承認」への対応を確認中です。" }
+        if canDelegate == false { return "対応を確認できない担当がいるため「代わりに承認」は選べません。" }
+        switch plan.defaultAccess {
+        case .delegated: return "全員が対応する操作の承認を代行します。つなぎ直したときも有効です。"
+        case .ask: return "全員から届く実行の確認に自分で回答します。つなぎ直したときも有効です。"
+        case nil: return "従来どおり、組の自動許可や個別の許可ルールを使います。"
         }
     }
 
@@ -343,6 +390,11 @@ struct MemberAccessMenu: View {
     @State private var confirming: TargetKey?
     @State private var showing = false
 
+    private var defaultMode: MemberAccess? {
+        if member.defaultAccess == .delegated && !member.supportsDelegation { return .ask }
+        return member.defaultAccess?.mode
+    }
+
     private var disabled: Bool {
         member.connection != .connected || member.status != .idle || !member.pending.isEmpty
     }
@@ -371,6 +423,11 @@ struct MemberAccessMenu: View {
         .popover(isPresented: $showing) {
             VStack(alignment: .leading, spacing: 8) {
                 Text("\(name) の承認").font(.headline)
+                if let mode = defaultMode {
+                    Text(mode == member.defaultAccess?.mode ? "組の既定は「\(mode.rawValue)」です。"
+                         : "組の既定は「代わりに承認」ですが、この担当は非対応のため「承認を求める」に戻ります。")
+                        .font(.caption)
+                }
                 Text("変更時はこの担当だけつなぎ直します。個別の指定は次の再接続で解除されます。")
                     .font(.caption).foregroundStyle(.secondary)
                 Divider()
@@ -398,11 +455,11 @@ struct MemberAccessMenu: View {
                     .disabled(disabled || member.access == access || (access == .delegated && !member.supportsDelegation))
                 }
                 Divider()
-                Button(member.access == nil ? "組の設定を使用中" : "組の設定に戻す") {
+                Button(member.access == defaultMode ? "組の設定を使用中" : "組の設定に戻す") {
                     showing = false
                     choose(member.target, nil)
                 }
-                .disabled(disabled || member.access == nil)
+                .disabled(disabled || member.access == defaultMode)
             }
             .padding(16)
             .frame(width: 350)
