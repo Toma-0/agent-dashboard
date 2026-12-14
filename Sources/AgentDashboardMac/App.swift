@@ -1,4 +1,5 @@
 import SwiftUI
+import QuartzCore
 import DashboardCore
 import UniformTypeIdentifiers
 import ImageIO
@@ -146,34 +147,14 @@ struct DashboardView: View {
     @State private var dismissedDirectQuestions: Set<RequestKey> = []
     private var activeDirectQuestion: PendingRequest? { direct.pending.first { $0.key == openDirectQuestion } }
 
-    @State private var paneOrders: [String: [String]] = [:]
-
-    private func paneOrder(_ pair: PairState) -> [String] {
-        PaneOrder.arrange(members: pair.members.compactMap { member in member.target.role.map { (role: $0, kind: member.target.agent) } },
-                          saved: paneOrders[pair.id], codexFirst: false)
-    }
-
-
-    /// 会話のペインを、覚えた並びの順にする。役の無い人は後ろ
     private func orderedMembers(_ pair: PairState) -> [MemberState] {
-        let order = paneOrder(pair)
-        return pair.members.enumerated().sorted { lhs, rhs in
-            let left = lhs.element.target.role.flatMap { order.firstIndex(of: $0) } ?? order.count + lhs.offset
-            let right = rhs.element.target.role.flatMap { order.firstIndex(of: $0) } ?? order.count + rhs.offset
-            return left < right
-        }.map(\.element)
-    }
-
-    /// 役のペインを offset だけ動かし、そのワークスペースの並びとして覚える
-    private func movePane(_ pair: PairState, role: String, by offset: Int) {
-        paneOrders[pair.id] = PaneOrder.moved(paneOrder(pair), role: role, by: offset)
+        pair.members.sorted { ($0.target.role ?? "~") < ($1.target.role ?? "~") }
     }
 
     @State private var successGlow = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var sidebarVisible = true
-    @State private var overview = false
     @State private var teamConversation = true
 
     private var conversationContent: some View {
@@ -281,8 +262,8 @@ struct DashboardView: View {
 
     var body: some View {
         conversationContent
-        .disabled(activeDirectQuestion != nil)
-        .accessibilityHidden(activeDirectQuestion != nil)
+        .disabled(activeDirectQuestion != nil || directReview != nil)
+        .accessibilityHidden(activeDirectQuestion != nil || directReview != nil)
         .overlay {
             if let request = activeDirectQuestion, let pair = direct.selectedPair {
                 ZStack {
@@ -331,7 +312,6 @@ struct DashboardView: View {
             openedImage = nil
             openedFile = nil
             teamConversation = true
-            overview = false
             if direct.member(direct.selectedRole) == nil {
                 direct.selectedRole = direct.selectedPair?.members.first?.target.role ?? "a"
             }
@@ -371,7 +351,6 @@ struct DashboardView: View {
             try? await Task.sleep(for: .milliseconds(450))
             if !Task.isCancelled { successGlow = false }
         }
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.28), value: successGlow)
         .alert("「\(workspaceToClose?.title ?? "")」を閉じますか？",
                isPresented: Binding(get: { workspaceToClose != nil },
                                     set: { if !$0 { workspaceToClose = nil } }),
@@ -413,12 +392,27 @@ struct DashboardView: View {
             }.value
             if check.state != .ok && check.state != .unknown { showingOnboarding = true }
         }
-        .sheet(item: $directReview, onDismiss: focusComposer) { review in
-            confirmationPanel(title: "この文章を送信しますか？", destination: "\(review.name) / \(review.recipient)",
-                              text: review.text, cancel: { directReview = nil }) {
-                guard directReview?.id == review.id else { return }
-                directReview = nil
-                Task { await direct.send(review.text, to: review.target) }
+        .overlay {
+            if let review = directReview {
+                ZStack {
+                    DashboardTheme.canvas.opacity(0.68).ignoresSafeArea()
+                    confirmationPanel(title: "この文章を送信しますか？", destination: "\(review.name) / \(review.recipient)",
+                                      text: review.text, cancel: {
+                        guard directReview?.id == review.id else { return }
+                        directReview = nil
+                        focusComposer()
+                    }) {
+                        guard directReview?.id == review.id else { return }
+                        directReview = nil
+                        Task {
+                            await direct.send(review.text, to: review.target)
+                            focusComposer()
+                        }
+                    }
+                    .id(review.id)
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                    .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(DashboardTheme.line))
+                }
             }
         }
     }
@@ -577,7 +571,7 @@ struct DashboardView: View {
         HStack(spacing: 7) {
             ForEach(orderedMembers(pair), id: \.target) { member in
                 let role = member.target.role ?? ""
-                let chosen = (overview || !teamConversation) && direct.selectedRole == role
+                let chosen = !teamConversation && direct.selectedRole == role
                 let name = pair.displayName(member.target)
                 let tint = member.pending.isEmpty
                     ? (member.target.agent == .claude ? DashboardTheme.violet : DashboardTheme.sky)
@@ -610,11 +604,10 @@ struct DashboardView: View {
     }
 
     private func memberBar(_ pair: PairState) -> some View {
-        let showingTeam = teamConversation && !overview
+        let showingTeam = teamConversation
         return HStack(spacing: 10) {
             Button {
                 teamConversation = true
-                overview = false
             } label: {
                 Label("全体", systemImage: "bubble.left.and.bubble.right")
                     .font(.system(size: 13, weight: .semibold))
@@ -651,20 +644,13 @@ struct DashboardView: View {
             }
             .disabled(direct.composing || direct.sending)
             .frame(maxWidth: .infinity, alignment: .leading)
-            Divider().frame(height: 18)
-            Button { overview.toggle() } label: {
-                Label(overview ? "会話表示" : "全員表示", systemImage: overview ? "bubble.left" : "rectangle.split.3x1")
-                    .font(.system(size: 13, weight: .medium))
-            }.buttonStyle(.plain).fixedSize()
         }.padding(.horizontal, 16).frame(height: 48)
     }
 
     private func directPairView(_ pair: PairState) -> some View {
         VStack(spacing: 0) {
             memberBar(pair).background(DashboardTheme.paper)
-            if overview {
-                overviewGrid(pair).padding(.horizontal, 12)
-            } else if let member = direct.member(direct.selectedRole) {
+            if let member = direct.member(direct.selectedRole) {
                 HStack(spacing: 12) {
                     if teamConversation {
                         Text(pair.displayName(member.target)).lineLimit(1)
@@ -727,9 +713,9 @@ struct DashboardView: View {
                     }
                 }
                 .frame(height: 30)
-                .padding(.horizontal, 16).padding(.vertical, teamConversation && !overview ? 4 : 16)
+                .padding(.horizontal, 16).padding(.vertical, teamConversation ? 4 : 16)
             }
-            if pending.isEmpty || direct.composing || (teamConversation && !overview) {
+            if pending.isEmpty || direct.composing || teamConversation {
                 composer.frame(maxWidth: 790).padding(.horizontal, 22).padding(.vertical, 14)
             }
         }
@@ -768,40 +754,6 @@ struct DashboardView: View {
         PlanButton(member: member, title: name, approve: direct.approvePlan)
     }
 
-    private func overviewGrid(_ pair: PairState) -> some View {
-        GeometryReader { geometry in
-            PaneColumns(count: pair.members.count, size: geometry.size, selectedRole: direct.selectedRole) { width in
-                // 起動時は役の順。起動中に並べ替えたときだけ、その順を使う。
-                let order = paneOrder(pair)
-                ForEach(orderedMembers(pair), id: \.target) { member in
-                    let role = member.target.role ?? ""
-                    let name = pair.displayName(member.target)
-                    let position = order.firstIndex(of: role)
-                    DirectPanePreview(member: member, hub: direct.hub, selected: direct.selectedRole == role,
-                                      draft: direct.draft, title: name, select: { selectMember(role) }) {
-                        HStack(spacing: 6) {
-                            memberControls(pair, member: member)
-                            if order.count > 1, let position {
-                                Button { movePane(pair, role: role, by: -1) } label: { Image(systemName: "chevron.left") }
-                                    .disabled(position == 0)
-                                    .accessibilityLabel("\(name) のペインを左へ動かす")
-                                    .help("このペインを左へ動かす（ワークスペースごとに覚えます）")
-                                Button { movePane(pair, role: role, by: 1) } label: { Image(systemName: "chevron.right") }
-                                    .disabled(position == order.count - 1)
-                                    .accessibilityLabel("\(name) のペインを右へ動かす")
-                                    .help("このペインを右へ動かす（ワークスペースごとに覚えます）")
-                            }
-                        }
-                        .buttonStyle(.borderless)
-                    }
-                    .frame(width: width, height: geometry.size.height)
-                    .id(role)
-                }
-            }
-        }
-        .frame(minHeight: 112, maxHeight: .infinity)
-    }
-
     @MainActor private func closeWorkspace(_ target: WorkspaceToClose) async {
         guard !closingWorkspace else { return }
         closingWorkspace = true
@@ -821,7 +773,6 @@ struct DashboardView: View {
         switch action {
         case .rename: directSheet = .rename(pair)
         case .open:
-            paneOrders[pair.id] = nil
             direct.run { try await direct.open(pair.id) }
         case .remove: direct.run { try await direct.remove(pair.id) }
         }
@@ -858,7 +809,7 @@ struct DashboardView: View {
         let composing = $direct.composing
         let empty = draft.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let canReview = direct.canSend && !direct.composing && !empty
-        let enabled = member?.connection == .connected && !direct.sending
+        let enabled = member?.connection == .connected && !direct.sending && directReview == nil
         let feedback = direct.feedback
         let failed = direct.failed
         let rows = draft.wrappedValue.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).count
@@ -885,7 +836,7 @@ struct DashboardView: View {
                     let recipient = Label(directPair.displayName(member.target), systemImage: "paperplane")
                         .font(.system(size: 12, weight: .medium)).lineLimit(1)
                         .foregroundStyle(member.target.agent == .claude ? DashboardTheme.violet : DashboardTheme.sky)
-                    if teamConversation && !overview {
+                    if teamConversation {
                         Menu {
                             ForEach(orderedMembers(directPair), id: \.target) { candidate in
                                 if let role = candidate.target.role {
@@ -943,6 +894,7 @@ struct DashboardView: View {
             .strokeBorder(lit ? DashboardTheme.sky : showUnlitBorder ? DashboardTheme.blue.opacity(0.58) : .clear,
                           lineWidth: lit ? 2 : 1)
             .shadow(color: lit && !reduceMotion ? DashboardTheme.sky.opacity(0.72) : .clear, radius: 5)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.28), value: lit)
             .allowsHitTesting(false)
             .accessibilityHidden(true)
     }
@@ -1263,14 +1215,9 @@ private struct SendingOverlay: View {
                 Text("送信中")
                     .font(.system(size: 17, weight: .semibold))
                     .foregroundStyle(DashboardTheme.sky)
-                if reduceMotion {
-                    flight(phase: 0.5)
-                } else {
-                    TimelineView(.animation(minimumInterval: 1.0 / 20)) { frame in
-                        let seconds = frame.date.timeIntervalSinceReferenceDate
-                        flight(phase: seconds.truncatingRemainder(dividingBy: 1.35) / 1.35)
-                    }
-                }
+                Flight(reduceMotion: reduceMotion)
+                    .frame(width: 286, height: 46)
+                    .accessibilityHidden(true)
                 Text("宛先を照合して送信しています")
                     .font(.caption)
                     .foregroundStyle(DashboardTheme.muted)
@@ -1287,28 +1234,55 @@ private struct SendingOverlay: View {
         }
     }
 
-    private func flight(phase: Double) -> some View {
-        GeometryReader { geometry in
-            let width = geometry.size.width - 28
-            Canvas { context, _ in
-                for index in 0..<13 {
-                    let progress = Double(index) / 12
-                    let distance = phase - progress
-                    let light = distance >= 0 ? max(0.12, 0.85 - distance * 2.6) : 0.12
-                    let dash = CGRect(x: 13 + width * progress, y: 39 - 27 * progress, width: 5, height: 2)
-                    context.fill(Path(roundedRect: dash, cornerRadius: 1),
-                                 with: .color(DashboardTheme.sky.opacity(light)))
-                }
+    // 送信待ちの間も、会話画面のレイアウトを毎コマ更新しない。
+    private struct Flight: NSViewRepresentable {
+        let reduceMotion: Bool
+
+        func makeNSView(context: Context) -> NSView {
+            let view = NSView()
+            let track = CALayer()
+            view.layer = track
+            view.wantsLayer = true
+            let sky = NSColor(DashboardTheme.sky)
+            for index in 0..<13 {
+                let progress = CGFloat(index) / 12
+                let dot = CALayer()
+                dot.frame = CGRect(x: 13 + 258 * progress, y: 5 + 27 * progress, width: 5, height: 2)
+                dot.cornerRadius = 1
+                dot.backgroundColor = sky.cgColor
+                dot.opacity = 0.35
+                track.addSublayer(dot)
             }
-            Image(systemName: "paperplane.fill")
-                .font(.system(size: 22, weight: .semibold))
-                .foregroundStyle(DashboardTheme.sky)
-                .rotationEffect(.degrees(26))
-                .shadow(color: DashboardTheme.sky.opacity(0.75), radius: 7)
-                .position(x: 14 + width * phase, y: 35 - 23 * phase)
+            let plane = CALayer()
+            let symbol = NSImage(systemSymbolName: "paperplane.fill", accessibilityDescription: nil)
+            let config = NSImage.SymbolConfiguration(pointSize: 22, weight: .semibold)
+                .applying(.init(paletteColors: [sky]))
+            plane.contents = symbol?.withSymbolConfiguration(config)
+            plane.contentsGravity = .resizeAspect
+            plane.bounds = CGRect(x: 0, y: 0, width: 24, height: 24)
+            plane.position = CGPoint(x: 143, y: 23)
+            plane.setAffineTransform(CGAffineTransform(rotationAngle: -26 * .pi / 180))
+            plane.shadowColor = sky.cgColor
+            plane.shadowOpacity = 0.75
+            plane.shadowRadius = 7
+            plane.shadowOffset = .zero
+            track.addSublayer(plane)
+            return view
         }
-        .frame(height: 46)
-        .accessibilityHidden(true)
+
+        func updateNSView(_ view: NSView, context: Context) {
+            guard let plane = view.layer?.sublayers?.last else { return }
+            if reduceMotion {
+                plane.removeAnimation(forKey: "flight")
+            } else if plane.animation(forKey: "flight") == nil {
+                let flight = CABasicAnimation(keyPath: "position")
+                flight.fromValue = CGPoint(x: 14, y: 11)
+                flight.toValue = CGPoint(x: 272, y: 34)
+                flight.duration = 1.35
+                flight.repeatCount = .infinity
+                plane.add(flight, forKey: "flight")
+            }
+        }
     }
 }
 

@@ -1,297 +1,7 @@
 import AppKit
+import QuartzCore
 import SwiftUI
 import DashboardCore
-
-private let panel = DashboardTheme.terminal
-private let paneHeader = DashboardTheme.terminalHeader
-private let selectedHeading = DashboardTheme.marine
-private let panelBorder = DashboardTheme.line
-
-struct PaneColumns<Content: View>: View {
-    let count: Int
-    let size: CGSize
-    let selectedRole: String
-    @ViewBuilder let content: (CGFloat) -> Content
-
-    var body: some View {
-        let spacing: CGFloat = 12
-        let width = max(370, (size.width - CGFloat(max(0, count - 1)) * spacing) / CGFloat(max(1, count)))
-        ScrollViewReader { reader in
-            ScrollView(.horizontal) { HStack(spacing: spacing) { content(width) } }
-                .onChange(of: selectedRole, initial: true) { _, role in reader.scrollTo(role) }
-        }
-    }
-}
-
-struct DirectPanePreview<Controls: View>: View {
-    let member: MemberState
-    let hub: PairHub
-    let selected: Bool
-    let draft: String
-    /// 見出しの名前（同じ種類が2人なら「Claude（a）」。#27）。nil なら種類の名前
-    var title: String? = nil
-    let select: () -> Void
-    @ViewBuilder let controls: () -> Controls
-    @State private var rows: [String] = []
-
-    var body: some View {
-        var sections = ScreenSections.empty
-        let prompt = member.target.agent == .claude ? "❯" : "›"
-        sections.input = (prompt + " " + (selected ? draft : "")).components(separatedBy: "\n")
-        return PanePreview(kind: member.target.agent, title: title, status: member.status, selected: selected,
-                           titleDetail: member.task ?? "", watched: false, ctx: member.contextPercent,
-                           fiveHour: member.fiveHour, sevenDay: member.sevenDay, progress: member.progress,
-                           chat: rows, wrapsChat: true, marksHuman: true,
-                           waitingLabel: PendingRequest.waitingLabel(for: member.pending),
-                           sections: sections, select: select, controls: controls)
-            .task(id: member.target) {
-                while !Task.isCancelled {
-                    let next: [String]
-                    do { next = try await hub.readScreen(member.target, lines: 400) }
-                    catch { next = ["画面の末尾を取得できませんでした"] }
-                    guard !Task.isCancelled else { return }
-                    if next != rows { rows = next }
-                    try? await Task.sleep(for: .seconds(1))
-                }
-            }
-    }
-}
-
-private struct PanePreview<Controls: View>: View {
-    let kind: AgentKind
-    /// 見出しの名前。nil なら種類の名前
-    var title: String? = nil
-    let status: AgentStatus
-    let selected: Bool
-    let titleDetail: String
-    let watched: Bool
-    let ctx, fiveHour, sevenDay: Double?
-    let progress: TaskProgress?
-    let chat: [String]
-    var wrapsChat = false
-    /// 人が送った文に色を付ける（直接のワークスペースだけ。#99）
-    var marksHuman = false
-    var waitingLabel: String? = nil
-    let sections: ScreenSections
-    let select: () -> Void
-    @ViewBuilder let controls: () -> Controls
-    @State private var hovering = false
-    @State private var glitchTrigger = 0
-    @State private var frameOffset: CGFloat = 0
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    private var frameState: (label: String, color: Color) {
-        if kind == .watcher { return ("見張り中", DashboardTheme.violet) }
-        if let waitingLabel { return (waitingLabel, DashboardTheme.pink) }
-        switch status {
-        case .waiting: return ("入力待ち", DashboardTheme.pink)
-        case .running: return ("作業中", DashboardTheme.blue)
-        case .idle: return ("待機中", DashboardTheme.mint)
-        case .unknown: return ("取得できません", DashboardTheme.muted)
-        }
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 0) {
-                Button(action: select) {
-                    HStack(spacing: 6) {
-                        if kind != .watcher {
-                            PaneCat(kind: kind, status: status)
-                        }
-                        Text(title ?? kindName(kind)).fontWeight(.semibold).foregroundStyle(DashboardTheme.terminalInk)
-                        if selected {
-                            Text("選択中").fontWeight(.semibold).foregroundStyle(DashboardTheme.sky)
-                        }
-                        Text(titleDetail)
-                            .foregroundStyle(DashboardTheme.terminalMuted)
-                            .lineLimit(1)
-                        Spacer(minLength: 0)
-                    }
-                    .font(.system(size: 12))
-                    .lineLimit(1)
-                    .padding(.horizontal, 11)
-                    .frame(height: 31)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(titleDetail.isEmpty ? "\(title ?? kindName(kind)) の画面を選ぶ" : "\(title ?? kindName(kind)) / \(titleDetail) の画面を選ぶ")
-                .accessibilityValue(frameState.label)
-                .help(titleDetail)
-                if kind != .watcher {
-                    controls()
-                        .padding(.trailing, 8)
-                }
-            }
-            .background {
-                (selected ? selectedHeading : paneHeader)
-                Canvas { context, size in
-                    var traces = Path()
-                    for y in stride(from: CGFloat(2), to: size.height, by: 4) {
-                        traces.move(to: CGPoint(x: 0, y: y))
-                        traces.addLine(to: CGPoint(x: size.width, y: y))
-                    }
-                    context.stroke(traces, with: .color(DashboardTheme.sky.opacity(0.07)), lineWidth: 1)
-                }
-                .allowsHitTesting(false)
-            }
-            if let waitingLabel {
-                Text(waitingLabel)
-                    .font(.caption.bold())
-                    .foregroundStyle(DashboardTheme.pink)
-                    .padding(.horizontal, 10).padding(.vertical, 4)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(DashboardTheme.pink.opacity(0.12))
-            }
-            if kind != .watcher {
-                GeometryReader { geometry in
-                    UsageMeter(label: "ctx", value: ctx, tint: DashboardTheme.sky)
-                        .frame(width: (geometry.size.width - 32) / 3)
-                        .frame(maxHeight: .infinity)
-                }
-                .padding(.horizontal, 10)
-                .frame(height: 24)
-                .background(DashboardTheme.surface)
-            }
-
-            GeometryReader { geometry in
-                let height = geometry.size.height
-                VStack(alignment: .leading, spacing: 0) {
-                    HStack(spacing: 0) {
-                        PaneTerminal(lines: chat, kind: kind, muted: watched, wrapsLines: wrapsChat,
-                                     marksHuman: marksHuman, select: select)
-                            .frame(maxHeight: .infinity)
-                            .accessibilityLabel("\(title ?? kindName(kind)) のチャット")
-                        if kind != .watcher {
-                            VStack(spacing: 4) {
-                                if let progress = progress {
-                                    TaskProgressRing(done: progress.done, total: progress.total)
-                                }
-                                HStack(spacing: 6) {
-                                    LimitLevelMeter(label: "5h", value: fiveHour)
-                                    LimitLevelMeter(label: "7d", value: sevenDay)
-                                }
-                            }
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 5)
-                            .frame(maxHeight: .infinity, alignment: .bottom)
-                            .background(DashboardTheme.surface)
-                            .overlay(alignment: .leading) {
-                                Rectangle().fill(panelBorder).frame(width: 1).allowsHitTesting(false)
-                            }
-                        }
-                    }
-
-                    if !sections.input.isEmpty {
-                        detail(sections.input, label: sections.isDialog ? "確認の選択肢" : "入力",
-                               limit: height * (sections.isDialog ? 0.48 : 0.32),
-                               accent: sections.isDialog ? DashboardTheme.pink : DashboardTheme.violet)
-                            .background(sections.isDialog ? paneHeader : selectedHeading)
-                            .overlay(alignment: .leading) {
-                                Rectangle().fill(sections.isDialog ? DashboardTheme.pink : DashboardTheme.violet)
-                                    .frame(width: 2)
-                                    .allowsHitTesting(false)
-                            }
-                    }
-
-                }
-            }
-        }
-        .background(panel)
-        .clipShape(RoundedRectangle(cornerRadius: 11))
-        .overlay {
-            let done = sections.status.contains { PreviewTypography.tone(for: $0, kind: kind) == .done }
-            if !reduceMotion && kind != .watcher && (status == .running || status == .waiting) {
-                TimelineView(.animation(minimumInterval: 1.0 / 12)) { context in
-                    frameLight(time: context.date.timeIntervalSinceReferenceDate, done: done)
-                }
-                .allowsHitTesting(false)
-            } else {
-                frameLight(time: nil, done: done)
-                    .allowsHitTesting(false)
-            }
-        }
-        .overlay(alignment: .topTrailing) {
-            if !reduceMotion && frameOffset != 0 {
-                Capsule().fill(DashboardTheme.pink)
-                    .frame(width: 30, height: 2)
-                    .overlay {
-                        Capsule().fill(DashboardTheme.sky)
-                            .offset(x: frameOffset, y: -2)
-                    }
-                    .shadow(color: DashboardTheme.sky, radius: 3)
-                    .padding(.trailing, 18)
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
-            }
-        }
-        .onHover { hovering = $0 }
-        .onChange(of: status) { _, _ in
-            if !reduceMotion { glitchTrigger += 1 }
-        }
-        .task(id: glitchTrigger) {
-            guard glitchTrigger > 0, !reduceMotion else { return }
-            frameOffset = 5
-            try? await Task.sleep(for: .milliseconds(55))
-            guard !Task.isCancelled else { return }
-            frameOffset = -4
-            try? await Task.sleep(for: .milliseconds(50))
-            if !Task.isCancelled { frameOffset = 0 }
-        }
-        .onChange(of: reduceMotion) { _, reduced in
-            if reduced { frameOffset = 0 }
-        }
-    }
-
-    private func frameLight(time: TimeInterval?, done: Bool) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 11)
-        let color = frameState.color
-        let pulse = status == .waiting ? time.map { (sin($0 * 2.5) + 1) * 0.5 } ?? 1 : 1
-        let thickness: CGFloat = selected ? 2 : 1
-        return shape.strokeBorder(color.opacity(0.54 + 0.3 * pulse), lineWidth: thickness)
-            .shadow(color: color.opacity((selected || hovering ? 0.65 : 0.42) * pulse), radius: 5)
-            .overlay {
-                if status == .running, let time {
-                    let angle = Angle.degrees(time.truncatingRemainder(dividingBy: 3) * 120)
-                    shape.strokeBorder(
-                        AngularGradient(colors: [.clear, .clear, DashboardTheme.sky, .clear],
-                                        center: .center, angle: angle),
-                        lineWidth: thickness + 0.5
-                    )
-                }
-            }
-            .overlay(alignment: .topTrailing) {
-                if done {
-                    Capsule().fill(DashboardTheme.mint)
-                        .frame(width: 14, height: 2)
-                        .shadow(color: DashboardTheme.mint, radius: 4)
-                        .padding(.trailing, 12)
-                }
-            }
-            .accessibilityHidden(true)
-    }
-
-    private func detail(_ lines: [String], label: String, limit: CGFloat, muted: Bool = false, accent: Color = DashboardTheme.terminalMuted) -> some View {
-        HStack(spacing: 0) {
-            Text(label == "確認の選択肢" ? "確認" : label)
-                .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                .foregroundStyle(accent)
-                .shadow(color: accent.opacity(muted ? 0 : 0.42), radius: 4)
-                .frame(width: 34)
-                .accessibilityHidden(true)
-                .onTapGesture(perform: select)
-            PaneTerminal(lines: lines, kind: kind, muted: muted || watched, followsBottom: false, select: select)
-        }
-            .frame(height: min(limit, CGFloat(lines.count) * PreviewTypography.lineHeight + 6))
-            .overlay(alignment: .top) {
-                Rectangle().fill(DashboardTheme.terminalMuted.opacity(0.2))
-                    .frame(height: 1)
-                    .allowsHitTesting(false)
-            }
-            .accessibilityLabel(label)
-    }
-
-}
 
 private let limitRed = DashboardTheme.color(0xFF626F)
 private let limitYellow = DashboardTheme.color(0xFFD368)
@@ -354,87 +64,6 @@ struct RemainingLimits: View {
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(kindName(agent)) \(window) の残り")
         .accessibilityValue(remaining == nil ? "未取得" : readout)
-    }
-}
-
-private struct LimitLevelMeter: View {
-    let label: String
-    let value: Double?
-
-    private struct Peak: Equatable {
-        let level: Int
-        let expiry: ContinuousClock.Instant
-    }
-
-    @State private var peak: Peak?
-
-    private var percent: Double? { value.flatMap { $0.isFinite ? $0 : nil } }
-
-    private static func level(_ percent: Double) -> Int {
-        Int((min(100, max(0, percent)) / 5).rounded(.up))
-    }
-
-    var body: some View {
-        let active = percent.map(Self.level) ?? 0
-        let readout = percent.map { $0.formatted(.number.precision(.fractionLength(0...1))) + "%" } ?? "—"
-
-        VStack(spacing: 3) {
-            Text(label).foregroundStyle(DashboardTheme.muted)
-            Canvas { context, size in
-                let step = size.height / 20
-                let gap = min(1.4, step * 0.3)
-                for index in 0..<20 {
-                    let tint = segmentColor(index)
-                    let rect = Path(roundedRect: CGRect(x: 3, y: CGFloat(19 - index) * step,
-                                                        width: size.width - 6, height: step - gap),
-                                    cornerRadius: 1)
-                    if index < active {
-                        context.fill(rect, with: .color(tint))
-                    } else if percent != nil && peak?.level == index + 1 {
-                        context.stroke(rect, with: .color(tint), lineWidth: 1)
-                    } else {
-                        context.fill(rect, with: .color(tint.opacity(0.13)))
-                    }
-                }
-            }
-            .frame(maxHeight: 100)
-            Text(readout)
-                .foregroundStyle(DashboardTheme.terminalInk)
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
-        }
-        .frame(width: 34)
-        .font(.system(size: 10, weight: .semibold, design: .monospaced))
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(label)
-        .accessibilityValue(percent == nil ? "不明" : readout)
-        .onChange(of: percent) { old, new in
-            guard let new else {
-                peak = nil
-                return
-            }
-            let next = Self.level(new)
-            let prior = old.map(Self.level) ?? 0
-            if let peak, next >= peak.level {
-                self.peak = nil
-            }
-            if prior > next && prior >= (peak?.level ?? 0) {
-                peak = Peak(level: prior, expiry: ContinuousClock.now.advanced(by: .seconds(4)))
-            }
-        }
-        .task(id: peak) {
-            guard let held = peak else { return }
-            try? await ContinuousClock().sleep(until: held.expiry)
-            if !Task.isCancelled && peak == held { peak = nil }
-        }
-    }
-
-    private func segmentColor(_ index: Int) -> Color {
-        switch index {
-        case 18...: return limitRed
-        case 14...: return limitYellow
-        default: return DashboardTheme.mint
-        }
     }
 }
 
@@ -560,10 +189,7 @@ struct PaneCat: View {
     var body: some View {
         Group {
             if status == .running && !reduceMotion {
-                TimelineView(.animation(minimumInterval: 1.0 / 12)) { context in
-                    let ticks = Int(context.date.timeIntervalSince1970 * 12)
-                    sprite(Self.running[ticks % Self.running.count])
-                }
+                RunningCat(kind: kind).allowsHitTesting(false)
             } else if status == .running {
                 sprite(Self.running[2])
             } else if status == .waiting {
@@ -574,6 +200,52 @@ struct PaneCat: View {
         }
         .frame(width: 28, height: 23)
         .accessibilityHidden(true)
+    }
+
+    // 一覧や担当欄を毎コマ更新せず、猫の絵だけを切り替える。
+    private struct RunningCat: NSViewRepresentable {
+        let kind: AgentKind
+        private static let claude = frames(DashboardTheme.violet)
+        private static let codex = frames(DashboardTheme.sky)
+
+        private static func frames(_ tint: Color) -> [CGImage] {
+            PaneCat.running.compactMap { pixels in
+                guard let context = CGContext(data: nil, width: 28, height: 23, bitsPerComponent: 8,
+                                              bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                              bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+                context.translateBy(x: 0, y: 23)
+                context.scaleBy(x: 1, y: -1)
+                context.setShouldAntialias(false)
+                for (path, color) in [(pixels.body, tint), (pixels.highlights, DashboardTheme.terminalInk),
+                                      (pixels.features, DashboardTheme.canvas)] {
+                    context.setFillColor(NSColor(color).cgColor)
+                    context.addPath(path.cgPath)
+                    context.fillPath()
+                }
+                return context.makeImage()
+            }
+        }
+
+        func makeNSView(context: Context) -> NSView {
+            let view = NSView()
+            view.layer = CALayer()
+            view.wantsLayer = true
+            return view
+        }
+
+        func updateNSView(_ view: NSView, context: Context) {
+            guard let layer = view.layer, layer.animation(forKey: kind.rawValue) == nil else { return }
+            let frames = kind == .claude ? Self.claude : Self.codex
+            layer.removeAllAnimations()
+            layer.contents = frames.first
+            layer.magnificationFilter = .nearest
+            let animation = CAKeyframeAnimation(keyPath: "contents")
+            animation.values = frames
+            animation.calculationMode = .discrete
+            animation.duration = Double(frames.count) / 12
+            animation.repeatCount = .infinity
+            layer.add(animation, forKey: kind.rawValue)
+        }
     }
 
     private func sprite(_ pixels: (body: Path, highlights: Path, features: Path)) -> some View {

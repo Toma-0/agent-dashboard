@@ -359,7 +359,13 @@ struct FocusedConversation: View {
                         }.foregroundStyle(DashboardTheme.muted)
                     }
                     Color.clear.frame(height: 1).id("end")
-                        .onAppear { atEnd = true }.onDisappear { atEnd = false }
+                }
+                // 末尾の行の先読み・破棄ではなく、会話全体の下端が見えるかで判定する。
+                .onGeometryChange(for: Bool.self) { geometry in
+                    guard let viewport = geometry.bounds(of: .scrollView) else { return true }
+                    return geometry.size.height <= viewport.maxY + 1
+                } action: { visible in
+                    atEnd = visible
                 }
                 .padding(.top, 24)
                 .padding(.horizontal, 28)
