@@ -44,13 +44,13 @@ struct DirectRequestView: View {
                     // AI の説明（PermissionJudge）。AI の文なので、一覧には出さず、ここだけに出す
                     if let advice = request.advice { AdviceView(advice: advice) }
                     HStack {
-                        Button("拒否") { run { try await decide(request.key, false) } }
                         Button("今回だけ許可") { run { try await decide(request.key, true) } }.disabled(!allowable)
                         // 同じ種類を、このワークスペースでは次から許可する（注意・作業フォルダの外のものには出さない）
                         if let rule = request.workspaceRule {
                             Button("このワークスペースでは許可") { run { try await allowInWorkspace(request.key) } }
                                 .help("今回を許可し、このワークスペースでは次から「\(rule)」の確認をアプリが許可します（アプリを開き直すと忘れます。見出しの「許可した種類」から外せます）")
                         }
+                        Button("拒否") { run { try await decide(request.key, false) } }
                     }
                 case .question(let questions):
                     ForEach(questions, id: \.id) { q in

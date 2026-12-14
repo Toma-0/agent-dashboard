@@ -24,6 +24,66 @@ func rolePresetsProbe() {
           "マダミス制作の役は PJM・シナリオライター・グラフィック・ギミッカー・デバッカー")
     check(builtIn.allSatisfy(RolePresets.isValid), "アプリに入っている型は、どれも形の決まりに合う")
     check(builtIn.allSatisfy { $0.roles.count <= RolePresets.maxMembers }, "役の数は上限（\(RolePresets.maxMembers)）以下")
+    print("== 任意の公開スキル")
+    let fm = FileManager.default
+    let publicRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        .deletingLastPathComponent().appendingPathComponent("Resources/public-skills")
+    let publicRoles = base.appendingPathComponent("public-roles")
+    check(builtIn.flatMap(\.roles).allSatisfy { $0.skills.isEmpty }, "未導入の型にはスキルなし")
+    do {
+        let enabled = RolePresets.publicSkillPresets(in: publicRoot) ?? []
+        check(enabled.map(\.id) == builtIn.map(\.id) && enabled.flatMap(\.roles).count == 22, "公開用5種類・22担当を読み込む")
+        for preset in enabled {
+            let name = "dashboard-" + preset.id
+            let source = try String(contentsOf: publicRoot.appendingPathComponent("\(name)/SKILL.md"), encoding: .utf8)
+            let sections = source.components(separatedBy: "\n## ").dropFirst()
+            let profiles = try preset.roles.map { role in
+                try String(contentsOf: publicRoot.appendingPathComponent("\(name)/roles/\(role.id).md"), encoding: .utf8)
+            }
+            for (role, profile) in zip(preset.roles, profiles) {
+                let expected = sections.first { $0.hasPrefix(role.id + "\n") }?.components(separatedBy: "\n\n").last?
+                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let members: [RoleLaunch.Member] = [(.a, .claude, role.id), (.b, .codex, role.id), (.c, .codex, nil)]
+                let files = try RoleLaunch.prepare(in: publicRoles, preset: preset, team: members)
+                let claude = files[.a]?.plugin?.appendingPathComponent("skills/\(name)/SKILL.md")
+                let codex = try files[.b].map { try String(contentsOf: $0.instructions, encoding: .utf8) } ?? ""
+                let noDuty = try files[.c].map { try String(contentsOf: $0.instructions, encoding: .utf8) } ?? ""
+                let claudeDuty = try files[.a].map { try String(contentsOf: $0.instructions, encoding: .utf8) } ?? ""
+                let text = role.skills.first?.text ?? ""
+                check(codex.contains(profile) && claudeDuty.contains(profile) == role.allows(.claude)
+                      && !noDuty.contains(profile) && !text.contains(profile)
+                      && profiles.filter { $0 != profile }.allSatisfy { !codex.contains($0) && !claudeDuty.contains($0) },
+                      "\(name)/\(role.id) の判断基準は担当だけに渡る")
+                check(text.contains("### \(role.name)の手順") && text.contains("**引き渡し例（架空）**"),
+                      "\(name)/\(role.id) の手順と引き渡し例")
+                check(!expected.isEmpty && text.hasPrefix("---\nname: \(name)\n") && text.hasSuffix("\n\n\(expected)\n")
+                      && text.components(separatedBy: "\n## ").count == 2 && codex.contains(text)
+                      && !noDuty.contains(name) && !noDuty.contains(expected), "\(name)/\(role.id) は担当分だけを Codex に渡す")
+                let pluginText = try claude.map { try String(contentsOf: $0, encoding: .utf8) }
+                check(role.allows(.claude) ? pluginText == text : claude == nil, "\(name)/\(role.id) の Claude への受け渡し")
+            }
+        }
+        let disabled = try RoleLaunch.prepare(in: publicRoles, preset: builtIn[0], team: [(.a, .claude, "dev"), (.b, .codex, "review")])
+        let plain = try disabled[.b].map { try String(contentsOf: $0.instructions, encoding: .utf8) } ?? ""
+        check(disabled[.a]?.plugin == nil && !plain.isEmpty && !plain.contains("dashboard-development")
+              && !fm.fileExists(atPath: publicRoles.appendingPathComponent("plugin-a").path), "解除後の再接続で公開スキルが残らない")
+        let broken = base.appendingPathComponent("broken")
+        try fm.copyItem(at: publicRoot, to: broken)
+        let profile = broken.appendingPathComponent("dashboard-development/roles/dev.md")
+        let original = try Data(contentsOf: profile)
+        try fm.removeItem(at: profile)
+        check(RolePresets.publicSkillPresets(in: broken) == nil, "役割定義の不足を検出する")
+        try fm.createSymbolicLink(at: profile, withDestinationURL: publicRoot.appendingPathComponent("dashboard-development/roles/dev.md"))
+        check(RolePresets.publicSkillPresets(in: broken) == nil, "役割定義のリンクを使わない")
+        try fm.removeItem(at: profile)
+        try original.write(to: profile)
+        let skill = broken.appendingPathComponent("dashboard-development/SKILL.md")
+        try fm.removeItem(at: skill)
+        check(RolePresets.publicSkillPresets(in: broken) == nil, "1種類でも不足すれば導入しない")
+        try fm.createSymbolicLink(at: skill, withDestinationURL: publicRoot.appendingPathComponent("dashboard-development/SKILL.md"))
+        check(RolePresets.publicSkillPresets(in: broken) == nil, "外部の手順を指すリンクを使わない")
+    } catch { check(false, "公開スキルの確認に失敗") }
+
     let graphic = builtIn[1].roles.first { $0.id == "graphic" }
     check(graphic?.allows(.codex) == true && graphic?.allows(.claude) == false, "グラフィックは Codex だけが担える")
     let writer = builtIn[1].roles.first { $0.id == "writer" }

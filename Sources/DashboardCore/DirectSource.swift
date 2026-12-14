@@ -566,6 +566,11 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
                 pairs[id]?.relayWarning = "ワークスペース「\(stored.name)」: 型に無いか、その種類では担えない担当があるので、その人は担当なしで開きました"
             }
         }
+        if UserDefaults.standard.bool(forKey: RolePresets.publicSkillsKey),
+           let original = preset, RolePresets.builtIn.contains(original),
+           let enhanced = RolePresets.bundledSkillPresets?.first(where: { $0.id == original.id }) {
+            preset = enhanced
+        }
         // 画面の名前に添える担当の名前（担当なし・型に無い・その種類が担えない担当は出さない）
         pairs[id]?.dutyNames = preset.map { preset in
             Dictionary(uniqueKeysWithValues: members.compactMap { member in

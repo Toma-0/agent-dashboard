@@ -35,7 +35,7 @@ public struct RoleDefinition: Codable, Equatable, Sendable {
         kind == .claude && effort != nil ? "sonnet" : nil
     }
 
-    /// この役だけが使うスキル（名前の順）。アプリに入っている型では空
+    /// この役だけが使うスキル（名前の順）。組み込みの型には起動時に必要な分だけ足す
     public let skills: [RoleSkill]
 
     public init(id: String, name: String, duty: String, kinds: [String]? = nil, recommended: String? = nil, effort: String? = nil, skills: [RoleSkill] = []) {
@@ -189,6 +189,48 @@ public enum RolePresets {
         ]),
     ]
 
+    public static let publicSkillsKey = "dashboard.publicSkillsEnabled"
+
+    public static let bundledSkillPresets: [RolePreset]? = {
+        guard let root = Bundle.main.resourceURL?.appendingPathComponent("public-skills") else { return nil }
+        return publicSkillPresets(in: root)
+    }()
+
+    public static func publicSkillPresets(in root: URL) -> [RolePreset]? {
+        let presets = builtIn.compactMap { withPublicSkill($0, in: root) }
+        return presets.count == builtIn.count ? presets : nil
+    }
+
+    /// 組み込みの型だけに、担当の見出しから次の見出しまでを渡す。
+    private static func withPublicSkill(_ preset: RolePreset, in root: URL) -> RolePreset? {
+        let name = "dashboard-" + preset.id
+        let dir = root.appendingPathComponent(name)
+        let profiles = dir.appendingPathComponent("roles")
+        func read(_ file: URL) -> String? {
+            guard [root, dir, profiles, file].allSatisfy({ (try? FileManager.default.destinationOfSymbolicLink(atPath: $0.path)) == nil }),
+                  let data = try? Data(contentsOf: file), data.count <= maxSkillBytes else { return nil }
+            return String(data: data, encoding: .utf8)
+        }
+        guard let text = read(dir.appendingPathComponent("SKILL.md")) else { return nil }
+        let parts = text.components(separatedBy: "\n## ")
+        let header = parts[0]
+        guard header.hasPrefix("---\nname: \(name)\ndescription: "), header.hasSuffix("\n---\n"),
+              parts.count == preset.roles.count + 1 else { return nil }
+        var roles: [RoleDefinition] = []
+        for (role, section) in zip(preset.roles, parts.dropFirst()) {
+            guard section.hasPrefix(role.id + "\n"),
+                  let profile = read(profiles.appendingPathComponent(role.id + ".md")),
+                  profile.hasPrefix("# \(role.name)\n"), profile.contains("\n## 判断の境界\n") else { return nil }
+            let body = section.dropFirst(role.id.count).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !body.isEmpty else { return nil }
+            let skill = RoleSkill(name: name, folder: "", text: header + "\n## \(role.name)\n\n" + body + "\n")
+            let duty = role.duty + "\n\n" + profile
+            roles.append(RoleDefinition(id: role.id, name: role.name, duty: duty, kinds: role.kinds,
+                                        recommended: role.recommended, effort: role.effort, skills: [skill]))
+        }
+        return RolePreset(id: preset.id, name: preset.name, roles: roles)
+    }
+
     /// アプリに入っている型と、型のフォルダの型（フォルダの名前の順）。presets が無ければ、アプリに入っている型だけ（problems は空）。
     /// 形が合わない型・名前が重なる型は飛ばして、problems に入れる。ファイルには触らない。. で始まるもの（.DS_Store など）は見ない
     public static func load(folder: URL = RolePresets.defaultFolder) -> (presets: [RolePreset], problems: [Problem]) {
@@ -339,13 +381,14 @@ public enum RoleLaunch {
         guard !mine.skills.isEmpty else { return lines.joined(separator: "\n") }
         if let plugin {
             lines.append("この担当だけが使うスキルを読み込んであります（\(mine.skills.map { "\(plugin):\($0.name)" }.joined(separator: "・"))）。必要になったら使います。")
-            for skill in mine.skills {
+            for skill in mine.skills where !skill.folder.isEmpty {
                 lines.append("- スキル「\(skill.name)」の SKILL.md のほかのファイルの場所: \(skill.folder)")
             }
         } else {
             lines.append("この担当だけが使うスキルは、次のとおりです。必要になったら、その手順に従います。")
             for skill in mine.skills {
-                lines.append("### スキル「\(skill.name)」（SKILL.md のほかのファイルの場所: \(skill.folder)）")
+                let location = skill.folder.isEmpty ? "" : "（SKILL.md のほかのファイルの場所: \(skill.folder)）"
+                lines.append("### スキル「\(skill.name)」" + location)
                 lines.append(skill.text)
             }
         }

@@ -8,6 +8,8 @@ struct OnboardingSheet: View {
     /// 必須のものがすべてそろったとき（初回の自動表示をやめるため）
     var onReady: () -> Void
     @Environment(\.dismiss) private var dismiss
+    @AppStorage(RolePresets.publicSkillsKey) private var usePublicSkills = false
+    @State private var skillsAvailable = false
     @State private var checks: [Onboarding.Check] = []
     @State private var loading = false
     @State private var placing = false
@@ -36,6 +38,19 @@ struct OnboardingSheet: View {
             Text("この Mac で直接のワークスペースを動かすのに要るものを確かめます。入れる・ログインするのは、ターミナルでご自身で行ってください。")
                 .font(.caption)
                 .foregroundStyle(DashboardTheme.muted)
+            VStack(alignment: .leading, spacing: 5) {
+                Toggle("公開スキルを導入（任意）", isOn: $usePublicSkills)
+                    .toggleStyle(.switch)
+                    .disabled(!skillsAvailable)
+                Text(skillsAvailable || loading
+                     ? "開発・マダミス制作・調査・修正・レビューの5種類、計22担当に対応。新規作成時と「つなぎ直す」時に、担当ごとの判断基準と手順を渡します。このアプリ内だけで有効です。"
+                     : "同梱の公開スキルを確認できません。導入せずに利用できます。")
+                    .font(.caption)
+                    .foregroundStyle(DashboardTheme.muted)
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .dashboardSurface()
             ScrollView {
                 VStack(alignment: .leading, spacing: 8) {
                     ForEach(checks) { check in row(check) }
@@ -189,6 +204,9 @@ struct OnboardingSheet: View {
         guard !loading else { return }
         loading = true
         defer { loading = false }
+        skillsAvailable = await Task.detached(priority: .userInitiated) {
+            RolePresets.bundledSkillPresets != nil
+        }.value
         let result = await Task.detached(priority: .userInitiated) { Onboarding.checkAll() }.value
         checks = result
         if Onboarding.requiredReady(result) { onReady() }
