@@ -2014,7 +2014,7 @@ if let index = CommandLine.arguments.firstIndex(of: "--codex-mock-probe"), index
             expectThrow("知らない質問の文", .wrongAnswerKind) { try c.answer(requestId: r.id, generation: r.generation, answers: [qs[0].text: ["青"], qs[1].text: ["大"], "ちがう文": ["青"]]) }
             expectThrow("1問だけ", .wrongAnswerKind) { try c.answer(requestId: r.id, generation: r.generation, answers: [qs[0].text: ["青"]]) }
             expectThrow("空", .wrongAnswerKind) { try c.answer(requestId: r.id, generation: r.generation, answers: [:]) }
-            expectThrow("選択肢にない", .wrongAnswerKind) { try c.answer(requestId: r.id, generation: r.generation, answers: [qs[0].text: ["赤"], qs[1].text: ["大"]]) }
+            expectThrow("空文字の回答", .wrongAnswerKind) { try c.answer(requestId: r.id, generation: r.generation, answers: [qs[0].text: [""], qs[1].text: ["大"]]) }
             check(runningCount(log) == before, "断った答えでは状態を running にしない")
             try c.answer(requestId: r.id, generation: r.generation, answers: [qs[0].text: ["青"], qs[1].text: ["大"]])
             _ = await log.wait(from: 0, timeout: 10, isTurnEnd)
@@ -2022,19 +2022,19 @@ if let index = CommandLine.arguments.firstIndex(of: "--codex-mock-probe"), index
         } else { check(false, "質問が届かなかった") }
     } catch { check(false, "question: \(error)") }
 
-    print("== question-other: isOther の質問だけ、自分で書いた答えを user_note で返す")
+    print("== question-other: isOther の指定によらず、自分で書いた答えを user_note で返す")
     do {
         let (c, log, folder) = make("question-other")
         try c.start(folder: folder, resume: nil)
         try c.send("go")
         if let r = await request(log), case .question(let qs) = r.kind {
-            check(qs.map(\.allowsOther) == [true, false], "1問目だけ自分で書いてよい（\(qs.map(\.allowsOther))）")
-            expectThrow("isOther でない質問に自分で書く", .wrongAnswerKind) { try c.answer(requestId: r.id, generation: r.generation, answers: [qs[0].text: ["赤"], qs[1].text: ["中"]]) }
+            check(qs.map(\.allowsOther) == [true, true], "どちらも選択と自由入力ができる（\(qs.map(\.allowsOther))）")
+            expectThrow("2問目が空白だけ", .wrongAnswerKind) { try c.answer(requestId: r.id, generation: r.generation, answers: [qs[0].text: ["赤"], qs[1].text: ["  "]]) }
             expectThrow("空白だけ", .wrongAnswerKind) { try c.answer(requestId: r.id, generation: r.generation, answers: [qs[0].text: ["  "], qs[1].text: ["大"]]) }
             expectThrow("2つ", .wrongAnswerKind) { try c.answer(requestId: r.id, generation: r.generation, answers: [qs[0].text: ["青", "赤"], qs[1].text: ["大"]]) }
-            try c.answer(requestId: r.id, generation: r.generation, answers: [qs[0].text: ["赤"], qs[1].text: ["大"]])
+            try c.answer(requestId: r.id, generation: r.generation, answers: [qs[0].text: ["青"], qs[1].text: ["中"]])
             _ = await log.wait(from: 0, timeout: 10, isTurnEnd)
-            check(log.texts(from: 0) == [#"got={"answers": {"q1": {"answers": ["user_note: 赤"]}, "q2": {"answers": ["大"]}}}"#], "自分で書いた答えは user_note で、選んだ答えはそのまま1回だけ届いた（\(log.texts(from: 0))）")
+            check(log.texts(from: 0) == [#"got={"answers": {"q1": {"answers": ["青"]}, "q2": {"answers": ["user_note: 中"]}}}"#], "自分で書いた答えは user_note で、選んだ答えはそのまま1回だけ届いた（\(log.texts(from: 0))）")
         } else { check(false, "質問が届かなかった") }
     } catch { check(false, "question-other: \(error)") }
 

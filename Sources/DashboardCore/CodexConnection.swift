@@ -35,8 +35,6 @@ public final class CodexConnection: AgentConnection, @unchecked Sendable {
         let id: String
         let text: String
         let options: [String]
-        /// 選択肢のほかに自分で書いてよいか（isOther）
-        let allowsOther: Bool
     }
 
     /// 自分で書いた答えを Codex に渡すときの頭（Codex の画面が、選択肢でない答えをこの形で返す）
@@ -255,7 +253,7 @@ public final class CodexConnection: AgentConnection, @unchecked Sendable {
     }
 
     /// 選択肢の質問に答える。answers は「質問の文 → 選んだ選択肢」。全問に、その質問の選択肢から1つずつ答える（175番 必須5）。
-    /// isOther の質問だけ、選択肢にない文1つ（自分で書いた答え）でも答えられる
+    /// 選択肢にない文1つは、自由入力として返す。
     public func answer(requestId: String, generation: Int, answers: [String: [String]]) throws {
         let entry = try reserve(requestId: requestId, generation: generation, allow: true, matches: {
             if case .question = $0 { return true } else { return false }
@@ -263,7 +261,7 @@ public final class CodexConnection: AgentConnection, @unchecked Sendable {
             guard Set(answers.keys) == Set(entry.questions.map(\.text)) else { throw ConnectionError.wrongAnswerKind }
             for q in entry.questions {
                 guard let a = answers[q.text], a.count == 1,
-                      q.options.contains(a[0]) || (q.allowsOther && !a[0].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                      !a[0].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 else { throw ConnectionError.wrongAnswerKind }
             }
         })
@@ -765,12 +763,12 @@ public final class CodexConnection: AgentConnection, @unchecked Sendable {
                 guard let qid = q["id"] as? String, let text = q["question"] as? String,
                       q["isSecret"] as? Bool == false, !options.isEmpty, options.count == rawOptions.count,
                       !questions.contains(where: { $0.id == qid || $0.text == text }) else { usable = false; break }
-                questions.append(QuestionSpec(id: qid, text: text, options: options, allowsOther: q["isOther"] as? Bool == true))
+                questions.append(QuestionSpec(id: qid, text: text, options: options))
             }
             if usable {
                 kind = .question(questions.enumerated().map { i, q in
                     InputRequest.Question(header: raw[i]["header"] as? String, text: q.text, options: q.options, multiSelect: false,
-                                          allowsOther: q.allowsOther)
+                                          allowsOther: true)
                 })
             } else {
                 kind = .unsupported("requestUserInput")

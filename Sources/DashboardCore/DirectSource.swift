@@ -110,6 +110,7 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         /// 選べるモデル（#135。Codex が model/list で返した名前。Claude は使わない）
         var models: [String] = []
         var replacementModel: String?
+        var needsBoardResume = false
         /// 持ち主がまとめて承認した予定の命令（#132）と、承認したときのつなぎの世代・予定の印（plan.sh が書くたびに変わる）。
         /// つなぎ直した・予定が書き直された（同じ命令でも）ら使わない
         var approvedPlan: Set<String> = []
@@ -248,7 +249,10 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
 
     /// 起動時に渡す決まり: 送り方の決まり（partnerInstructions）に、担当の決まり（AGENT_DASHBOARD_ROLE_INSTRUCTIONS のファイル）を足す
     public static func launchInstructions(environment: [String: String], kind: AgentKind) -> String {
-        let base = partnerInstructions(environment: environment, kind: kind) + "\n\n" + planInstructions(environment: environment)
+        var base = partnerInstructions(environment: environment, kind: kind) + "\n\n" + planInstructions(environment: environment)
+        if kind == .codex {
+            base += "\n\n人の判断や入力が必要なときは、通常モードでも request_user_input で選択肢を示し、自由記述も受け付けて回答を待つ。質問をコマンド実行の許可で代用しない。"
+        }
         guard let path = environment[roleInstructionsEnvironment], let data = FileManager.default.contents(atPath: path),
               let text = String(data: data, encoding: .utf8) else { return base }
         return base + "\n\n" + text + "\n\n" + deliverInstructions
@@ -358,7 +362,7 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
     /// ユーザーさんの Mac で、新しく作ったアカウントのフォルダで確かめた。2026-12-10）
     public static func liveCodexArgs(environment: [String: String]) -> [String] {
         (codexConfigMentionsNodeRepl(environment: environment) ? ["-c", "mcp_servers.node_repl.enabled=false"] : [])
-            + ["--disable", "plugins"]
+            + ["--disable", "plugins", "-c", "features.default_mode_request_user_input=true"]
     }
 
     /// 子が使う CODEX_HOME（渡す環境変数 → アプリの環境変数 → ~/.codex の順）の config.toml に node_repl の文字があるか。読めなければ false
@@ -686,12 +690,16 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         if lfs {
             worktreeWarning = "ワークスペース「\(name)」の worktree では、Git LFS のファイルが中身の代わりにポインタで入っています。中身が要るときは、エージェントが git lfs pull で取ります"
         }
-        try await openPair(PairOrigin.direct.prefix + id)
+        try startPair(PairOrigin.direct.prefix + id, resumeBoard: false)
         return PairOrigin.direct.prefix + id
     }
 
     /// つなぎ直す（開いていれば止めてから）。保存した会話の ID があれば再開する
     public func openPair(_ pairId: String) async throws {
+        try startPair(pairId, resumeBoard: true)
+    }
+
+    private func startPair(_ pairId: String, resumeBoard: Bool) throws {
         guard let id = Self.rawId(pairId), let runtime = pairs[id] else { throw PairHubError.notFound }
         let folder = URL(fileURLWithPath: runtime.stored.folder)
         // アカウントのフォルダも、今のつなぎを止める前に確かめる。無ければ起動しない（いつものアカウントで動かしてしまわないため）
@@ -716,6 +724,7 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         let roleFiles = try prepareRoles(id, dir: dir, stored: runtime.stored, team: team)
         for role in MemberRole.allCases where runtime.members[role] != nil {
             startMember(id: id, role: role, folder: folder, dir: dir, team: team, roleFiles: roleFiles, accounts: accountEnv)
+            pairs[id]?.members[role]?.needsBoardResume = resumeBoard && board != nil
         }
     }
 
@@ -1499,12 +1508,50 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
                 guard !stopped.contains(request.from) else { continue }
                 if case .take = request.op {
                     stopped.insert(request.from)
+                    guard pairs[id]?.members[request.from]?.needsBoardResume != true else { continue }
                     await boardTake(id: id, request: request, board: board)
                 } else {
                     boardApply(id: id, request: request, board: board)
                 }
             }
+            for role in MemberRole.allCases where runtime.members[role]?.needsBoardResume == true {
+                guard let generation = runtime.members[role]?.generation else { continue }
+                await resumeBoard(id: id, role: role, generation: generation, board: board)
+            }
         }
+    }
+
+    private func resumeBoard(id: String, role: MemberRole, generation: Int, board: WorkBoard) async {
+        guard let pair = pairs[id], !pair.closed, !pair.pingRequested, pair.pingToken == nil,
+              let member = pair.members[role], member.generation == generation, member.needsBoardResume,
+              member.state == .connected, member.status == .idle, member.pending.isEmpty,
+              let connection = member.connection else { return }
+        pairs[id]?.members[role]?.needsBoardResume = false
+        let text: String
+        do {
+            guard let message = try board.resumeMessage(for: boardOwner(id, role)) else { return }
+            text = message
+        } catch {
+            pairs[id]?.relayWarning = "再開用の作業表を読み取れませんでした。"
+            return
+        }
+        let date = Date()
+        let before = markRunning(id: id, role: role, generation: generation)
+        let entry = addScreen(id, role, mark: "›", "[作業表の再開] 担当分と組の未完了を確認", pending: true)
+        defer { settleScreen(id, role, entry: entry) }
+        let error = await Self.runConfirmed { try connection.sendConfirmed(text) }
+        guard let current = pairs[id], !current.closed, let active = current.members[role],
+              active.generation == generation else { return }
+        if let error {
+            if error == .writeFailed || error == .notRunning || error == .rejected {
+                restoreStatus(id: id, role: role, generation: generation, to: before)
+                removeScreen(id, role, entry: entry)
+            }
+            pairs[id]?.relayWarning = "再開用の作業表の受け渡しを確認できませんでした。自動再送はしません。"
+            return
+        }
+        pairs[id]?.messages.append(PairMessage(source: member.kind, from: .unknown, to: .agent(member.kind),
+                                              text: text, date: date, toRole: role.rawValue))
     }
 
     /// 表を、開いている組の作業用の場所の board.json に写す（board.sh list が読む）。変わったときだけ書く

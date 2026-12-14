@@ -78,11 +78,15 @@ func accountsMockProbe(mockClaude: String, mockCodex: String) async {
     try? fm.createDirectory(at: emptyHome, withIntermediateDirectories: true)
     try? fm.createDirectory(at: configuredHome, withIntermediateDirectories: true)
     try? "[mcp_servers.node_repl]\ncommand = \"node_repl\"\n".write(to: configuredHome.appendingPathComponent("config.toml"), atomically: true, encoding: .utf8)
-    check(DirectSource.liveCodexArgs(environment: ["CODEX_HOME": emptyHome.path]) == ["--disable", "plugins"],
+    check(DirectSource.liveCodexArgs(environment: ["CODEX_HOME": emptyHome.path]) == ["--disable", "plugins", "-c", "features.default_mode_request_user_input=true"],
           "config.toml が無いアカウントには node_repl を切る指定を足さない（足すと Codex が起動を断る）")
     check(DirectSource.liveCodexArgs(environment: ["CODEX_HOME": configuredHome.path])
-          == ["-c", "mcp_servers.node_repl.enabled=false", "--disable", "plugins"],
+          == ["-c", "mcp_servers.node_repl.enabled=false", "--disable", "plugins", "-c", "features.default_mode_request_user_input=true"],
           "config.toml に node_repl があるアカウントには足す")
+
+    check(DirectSource.launchInstructions(environment: [:], kind: .codex).contains("request_user_input")
+          && !DirectSource.launchInstructions(environment: [:], kind: .claude).contains("request_user_input"),
+          "通常の質問を入力待ちにする案内は Codex だけ")
 
     print("== 登録の保存")
     let accounts = AccountStore(url: base.appendingPathComponent("store/accounts.json"))

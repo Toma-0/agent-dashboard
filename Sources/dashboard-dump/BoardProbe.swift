@@ -263,7 +263,52 @@ func boardMockProbe(mockClaude: String, mockCodex: String) async {
         check(await until(10) { items().count == 2 && names(nil).isEmpty }, "開き直すと、残っていた頼みを片づける")
         check(!items().contains { $0.title == "stale" }, "sending/ に残っていた頼みは、表に入れない")
         check(await until(5) { mirror()?.map(\.number) == [1, 2] }, "開き直したあとも board.json に写す")
-        try await direct.removePair(pairId)
+        func resumptions(_ source: DirectSource) async -> [PairMessage] {
+            await source.history(pairId: pairId).filter { $0.text.hasPrefix("[作業表の再開]") }
+        }
+        check(await until(10) { await resumptions(direct).count == 2 }, "つなぎ直すと待ち一覧を2人に1回ずつ渡す")
+        let waiting = await resumptions(direct)
+        check(Set(waiting.compactMap(\.toRole)) == ["a", "b"] && waiting.allSatisfy {
+            $0.text.contains("#2 [待ち] \"while-closed\"") && !$0.text.contains("board-item-1") && $0.text.contains("一覧の確認だけ")
+        }, "完了は除き、担当分がなければ引き取らない")
+        try await direct.closePair(pairId)
+
+        let ownerA = WorkBoard.Owner(pair: uuid, role: "a", pairName: "以前の名前")
+        let ownerB = WorkBoard.Owner(pair: uuid, role: "b", pairName: "以前の名前")
+        _ = try liveBoard.take(by: ownerA)
+        try liveBoard.add(title: "external", text: "only-b", by: nil)
+        _ = try liveBoard.take(by: ownerB)
+        try liveBoard.add(title: "foreign", text: "other-pair", by: x)
+        try liveBoard.add(title: "team-next", text: "waiting-body", by: ownerA)
+        let restarted = DirectSource(store: PairStore(url: base.appendingPathComponent("store/direct-pairs.json")),
+                                     factory: factory, workRoot: workRoot, board: liveBoard)
+        let saved = try await restarted.snapshot()
+        check(saved.first?.id == pairId && saved.first?.members.allSatisfy { $0.connection != .connected } == true,
+              "組を読み直すだけでは接続しない")
+        check(await resumptions(restarted).isEmpty, "起動だけでは再開の文を送らない")
+        try await restarted.openPair(pairId)
+        check(await until(10) { await resumptions(restarted).count == 2 }, "保存した組を開くと2人に渡す")
+        try? await Task.sleep(for: .seconds(2))
+        let resumed = await resumptions(restarted)
+        let aText = resumed.first { $0.toRole == "a" }?.text ?? ""
+        let bText = resumed.first { $0.toRole == "b" }?.text ?? ""
+        check(resumed.count == 2 && resumed.allSatisfy {
+            $0.text.contains("#2 [作業中] \"while-closed\"") && $0.text.contains("#5 [待ち] \"team-next\"")
+                && !$0.text.contains("waiting-body") && !$0.text.contains("foreign") && !$0.text.contains("board-item-1")
+        }, "自分の組が登録した未完了だけを一覧にし、同じ接続で繰り返さない")
+        check(aText.contains("#2 \"while-closed\"") && !aText.contains("external") && !aText.contains("only-b"),
+              "組の名前が変わっても a は自分の作業だけ再開する")
+        check(bText.contains("#3 \"external\"") && bText.contains("only-b") && bText.contains("続きから再開"),
+              "組以外が置いた作業でも b が取った本文は b だけに渡す")
+        check(items().map(\.state) == [.done, .taken, .taken, .waiting, .waiting], "再開時に作業の状態は書き換えない")
+        try await restarted.closePair(pairId)
+        try liveBoard.finish(3, by: ownerB)
+        let previous = await resumptions(restarted).count
+        try await restarted.openPair(pairId)
+        check(await until(10) { await resumptions(restarted).count == previous + 2 }, "再度つなぎ直すと改めて渡す")
+        let latest = await resumptions(restarted).suffix(2)
+        check(latest.count == 2 && latest.allSatisfy { !$0.text.contains("only-b") }, "前回以降に完了した作業は再開しない")
+        try await restarted.removePair(pairId)
     } catch { check(false, "直接の組の作業表: \(error)") }
 
     // 後片づけ: この試しが起動したふりの子が残っていないか（親がこの試しのものだけ。210番）
