@@ -65,6 +65,20 @@ ditto -c -k --keepParent "Agent Dashboard.app" AgentDashboard.zip
 | 修正 | PR の新着を確認し、修正・再レビュー・GitHub 操作を分担する |
 | マダミス制作 | シナリオや仕掛けを作り、矛盾がないか確かめる |
 
+### Claude と Codex に作業の進め方を伝える（任意）
+
+まずは [5用途の依頼文集](examples/prompts.md) から、選んだ役の型に合う文を使ってみてください。毎回伝えたい確認事項があれば、下の例から必要な節を個人設定に取り込めます。
+
+| 設定例 | 標準の保存先 | 内容 |
+| --- | --- | --- |
+| [Codex の作業方針](examples/codex/AGENTS.md) | `~/.codex/AGENTS.md` | 担当間の引き継ぎと5用途の確認事項 |
+| [Claude Code の作業方針](examples/claude/CLAUDE.md) | `~/.claude/CLAUDE.md` | 同じ5用途の確認事項と担当専用の手順の使い方 |
+| [Codex の設定例](examples/codex/config.toml) | `~/.codex/config.toml` | 考える深さの既定値と指示文の読み取り上限 |
+
+既存の設定を控えてから、重複する項目を確認して追記してください。各例は自動で導入されません。作業方針は Dashboard での依頼に限定していますが、個人用の `config.toml` は通常の Codex にも影響します。用途は「役の型」で選び、担当や連絡先は起動時の案内に任せます。
+
+設定の読み込み方は [Codex の AGENTS.md](https://developers.openai.com/codex/guides/agents-md/)、[Codex の設定項目](https://developers.openai.com/codex/config-reference/)、[Claude Code の CLAUDE.md](https://code.claude.com/docs/en/memory) を参照してください。
+
 ### 担当の回答を見比べる
 
 右上の **「全員表示」** で実装とレビューを横に並べられます。ひとつの回答を詳しく読むときは **「会話表示」** に戻り、担当を選びます。実行記録は「実行の詳細」から確認できます。
