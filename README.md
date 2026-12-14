@@ -1,95 +1,144 @@
-# Agent Dashboard (macOS)
+# Agent Dashboard
 
-Claude Code と Codex を2人1組で動かし、様子を一覧で見て、送る・答える・許可／拒否をするための、自分用のアプリ。配布はしない。API キーは使わず、それぞれの CLI に自分のアカウントでログインした状態で使う。
+**Claude Code と Codex に仕事を分けて頼み、進み具合をひとつの画面で確認できる macOS アプリです。**
 
-## 使い方
+たとえば、読書ノートの保存処理を Claude に実装してもらい、Codex に失敗時の動きをレビューしてもらえます。別の作業を進めている間も、左の猫で誰が作業中か分かります。
 
-- **直接の組**: アプリが Claude（`claude -p --input-format stream-json …`）と Codex（`codex app-server --listen stdio://`）を子として動かす
-  - 本物の Codex には `-c mcp_servers.node_repl.enabled=false --disable plugins` を足す（子のメモリを空けるため。設定の MCP サーバー node_repl とプラグインを起動しない。プラグインのスキル・道具は使えない。`DirectSource.liveCodexArgs`）
+[インストール](#インストール) · [最初のワークスペース](#最初のワークスペース) · [判断待ち](#判断待ち) · [更新と再開](#更新と再開) · [リリース一覧](https://github.com/Toma-0/agent-dashboard/releases)
 
-## 別の Mac に入れる手順
+![会話表示。左にワークスペースと残りの利用枠、中央にClaudeの回答とSwiftのコード、下に送信先と入力欄](docs/screenshots/conversation.png)
 
-AI に任せるなら、その Mac の Claude Code などに「`SETUP-FOR-AI.md` を読んで初期設定して」と渡す（確かめ・`scripts/setup.sh`・案内まで進めて報告する）。
+*画面は v0.2.0 です。会話、作業名、利用率にはデモ用のデータを使っています。*
 
-自分で進めるなら、組み立て済みの zip（2）をその Mac で開く（3）だけでよい。アプリの「準備」の画面（初めて開いたとき・必須のものがそろうまでは、起動のたびに出る。下の「準備」でいつでも開ける）が、1 の表の claude・codex（ログインしているかも）・jq・python3・台本・gh を確かめ、足りないものの入れ方とコマンドを出す。台本（`notify.sh`・`set-task.sh`・`board.sh`）は、zip の中のアプリに入っているので、画面の「台本を置く」で `~/.claude/agent-dashboard/scripts/` に置ける（`scripts/setup.sh` と同じ決まり: 同じ中身なら何もしない・違えば日時付きの控えを作ってから置く・リンクなら触らない）。
+## インストール
 
-### 1. その Mac に要るもの
+Apple シリコン搭載の Mac と macOS 14 以降が対象です。ソースからアプリを組み立てて使います。
 
-| もの | 確かめ方 | 備考 |
-| --- | --- | --- |
-| macOS 14 以上・Apple シリコン | `sw_vers -productVersion`・`uname -m` が `arm64` | 組み立ては arm64 だけ。Intel の Mac では動かない（未確認） |
-| Claude Code（ログイン済み） | `claude --version` | 探す場所: `~/.local/bin/claude`・`/opt/homebrew/bin/claude`・`/usr/local/bin/claude`・PATH。Codex CLI とどちらか1つあればよい。無いと Claude の人は選べず、AI による許可の判断（`claude -p`）も使わない（許可の求めはすべて人に回る） |
-| Codex CLI（ログイン済み） | `codex --version` | 探す場所: `/opt/homebrew/bin/codex`・`/usr/local/bin/codex`・`~/.local/bin/codex`・PATH。Claude Code とどちらか1つあればよい。無いと Codex の人は選べない |
-| jq | `jq --version` | 取り次ぎ（`notify.sh`）が使う |
-| `~/.claude/agent-dashboard/scripts/`（`notify.sh`・`set-task.sh`） | `scripts/setup.sh` が `scripts/agent-scripts/` から置く | 直接の組の取り次ぎ・作業内容の一言に使う。前の置き場所 `~/.claude/cmux/scripts/` は読まず、消しもしない |
+| 用途 | 用意するもの |
+| --- | --- |
+| AI に依頼する | ログイン済みの Claude Code または Codex CLI。片方だけでも使えます |
+| アプリを組み立てる | Git、Swift が使える Xcode または Command Line Tools |
+| 担当間の連絡と作業表 | `jq`、Python 3 |
+| GitHub の PR 監視や Issue 一覧 | 認証済みの GitHub CLI（`gh`）。利用する場合のみ |
 
-確かめた版: Claude Code 2.1.339、Codex CLI 0.174.0（2026-12 時点、元の Mac）。版が変わると、つなぎ方が変わることがある。
-
-### 2. アプリを組み立てる（元の Mac でも、その Mac でもよい）
+ターミナルで次のコマンドを実行します。
 
 ```sh
-scripts/build-app.sh          # → Agent Dashboard.app（その場かぎりの署名。Apple の公証はしていない）
-ditto -c -k --keepParent "Agent Dashboard.app" AgentDashboard.zip   # 送るとき
+git clone https://github.com/Toma-0/agent-dashboard.git
+cd agent-dashboard
+scripts/setup.sh
+open "/Applications/Agent Dashboard.app"
 ```
 
-### 3. その Mac で開く
+`setup.sh` は必要なツールを確認し、連絡用のスクリプトとアプリを配置します。足りないものが表示されたら、案内に沿って準備し、再度実行してください。アプリはローカル署名で、Apple の公証は受けていません。
 
-- zip を `/Applications` などに展開する
-- 公証していないので、最初は止められる。Finder で右クリック →「開く」。それでも開けないときは:
-  ```sh
-  xattr -dr com.apple.quarantine "/Applications/Agent Dashboard.app"
-  ```
-  （この手順は、別の Mac ではまだ試していない）
+初回は **「準備」** でログイン状態を確認します。**「公開スキルを導入（任意）」** を有効にすると、5種類の役の型に対応する計22担当の手順を、該当する担当だけに渡せます。設定はこのアプリ内で有効です。
 
-### アップデート
+<details>
+<summary>別の Mac に移す場合・AI にセットアップを頼む場合</summary>
 
-リポジトリの写しがある Mac で、`git pull` → アプリを閉じる → `scripts/setup.sh --replace-app` → アプリを開き直す。同じ手順は、アプリの「準備」の画面の「アップデートするとき」にも出す。
+別の Mac で組み立てる場合は、上と同じ手順を使えます。AI に手順の確認を頼む場合は [SETUP-FOR-AI.md](SETUP-FOR-AI.md) を参照してください。
 
-## 保存するもの（リポジトリの外）
+手元で組み立てたアプリを別の Mac に渡す場合は、次の手順で ZIP を作れます。
 
-- 直接の組の一覧: `~/Library/Application Support/AgentDashboard/direct-pairs.json`（ID・名前・フォルダ・役 a・b ごとの種類と会話の ID・動いた版。秘密は入れない。役の情報が無い前の形は、a が Claude・b が Codex として読む）
-- 直接の組の作業用の場所: `$TMPDIR/agent-dashboard/direct-<UUID>/`（取り次ぎの `outbox/`・作業内容の `task.json`）。再起動で消えてよいもの
-- 会話そのものは、Claude・Codex それぞれの記録に残る（アプリは消さない）
+```sh
+scripts/build-app.sh
+ditto -c -k --keepParent "Agent Dashboard.app" AgentDashboard.zip
+```
 
-## 直接の組の取り次ぎ
+受け取った Mac で、このリポジトリの直下に ZIP を置き、`scripts/setup.sh --app-zip AgentDashboard.zip` を実行します。アプリ内の「準備」から「台本を置く」を選ぶこともできます。
 
-- 子が `bash ~/.claude/agent-dashboard/scripts/notify.sh <a|b> "<文>"` を動かすと、作業用の場所の `outbox/` に1件1ファイル（`{to, from, text}`）で置かれる
-- アプリは 0.7 秒ごとに、開いている組の `outbox/` を見回り、相方が「つながっている・作業中でも入力待ちでもない・答え待ちの要求が無い」ときだけ送る。送れたらファイルを消し、履歴に AI → AI の行を入れる
-  - 送る文の頭に `[Claude から]`・`[Codex から]`（送り主が分からないときは `[相方から]`）を付ける。同じ種類の2人の組では `[Claude（a） から]` のように役の名前を添える
-  - 宛先ごとに古い順（ファイル名の秒 → 作った時刻）に、1回の見回りで1件ずつ
-  - 閉じた組は見回らない。開き直すと、残っていたファイルを新しいつなぎに送る
-- 拾うのは `*.json` だけ（`.tmp` は拾わない）。宛先が a・b でない・宛先が送り主と同じ（自分宛て）・形が違う・64KB を超えるものは `outbox/failed/` に移し、警告を出す（本文は出さない）
-- 送るときは、先に `outbox/sending/` に移し、移せたものだけを送って、相手の受け付けを待つ（Codex は最長 30 秒。そのあいだ、ほかの取り次ぎも待つ）。`sending/` は見回りで拾わないので、同じ文を二度は送らない
-  - 受け付けた: `sending/` から消す
-  - 書く前に止まった（届いていない）: `outbox/` に戻し、次の見回りで送る
-  - 断られた・受け付けの返事が無い（届いたか分からない）: 送り直さずに `outbox/failed/` に移し、警告を出す
-  - 組を開いたとき（アプリを起動して開いたときも）に `sending/` に残っている文は、届いたか分からないので、送り直さずに `outbox/failed/` に移す
-- 2人には起動時に、相方への送り方の決まり（`DirectSource.partnerInstructions`。宛先は役の名前 `a`・`b` で、同じ種類の2人でも分けられる。`notify.sh`・`set-task.sh` は種類の名前 `claude`・`codex` も受け付ける）を渡す。Claude は `--append-system-prompt`、Codex は `developerInstructions`
-- 本物の Claude には `--allowedTools "Bash(bash ~/.claude/agent-dashboard/scripts/notify.sh:*)" "Bash(bash ~/.claude/agent-dashboard/scripts/set-task.sh:*)"` を渡し、この2つを許可なしで動かせるようにしている（`DirectSource.Factory.live`。`--relay-real-probe` にも同じ指定がある）
+</details>
 
-## 使っていない直接の組を止める
+## 最初のワークスペース
 
-- 開いている直接の組で、2人とも「作業中でも入力待ちでもない・答え待ちの要求が無い・起動中でない」（取り次ぎの途中・つながりの確かめの途中も除く）時間が 30 分続くと、アプリが2人の子を止める（子のメモリを空けるため。`DirectSource.Factory.idleClose`）
-- 止めたときは、2人の画面の末尾に `⏸ 使っていない時間が30 分続いたので…` の1行を出す。状態は「切断」になり、「つなぎ直す」で開き直すと、保存した会話の ID で続きから再開する
-- 止めているあいだは、閉じた組と同じく `outbox/` と作業表の見回りをしない（残ったファイルは開き直したときに送る）
+1. 左上の **「新しいワークスペース」** から名前と作業フォルダを指定します。
+2. **「役の型」** と担当を選びます。2〜5人で組めます。全員を同じ AI にすることもできます。
+3. **「既定の承認方法」** を確認します。ファイルを編集する場合は **「コードエディタを使用する」** にチェックを入れ、「作成」を押します。
+4. 上部で送信先を選び、依頼を書きます。Enter で宛先と本文を確認し、送信します。改行は Shift+Enter です。
 
-## 試し（開発用）
+| 役の型 | 分担の例 |
+| --- | --- |
+| 開発 | 要件を整理し、実装とレビューを分担する |
+| 調査 | 問いを整理し、調べた内容を検証して資料と照合する |
+| レビュー | 変更箇所を分析し、指摘をまとめてレビューコメントを作る |
+| 修正 | PR の新着を確認し、修正・再レビュー・GitHub 操作を分担する |
+| マダミス制作 | シナリオや仕掛けを作り、矛盾がないか確かめる |
+
+### 担当の回答を見比べる
+
+右上の **「全員表示」** で実装とレビューを横に並べられます。ひとつの回答を詳しく読むときは **「会話表示」** に戻り、担当を選びます。実行記録は「実行の詳細」から確認できます。
+
+![全員表示。左にClaudeの保存処理の説明、右にCodexが確認した点と追加で試したい操作](docs/screenshots/team.png)
+
+- **猫の色と動き**　紫は Claude、水色は Codex です。作業中は走り、待機中は座ります。
+- **左下の残りの利用枠**　接続中の全ワークスペースから、AI と期間ごとに最も高い使用率を採用し、残りを表示します。Claude は5時間と7日、Codex は7日です。未取得は「—」です。
+- **各担当の縦の目盛り**　その担当から届いた使用率です。左下の残りの割合とは読み方が異なります。
+
+## 判断待ち
+
+左の **「判断待ち」** には、複数のワークスペースから届いた依頼が集まります。
+
+- **ユーザーの入力待ち**　「開く」から質問を読み、選択肢や自由入力で答えます。
+- **実行許可待ち**　「実行内容」を展開して操作を確認し、行ごとに「許可」か「拒否」を選びます。ここでの許可は今回の1件だけです。
+
+<img src="docs/screenshots/inbox.png" width="640" alt="判断待ちの一覧。質問の行には開くボタン、実行許可の行には許可・拒否・開くボタンが並ぶ">
+
+作成後も担当ごとに承認方法を変更できます。「代わりに承認」は対応している AI が操作を判断し、必要な場合は人に確認します。**フルアクセス**では、作業フォルダ外の変更やネットワーク利用も可能になります。本人確認が必要で、接続し直すと解除されます。
+
+## 変更の確認と引き継ぎ
+
+| やりたいこと | 操作 |
+| --- | --- |
+| ソースを確認・編集する | 作成時に有効にした「コードエディタ」を右上から開きます。別ウィンドウで未コミットの変更や履歴を確認できます。編集中に外部から変更されると、上書きせずに知らせます |
+| 別の担当に引き継ぐ | 「作業表」→「ダウンロード」で、未完了の項目を先頭に全件を Markdown 形式で保存します |
+| PR の指摘を追う | 「修正」の組で「…」→「PR 監視」から登録します。5分ごとに確認し、新着を監視担当に渡します。GitHub への書き込みは人が判断します |
+| 仮想端末を確認する | 「…」→「仮想端末」から Android Emulator や iOS Simulator を選び、起動や画面取得を行います |
+
+## 更新と再開
+
+アプリを終了し、手元の `agent-dashboard` ディレクトリで実行します。
+
+```sh
+git pull --ff-only
+scripts/setup.sh --replace-app
+open "/Applications/Agent Dashboard.app"
+```
+
+既存の組を **「つなぎ直す」** と、保存済みの会話 ID があれば、その会話を再開します。作業表からは担当自身の作業中の項目と、組の未完了一覧を渡します。アプリの起動前に交わした発言は、会話画面には表示されません。
+
+全員が待機し、判断待ちや未送信の連絡などがない状態が5分続くと、メモリを空けるため接続を閉じます。監視対象の PR が開いている間は、その組を自動停止しません。
+
+<details>
+<summary>保存先と担当間の連絡</summary>
+
+- ワークスペースの設定と会話 ID は `~/Library/Application Support/AgentDashboard/direct-pairs.json`、作業表は同じ場所の `work-board.json` に保存します。
+- 会話の記録は各 CLI が管理します。ワークスペースを一覧から外しても、各 CLI の履歴は削除しません。
+- 連絡用のスクリプトは `~/.claude/agent-dashboard/scripts/` に置きます。既存の内容と異なる場合は、置き換え前に日時付きの控えを作ります。
+- アプリは Claude Code の起動時に、同梱の `notify.sh`、`set-task.sh`、`board.sh`、`deliver.sh`、`plan.sh` を実行許可の対象として指定します。
+- 担当は `notify.sh` に宛先の役（`a`〜`e`）と本文を渡します。アプリは組ごとの一時領域にある `outbox/` を約0.7秒ごとに確認し、受け取れる担当へ古い順に送ります。
+- 送信中の伝言は `outbox/sending/` に移します。届いたか分からない伝言は自動で再送せず、`outbox/failed/` に退避します。形式が不正なものや64 KiBを超えるものも退避対象です。
+- アプリから起動する Codex ではプラグインを無効にし、設定に `node_repl` があるときはそれも無効にします。通常の Codex で使えるプラグインの機能が、アプリ内では使えない場合があります。
+
+</details>
+
+<details>
+<summary>開発者向けの動作確認</summary>
+
+次の検査には模擬の Claude・Codex を使います。
 
 ```sh
 swift build
-.build/debug/dashboard-dump --hub-mock-probe "$PWD/scripts/mock-claude.py" "$PWD/scripts/mock-codex.py"   # 本物を使わない
+.build/debug/dashboard-dump --hub-mock-probe "$PWD/scripts/mock-claude.py" "$PWD/scripts/mock-codex.py"
 .build/debug/dashboard-dump --claude-mock-probe "$PWD/scripts/mock-claude.py"
 .build/debug/dashboard-dump --codex-mock-probe "$PWD/scripts/mock-codex.py"
-.build/debug/dashboard-dump --onboarding-probe   # 準備の画面の、台本の確かめと配置（一時フォルダだけを使う）
+.build/debug/dashboard-dump --onboarding-probe
 ```
 
-`--claude-probe`・`--codex-probe`・`--relay-real-probe`（本物の子が `notify.sh` を動かせるか）・`--image-real-probe <空のフォルダ>`（Codex が生成した画像を、直接の組の履歴から Claude に渡して読めるか）・`--partner-real-probe <空のフォルダ>`（`Factory.live` の形で起動し、送り方を言わずに「相方に ping とだけ伝えて」と頼んで、相方宛ての1件ができるか。`PARTNER_PROBE_ONLY=claude|codex` で片方だけ）は本物を動かし、それぞれの利用枠を少し使う。
+`--claude-probe`、`--codex-probe`、`--relay-real-probe`、`--image-real-probe`、`--partner-real-probe` は実際の AI を起動し、利用枠を消費します。画像や連携の検査には空の作業フォルダを用意してください。
 
-## 未確認のこと
-
-- Finder から開いたとき、Claude・Codex が中で使う道具（git など）が見つかるか（PATH が短い）
-- 別の Mac での公証なしの開き方
+</details>
 
 ## ライセンス
 
-MIT（[LICENSE](LICENSE)）
+[MIT](LICENSE)
