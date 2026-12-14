@@ -346,3 +346,103 @@ func roleSettingsProbe(base: URL, folder: URL, factory: DirectSource.Factory) as
         }
     } catch { check(false, "調査の5人の起動指定: \(error)") }
 }
+
+func memberAccessProbe(base: URL, folder: URL, factory: DirectSource.Factory, mockCodex: String) async {
+    print("== 担当だけの承認方法")
+    func make(_ name: String, confirm: Bool, supported: Bool) -> PairHub {
+        var f = factory
+        f.supportsDelegation = { _ in supported }
+        f.authenticateFullAccess = { _ in confirm }
+        f.autoAllowReadOnly = true
+        let root = base.appendingPathComponent(name)
+        return PairHub(sources: [DirectSource(store: PairStore(url: root.appendingPathComponent("pairs.json")),
+                                              factory: f, workRoot: root, board: nil)])
+    }
+    let hub = make("access", confirm: true, supported: true)
+    func member(_ role: String, in source: PairHub) async -> MemberState? {
+        await source.snapshot().pairs.first?.members.first { $0.target.role == role }
+    }
+    func ready(_ source: PairHub, supported: Bool) async -> Bool {
+        await until(12) {
+            let members = await source.snapshot().pairs.first?.members ?? []
+            return members.count == 2 && members.allSatisfy {
+                $0.status == .idle && $0.connection == .connected && $0.supportsDelegation == supported
+            }
+        }
+    }
+    do {
+        let denied = make("unsupported", confirm: false, supported: false)
+        let deniedID = try await denied.createDirectPair(name: "unsupported", folder: folder)
+        guard await ready(denied, supported: false), let t = await member("b", in: denied)?.target else { throw PairHubError.notFound }
+        for access in [MemberAccess.delegated, .full] {
+            do { try await denied.setDirectAccess(t, access: access); check(false, "非対応・本人確認の取消を受けてしまった") }
+            catch { check(await member("b", in: denied)?.target == t, "非対応・本人確認の取消なら元のつなぎを維持") }
+        }
+        try await denied.removeDirectPair(deniedID)
+
+        var unsupported = factory
+        unsupported.supportsDelegation = { _ in true }
+        unsupported.codex = { CodexConnection(executable: mockCodex, environment: $0.merging(["MOCK_REJECT_DELEGATION": "1"]) { $1 }) }
+        let root = base.appendingPathComponent("rejected")
+        let rejecting = PairHub(sources: [DirectSource(store: PairStore(url: root.appendingPathComponent("pairs.json")),
+                                                      factory: unsupported, workRoot: root, board: nil)])
+        let otherID = try await rejecting.createDirectPair(name: "rejected", folder: folder)
+        guard await ready(rejecting, supported: true), let first = await member("b", in: rejecting) else { throw PairHubError.notFound }
+        try await rejecting.setDirectAccess(first.target, access: .delegated)
+        check(await until(10) {
+            guard let b = await member("b", in: rejecting) else { return false }
+            return b.connection != .connected && b.connection != .connecting && b.access == nil
+        }, "代行が有効にならなければ接続を止める")
+        try await rejecting.openDirectPair(otherID)
+        check(await until(10) {
+            guard let b = await member("b", in: rejecting) else { return false }
+            return b.connection == .connected && !b.supportsDelegation
+        }, "代行が非対応の担当は選択不可")
+        try await rejecting.removeDirectPair(otherID)
+
+        let id = try await hub.createDirectPair(name: "access", folder: folder)
+        guard await ready(hub, supported: true) else { throw PairHubError.notFound }
+        for (mode, claude, codex) in [(MemberAccess.ask, "default", "workspace-write/on-request/user"),
+                                      (.delegated, "auto", "workspace-write/on-request/auto_review"),
+                                      (.full, "bypassPermissions", "danger-full-access/never/user")] {
+            for (role, other, expected) in [("a", "b", claude), ("b", "a", codex)] {
+                guard let before = await member(role, in: hub), let partner = await member(other, in: hub) else { throw PairHubError.notFound }
+                try await hub.setDirectAccess(before.target, access: mode)
+                guard await ready(hub, supported: true), let after = await member(role, in: hub) else { throw PairHubError.notFound }
+                check(after.access == mode && after.target.generation != before.target.generation, "\(role) の承認方法を変更")
+                check(await member(other, in: hub)?.target == partner.target, "相方の接続を変えない")
+                do { try await hub.setDirectAccess(before.target, access: .full); check(false, "古い宛先を受けてしまった") }
+                catch { check(error as? PairHubError == .staleTarget, "古い宛先は断る") }
+                let count = await hub.history(pairId: id).count
+                try await hub.send("access-settings", to: after.target)
+                check(await until(10) {
+                    await hub.history(pairId: id).dropFirst(count).contains { $0.from != .user && $0.text == expected }
+                }, "\(role) で実際に受けた起動指定を照合（\(mode.rawValue)）")
+                guard await ready(hub, supported: true) else { throw PairHubError.notFound }
+            }
+            if mode == .delegated {
+                guard let b = await member("b", in: hub) else { throw PairHubError.notFound }
+                try await hub.setDirectAccess(b.target, access: nil)
+                guard await ready(hub, supported: true) else { throw PairHubError.notFound }
+                check(await member("b", in: hub)?.access == nil, "組の設定に戻す")
+                check(await member("a", in: hub)?.access == .delegated, "相方の個別設定は維持")
+            }
+            if mode == .ask {
+                try await hub.setDirectTurboMode(id, on: true)
+                guard let a = await member("a", in: hub) else { throw PairHubError.notFound }
+                try await hub.send("permission-settings", to: a.target)
+                guard await until(8, { await member("a", in: hub)?.pending.count == 1 }),
+                      let pending = await member("a", in: hub)?.pending.first else { throw PairHubError.changedQuestion }
+                check(pending.workspaceRule == nil, "人の承認なら組のターボ中も自動許可せず、組への許可登録も出さない")
+                do { try await hub.setDirectAccess(pending.key.target, access: .full); check(false, "答え待ちに切り替えた") }
+                catch { check(error as? PairHubError == .changedStatus, "答え待ちの切り替えを断る") }
+                try await hub.decide(pending.key, allow: false)
+                guard await ready(hub, supported: true) else { throw PairHubError.notFound }
+            }
+        }
+        try await hub.openDirectPair(id)
+        guard await ready(hub, supported: true) else { throw PairHubError.notFound }
+        check(await hub.snapshot().pairs.first?.members.allSatisfy { $0.access == nil } == true, "つなぎ直すと両方ともフルアクセス解除")
+        try await hub.removeDirectPair(id)
+    } catch { check(false, "担当別の承認方法の検査に失敗（\(error)）") }
+}

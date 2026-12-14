@@ -19,7 +19,8 @@ def readline():
     line = sys.stdin.buffer.readline()
     return json.loads(line) if line else None
 
-def init(): emit({"type": "system", "subtype": "init", "session_id": "mock-session", "claude_code_version": "mock", "tools": ["Bash"]})
+permission_mode = args[args.index("--permission-mode") + 1] if "--permission-mode" in args else "default"
+def init(): emit({"type": "system", "permissionMode": permission_mode, "subtype": "init", "session_id": "mock-session", "claude_code_version": "mock", "tools": ["Bash"]})
 def text(t): return {"type": "assistant", "message": {"content": [{"type": "text", "text": t}]}}
 def result(err=False): emit({"type": "result", "subtype": "success", "is_error": err, "result": "ok"})
 def request(rid, tool, inp, subtype="can_use_tool"):
@@ -54,6 +55,12 @@ elif sc == "pair":
             imgs = [b for b in content if b.get("type") == "image"]
             png = all(base64.b64decode(b["source"]["data"]).startswith(b"\x89PNG") and b["source"]["media_type"] == "image/png" for b in imgs)
             emit(text(f"image={len(imgs)} png={png}")); result()
+        elif content == "access-settings":
+            emit(text(permission_mode)); result()
+        elif content == "permission-settings":
+            request("perm-access", "Bash", {"command": "ls"})
+            readline()
+            emit(text("answered")); result()
         elif content == "role-settings":
             model = args[args.index("--model") + 1] if "--model" in args else "default"
             effort = args[args.index("--effort") + 1] if "--effort" in args else "default"

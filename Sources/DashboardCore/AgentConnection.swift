@@ -37,6 +37,10 @@ public protocol AgentConnection: AnyObject {
     var isStopped: Bool { get }
 }
 
+protocol MemberAccessConnection: AgentConnection {
+    func start(folder: URL, resume: String?, access: MemberAccess?) throws
+}
+
 extension AgentConnection {
     /// 理由を返せないつなぎの既定（Codex の decline は理由を持たない形のため。理由を足せるかは未確認）
     public func deny(requestId: String, generation: Int, reason: String) throws {

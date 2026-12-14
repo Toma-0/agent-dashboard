@@ -32,7 +32,7 @@ def status(t, flags=None):
 def message(text): note("item/completed", {"threadId": "T1", "turnId": "U1", "completedAtMs": 0, "item": {"type": "agentMessage", "id": "m", "text": text}})
 def turn_done(st="completed"): note("turn/completed", {"threadId": "T1", "turn": {"id": "U1", "status": st}})
 
-SANDBOX = {"read-only": {"type": "readOnly", "networkAccess": False},
+SANDBOX = {"danger-full-access": {"type": "dangerFullAccess"}, "read-only": {"type": "readOnly", "networkAccess": False},
            "workspace-write": {"type": "workspaceWrite", "writableRoots": [], "networkAccess": False, "excludeTmpdirEnvVar": False, "excludeSlashTmp": False}}
 
 def handshake(rate_limits=True, limits=None):
@@ -42,6 +42,8 @@ def handshake(rate_limits=True, limits=None):
     m = read()  # initialized
     m = read()
     p = m["params"]
+    global access_settings
+    access_settings = "/".join([p["sandbox"], p["approvalPolicy"], p.get("approvalsReviewer", "user")])
     if sc == "instructions":
         # 受け取った指示文を作業フォルダに書く（試しが照らし合わせる）
         with open(os.path.join(here, "start-params.json"), "w") as f:
@@ -49,13 +51,14 @@ def handshake(rate_limits=True, limits=None):
                        "developerInstructions": p.get("developerInstructions"),
                        "hasModel": "model" in p, "model": p.get("model")}, f, ensure_ascii=False)
     r = {"thread": {"id": p.get("threadId", "T1")}, "model": "mock-model", "cwd": p["cwd"],
-         "sandbox": SANDBOX[p["sandbox"]], "approvalPolicy": p["approvalPolicy"], "approvalsReviewer": "user"}
+         "sandbox": SANDBOX[p["sandbox"]], "approvalPolicy": p["approvalPolicy"], "approvalsReviewer": p.get("approvalsReviewer", "user")}
     if sc == "weak-sandbox": r["sandbox"] = {"type": "dangerFullAccess"}
     if sc == "network-on": r["sandbox"] = dict(SANDBOX[p["sandbox"]], networkAccess=True)
     if sc == "outside-root": r["sandbox"] = dict(SANDBOX["workspace-write"], writableRoots=["/"])
     if sc == "wrong-cwd": r["cwd"] = "/"
     if sc == "weak-policy": r["approvalPolicy"] = "never"
     if sc == "granular-policy": r["approvalPolicy"] = {"granular": {"sandbox_approval": True, "rules": True, "skill_approval": True, "request_permissions": True, "mcp_elicitations": True}}
+    if os.environ.get("MOCK_REJECT_DELEGATION"): r["approvalsReviewer"] = "user"
     if sc == "auto-reviewer": r["approvalsReviewer"] = "auto_review"
     if sc == "resume-mismatch": r["thread"] = {"id": "OTHER"}
     reply(m, r)
@@ -307,7 +310,9 @@ elif sc == "pair":
             continue
         reply(m, {"turn": {"id": "U1"}}); status("active")
         imgs = [i for i in m["params"]["input"] if i.get("type") == "localImage"]
-        if text == "role-settings":
+        if text == "access-settings":
+            message(access_settings)
+        elif text == "role-settings":
             message("codex/" + m["params"].get("effort", "default"))
         elif "つながりの確かめ" in text:
             # 開いたときの ping・pong（#17）: 届いた印で、本物の notify.sh を通して Claude に pong を返す（MOCK_NO_PONG なら返さない）

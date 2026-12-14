@@ -1,5 +1,6 @@
 import Foundation
 import SwiftUI
+import LocalAuthentication
 import DashboardCore
 
 /// 直接の組（アプリが Claude と Codex を子として動かす組）の画面用のモデル（186番 追記3）。
@@ -37,6 +38,12 @@ final class DirectModel: ObservableObject {
 
     init(hub: PairHub? = nil) {
         var factory = DirectSource.Factory.live
+        factory.authenticateFullAccess = { target in
+            let context = LAContext()
+            guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: nil) else { return false }
+            let reason = "\(target.agent.rawValue)（\(target.role ?? "")）に今回の接続だけフルアクセスを許可します。"
+            return (try? await context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason)) == true
+        }
         factory.openPullWatchPairs = { [weak watches] in watches?.openPairIDs ?? [] }
         self.hub = hub ?? PairHub(sources: [DirectSource(factory: factory)])
     }
@@ -328,6 +335,17 @@ final class DirectModel: ObservableObject {
             guard let latest = member(role, in: pairs.first { $0.id == pairId }), latest.target == seen,
                   latest.connection == .connected else { throw PairHubError.staleTarget }
             try await hub.interrupt(seen)
+        }
+    }
+
+    func setAccess(_ target: TargetKey, _ access: MemberAccess?) {
+        run { [self] in
+            guard selectedPairID == target.pairId, let role = target.role,
+                  await confirmedTarget(pairId: target.pairId, role: role, seen: target) != nil else {
+                throw PairHubError.staleTarget
+            }
+            try await hub.setDirectAccess(target, access: access)
+            await refresh()
         }
     }
 

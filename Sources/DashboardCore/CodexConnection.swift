@@ -6,7 +6,7 @@ import Foundation
 ///   この型の状態も LineProcess の queue の列の中でだけ触る。
 /// - 知らない種類の要求（ログインの更新など）は、つなぎを止めずに「できません」と返して続ける。数は unknownRequests に残す
 /// - 会話を始めたら、返ってきた作業場所・隔離の範囲・承認の方針を照らし合わせ、頼んだより弱ければ送らずに止める（175番 必須3）
-public final class CodexConnection: AgentConnection, @unchecked Sendable {
+public final class CodexConnection: AgentConnection, MemberAccessConnection, @unchecked Sendable {
     static let knownPaths = [
         "/opt/homebrew/bin/codex",
         "/usr/local/bin/codex",
@@ -23,6 +23,26 @@ public final class CodexConnection: AgentConnection, @unchecked Sendable {
     public static func findExecutable() -> String? {
         LineProcess.find("codex", knownPaths: knownPaths)
     }
+
+    static let supportsDelegation: Bool = {
+        guard let path = findExecutable() else { return false }
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        do {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: false)
+            defer { try? fm.removeItem(at: dir) }
+            _ = try runProcess(path, ["app-server", "generate-json-schema", "--experimental", "--out", dir.path], timeout: 12)
+            for file in ["ThreadStartParams.json", "ThreadResumeParams.json"] {
+                let data = try Data(contentsOf: dir.appendingPathComponent("v2").appendingPathComponent(file))
+                guard let schema = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let fields = schema["properties"] as? [String: Any], fields["approvalsReviewer"] != nil,
+                      let defs = schema["definitions"] as? [String: Any],
+                      let reviewer = defs["ApprovalsReviewer"] as? [String: Any],
+                      (reviewer["enum"] as? [String])?.contains("auto_review") == true else { return false }
+            }
+            return true
+        } catch { return false }
+    }()
 
     public let events: AsyncStream<ConnectionEvent>
     public let generation: Int
@@ -55,8 +75,9 @@ public final class CodexConnection: AgentConnection, @unchecked Sendable {
 
     private let continuation: AsyncStream<ConnectionEvent>.Continuation
     private let executable: String?
-    private let sandbox: String
-    private let approvalPolicy: String
+    private var sandbox: String
+    private var approvalPolicy: String
+    private var access: MemberAccess?
     private let model: String?
     private let developerInstructions: String?
     private let environment: [String: String]
@@ -113,9 +134,18 @@ public final class CodexConnection: AgentConnection, @unchecked Sendable {
 
     /// 起動して、会話を始める（resume があればその threadId の会話を再開する）。会話の用意と照らし合わせが済むまで待つ
     public func start(folder: URL, resume threadId: String?) throws {
+        try start(folder: folder, resume: threadId, access: nil)
+    }
+
+    func start(folder: URL, resume threadId: String?, access: MemberAccess?) throws {
         try proc.queue.sync {
             guard !started else { throw ConnectionError.alreadyStarted }
             started = true
+            self.access = access
+            if access == .full {
+                sandbox = "danger-full-access"
+                approvalPolicy = "never"
+            }
         }
         guard let executable else {
             proc.finishWithoutProcess("見つからない")
@@ -131,6 +161,7 @@ public final class CodexConnection: AgentConnection, @unchecked Sendable {
                                                 "capabilities": ["experimentalApi": true]])
             try proc.write(["method": "initialized"])
             var params: [String: Any] = ["cwd": folder.path, "sandbox": sandbox, "approvalPolicy": approvalPolicy]
+            params["approvalsReviewer"] = access == .delegated ? "auto_review" : "user"
             if let model { params["model"] = model }
             if let developerInstructions { params["developerInstructions"] = developerInstructions }
             let opened: [String: Any]
@@ -351,6 +382,13 @@ public final class CodexConnection: AgentConnection, @unchecked Sendable {
         guard let want = Self.realPath(folder.path), let cwd = opened["cwd"] as? String, Self.realPath(cwd) == want else {
             return "作業場所がちがう・確かめられない"
         }
+        if access == .full {
+            guard let box = opened["sandbox"] as? [String: Any], box["type"] as? String == "dangerFullAccess",
+                  opened["approvalPolicy"] as? String == "never", opened["approvalsReviewer"] as? String == "user" else {
+                return "フルアクセスの適用を確認できませんでした"
+            }
+            return nil
+        }
         guard let allowedTypes = Self.allowedSandboxTypes[sandbox],
               let box = opened["sandbox"] as? [String: Any], let type = box["type"] as? String, allowedTypes.contains(type),
               box["networkAccess"] as? Bool == false else {
@@ -366,7 +404,10 @@ public final class CodexConnection: AgentConnection, @unchecked Sendable {
               let gotRank = Self.approvalRank[got], gotRank <= wantRank else {
             return "承認の方針が頼んだより弱い・確かめられない"
         }
-        guard opened["approvalsReviewer"] as? String == "user" else {
+        let reviewer = opened["approvalsReviewer"] as? String
+        if access == .delegated {
+            guard reviewer == "auto_review", got == "on-request" else { return "代わりに承認の適用を確認できませんでした" }
+        } else if reviewer != "user" {
             return "承認の判断がユーザーに来ない設定になっている"
         }
         return nil

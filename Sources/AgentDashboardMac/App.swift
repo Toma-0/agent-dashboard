@@ -534,7 +534,7 @@ struct DashboardView: View {
                     .labelsHidden()
                     .controlSize(.small)
                     .fixedSize()
-                    .help("オート: 「今回だけ許可」できる確認のうち、注意の印が付くものと作業フォルダの外のもの以外をアプリが許可します。ターボ: オートに足して、作業フォルダの中で消す・移す、git の手元の書き換え（push は除く）、中の隠しファイル（.git・.env・AI の設定は除く）、/tmp の読み書き、外を読むだけ（鍵の置き場は除く）もアプリが許可します。アプリを開き直すとオフに戻ります")
+                    .help("担当ごとの指定がある場合は、その指定が優先されます。オート: 「今回だけ許可」できる確認のうち、注意の印が付くものと作業フォルダの外のもの以外をアプリが許可します。ターボ: オートに足して、作業フォルダの中で消す・移す、git の手元の書き換え（push は除く）、中の隠しファイル（.git・.env・AI の設定は除く）、/tmp の読み書き、外を読むだけ（鍵の置き場は除く）もアプリが許可します。アプリを開き直すとオフに戻ります")
                 }
                 if !pair.workspaceRules.isEmpty {
                     // 「このワークスペースでは許可」で覚えた種類（#130）。選ぶと外す
@@ -591,6 +591,7 @@ struct DashboardView: View {
                                     }
                                     .accessibilityLabel("\(name) の最新の画像を拡大・送信")
                                 }
+                                MemberAccessMenu(member: member, name: name, choose: direct.setAccess)
                                 MemberModelMenu(member: member, name: name) { direct.setModel(role, model: $0) }
                                 MemberHistoryButton(kind: member.target.agent, messages: direct.messages, target: member.target,
                                                     title: name, sameKind: pair.hasRepeatedDirectKind)

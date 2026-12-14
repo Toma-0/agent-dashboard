@@ -656,6 +656,7 @@ if CommandLine.arguments.contains("--hub-mock-probe"), let index = CommandLine.a
         claude: { ClaudeConnection(executable: mockClaude, extraArgs: ["--scenario", "pair"] + DirectSource.modelArgs(environment: $0), environment: $0) },
         codex: { CodexConnection(executable: mockCodex, model: DirectSource.model(environment: $0), environment: $0) })
     await roleSettingsProbe(base: base, folder: folder, factory: factory)
+    await memberAccessProbe(base: base, folder: folder, factory: factory, mockCodex: mockCodex)
     let workRoot = base.appendingPathComponent("work")
     // 役の型は一時フォルダから読む（ユーザーさんの presets を読まない。無いので、アプリに入っている型だけ）
     let direct = DirectSource(store: PairStore(url: storeURL), factory: factory, workRoot: workRoot,

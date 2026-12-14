@@ -5,7 +5,7 @@ import Foundation
 ///   この指定は `--help` に単独の説明が無く、版が上がると変わるおそれがある（161番 4節）。
 /// - 子プロセスの動かし方・書き込みの期限・止め方・順番の決まりは LineProcess（共通）。
 ///   この型の状態も LineProcess の queue の列の中でだけ触る。
-public final class ClaudeConnection: AgentConnection, @unchecked Sendable {
+public final class ClaudeConnection: AgentConnection, MemberAccessConnection, @unchecked Sendable {
     static let knownPaths = [
         NSHomeDirectory() + "/.local/bin/claude",
         "/opt/homebrew/bin/claude",
@@ -23,6 +23,12 @@ public final class ClaudeConnection: AgentConnection, @unchecked Sendable {
         LineProcess.find("claude", knownPaths: knownPaths)
     }
 
+    static let supportsDelegation: Bool = {
+        guard let path = findExecutable(), let help = try? runProcess(path, ["--help"], timeout: 8),
+              let start = help.range(of: "--permission-mode ") else { return false }
+        return help[start.upperBound...].components(separatedBy: "\n  --")[0].contains("\"auto\"")
+    }()
+
     public let events: AsyncStream<ConnectionEvent>
     public let generation: Int
     /// 標準エラーに出た量（中身は読まない）
@@ -39,6 +45,7 @@ public final class ClaudeConnection: AgentConnection, @unchecked Sendable {
     private let continuation: AsyncStream<ConnectionEvent>.Continuation
     private let executable: String?
     private let extraArgs: [String]
+    private var access: MemberAccess?
     private let environment: [String: String]
     private let proc = LineProcess(label: "ClaudeConnection")
 
@@ -63,9 +70,14 @@ public final class ClaudeConnection: AgentConnection, @unchecked Sendable {
     }
 
     public func start(folder: URL, resume sessionId: String?) throws {
+        try start(folder: folder, resume: sessionId, access: nil)
+    }
+
+    func start(folder: URL, resume sessionId: String?, access: MemberAccess?) throws {
         try proc.queue.sync {
             guard !started else { throw ConnectionError.alreadyStarted }
             started = true
+            self.access = access
         }
         guard let executable else {
             proc.finishWithoutProcess("見つからない")
@@ -75,6 +87,12 @@ public final class ClaudeConnection: AgentConnection, @unchecked Sendable {
                     "--permission-prompts", "host", "--permission-prompt-tool", "stdio"]
         if let sessionId { args += ["--resume", sessionId] }
         args += extraArgs
+        switch access {
+        case .ask: args += ["--permission-mode", "default"]
+        case .delegated: args += ["--permission-mode", "auto"]
+        case .full: args += ["--permission-mode", "bypassPermissions"]
+        case nil: break
+        }
         do { try proc.start(executable: executable, arguments: args, folder: folder, environment: environment) } catch {
             proc.finishWithoutProcess("起動できなかった")
             throw error
@@ -225,6 +243,19 @@ public final class ClaudeConnection: AgentConnection, @unchecked Sendable {
         switch json["type"] as? String {
         case "system":
             if json["subtype"] as? String == "init", let sessionId = json["session_id"] as? String {
+                if let access {
+                    let mode = json["permissionMode"] as? String
+                    let expected: [String]
+                    switch access {
+                    case .ask: expected = ["manual", "default"]
+                    case .delegated: expected = ["auto"]
+                    case .full: expected = ["bypassPermissions"]
+                    }
+                    guard let mode, expected.contains(mode) else {
+                        proc.fail("指定した承認方法の適用を確認できませんでした")
+                        return
+                    }
+                }
                 continuation.yield(.started(sessionId: sessionId, version: json["claude_code_version"] as? String,
                                             tools: json["tools"] as? [String] ?? []))
             }

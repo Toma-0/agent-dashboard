@@ -336,6 +336,97 @@ struct TaskProgressRing: View {
     }
 }
 
+struct MemberAccessMenu: View {
+    let member: MemberState
+    let name: String
+    let choose: (TargetKey, MemberAccess?) -> Void
+    @State private var confirming: TargetKey?
+    @State private var showing = false
+
+    private var disabled: Bool {
+        member.connection != .connected || member.status != .idle || !member.pending.isEmpty
+    }
+
+    private func detail(_ access: MemberAccess) -> String {
+        switch access {
+        case .ask:
+            return "AI から届く実行の確認に自分で回答します。"
+        case .delegated:
+            guard member.supportsDelegation else { return "この接続では対応を確認できません。" }
+            return "\(member.target.agent == .claude ? "Claude" : "Codex") が対応する操作の承認を判断し、必要な場合は人に確認します。"
+        case .full:
+            return "作業場所の外のファイルやネットワークにもアクセスできます。本人確認が必要です。"
+        }
+    }
+
+    var body: some View {
+        Button { showing = true } label: {
+            Image(systemName: member.access.map(icon) ?? "person.2")
+                .foregroundStyle(member.access == .full ? Color.orange : DashboardTheme.sky)
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .help(disabled ? "待機中に変更できます" : "\(name) の承認（\(member.access?.rawValue ?? "組の設定")）")
+        .accessibilityLabel("\(name) の承認（\(member.access?.rawValue ?? "組の設定")）")
+        .popover(isPresented: $showing) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("\(name) の承認").font(.headline)
+                Text("変更時はこの担当だけつなぎ直します。個別の指定は次の再接続で解除されます。")
+                    .font(.caption).foregroundStyle(.secondary)
+                Divider()
+                ForEach(MemberAccess.allCases, id: \.self) { access in
+                    Button {
+                        showing = false
+                        if access == .full { confirming = member.target }
+                        else { choose(member.target, access) }
+                    } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: icon(access)).frame(width: 18)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(access.rawValue).fontWeight(.medium)
+                                Text(detail(access)).font(.caption).foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer()
+                            if member.access == access { Image(systemName: "checkmark") }
+                        }
+                        .foregroundStyle(access == .full ? Color.orange : Color.primary)
+                        .padding(.vertical, 4)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(disabled || member.access == access || (access == .delegated && !member.supportsDelegation))
+                }
+                Divider()
+                Button(member.access == nil ? "組の設定を使用中" : "組の設定に戻す") {
+                    showing = false
+                    choose(member.target, nil)
+                }
+                .disabled(disabled || member.access == nil)
+            }
+            .padding(16)
+            .frame(width: 350)
+        }
+        .onChange(of: member.target) { _, _ in showing = false; confirming = nil }
+        .alert("フルアクセスを許可しますか？", isPresented: Binding(
+            get: { confirming != nil }, set: { if !$0 { confirming = nil } }
+        ), presenting: confirming) { target in
+            Button("本人確認に進む") { choose(target, .full) }
+            Button("キャンセル", role: .cancel) {}
+        } message: { target in
+            Text("\(target.agent.rawValue)（\(target.role ?? "")）が作業場所の外のファイルを変更し、ネットワークを利用できるようになります。外部への送信や削除も確認なしで実行される場合があります。この接続だけに適用し、つなぎ直すと解除します。")
+        }
+    }
+
+    private func icon(_ access: MemberAccess) -> String {
+        switch access {
+        case .ask: "hand.raised"
+        case .delegated: "checkmark.shield"
+        case .full: "exclamationmark.shield.fill"
+        }
+    }
+}
+
 /// 人のモデルを選ぶボタン（#135）。押すと選べるモデルが出て、選ぶとその人だけ会話の続きからつなぎ直す。
 /// 作業中・答え待ち・起動中は押せない（閉じている・切れているときは選んだものを覚えて、次に開いたときから使う）
 struct MemberModelMenu: View {

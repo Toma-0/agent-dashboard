@@ -99,6 +99,13 @@ public enum MemberConnection: Equatable, Sendable {
     case failed(String)
 }
 
+/// 組の設定を個別に上書きする。この接続だけで使い、保存しない。
+public enum MemberAccess: String, CaseIterable, Sendable {
+    case ask = "承認を求める"
+    case delegated = "代わりに承認"
+    case full = "フルアクセス"
+}
+
 /// 組の中の1人の様子
 public struct MemberState: Equatable, Sendable {
     public let target: TargetKey
@@ -118,6 +125,8 @@ public struct MemberState: Equatable, Sendable {
     public var model: String? = nil
     /// 直接の組だけ。選べるモデル（決まりのまま＝nil は含めない。Codex は届くまで空）
     public var models: [String] = []
+    public var access: MemberAccess? = nil
+    public var supportsDelegation = false
     /// 直接の組だけ。AI が plan.sh で見せた、これから動かす予定の命令（#132）。書いた順
     public var plan: [PlanItem] = []
 }
@@ -278,6 +287,7 @@ public protocol ManagedPairSource: PairSource {
     func renamePair(_ pairId: String, name: String) async throws
     /// 人のモデルを変える（#135。nil は決まりに戻す）。開いていれば、その人だけ会話の続きからつなぎ直す
     func setModel(_ target: TargetKey, model: String?) async throws
+    func setAccess(_ target: TargetKey, access: MemberAccess?) async throws
     /// オートモードを切り替える（#130）。保存しない（アプリを開き直すと切れる）
     func setAutoMode(_ pairId: String, on: Bool) async throws
     /// ターボモードを切り替える。オンにするとオートモードもオン。保存しない
@@ -413,6 +423,10 @@ public actor PairHub {
     /// 人のモデルを変える（#135。保存も変える）
     public func setDirectModel(_ target: TargetKey, model: String?) async throws {
         try await managed(target.pairId).setModel(target, model: model)
+    }
+
+    public func setDirectAccess(_ target: TargetKey, access: MemberAccess?) async throws {
+        try await managed(target.pairId).setAccess(target, access: access)
     }
 
     /// 予定の命令をまとめて承認する（#132）
