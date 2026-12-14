@@ -13,6 +13,7 @@ final class DirectModel: ObservableObject {
     @Published private(set) var sourceErrors: [PairOrigin: String] = [:]
     /// 選んでいる組の履歴（開いているあいだの分）
     @Published private(set) var messages: [PairMessage] = []
+    private(set) var conversationOrder: [Int] = []
     @Published var selectedPairID: String?
     /// 選んでいる人の役の名前（a・b）。同じ種類が2人いても見分けられるよう、種類ではなく役で持つ（#27）
     @Published var selectedRole = "a"
@@ -92,7 +93,13 @@ final class DirectModel: ObservableObject {
         if let id = selectedPairID {
             if pairs.contains(where: { $0.id == id }) {
                 let history = await hub.history(pairId: id)
-                if selectedPairID == id, messages != history { messages = history }
+                if selectedPairID == id, messages != history {
+                    // 送達の確認を待つ間に返答が先に記録されることがある。
+                    conversationOrder = history.indices.sorted {
+                        (history[$0].date ?? .distantPast) < (history[$1].date ?? .distantPast)
+                    }
+                    messages = history
+                }
             } else {
                 select(nil)
             }
@@ -106,6 +113,7 @@ final class DirectModel: ObservableObject {
         if let current = selectedPairID { drafts[current] = Self.filled(draft) ? draft : nil }
         selectedPairID = pairId
         draft = pairId.flatMap { drafts[$0] } ?? ""
+        conversationOrder = []
         messages = []
         clearFeedback()
         Task { await refresh() }

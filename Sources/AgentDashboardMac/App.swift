@@ -174,6 +174,7 @@ struct DashboardView: View {
 
     @State private var sidebarVisible = true
     @State private var overview = false
+    @State private var teamConversation = true
 
     private var conversationContent: some View {
         HStack(spacing: 0) {
@@ -329,6 +330,8 @@ struct DashboardView: View {
         .onChange(of: direct.selectedPairID) { _, _ in
             openedImage = nil
             openedFile = nil
+            teamConversation = true
+            overview = false
             if direct.member(direct.selectedRole) == nil {
                 direct.selectedRole = direct.selectedPair?.members.first?.target.role ?? "a"
             }
@@ -565,6 +568,7 @@ struct DashboardView: View {
 
     private func selectMember(_ role: String) {
         guard !direct.composing, !direct.sending, !role.isEmpty else { return }
+        teamConversation = false
         direct.selectedRole = role
         focusRequest += 1
     }
@@ -573,7 +577,7 @@ struct DashboardView: View {
         HStack(spacing: 7) {
             ForEach(orderedMembers(pair), id: \.target) { member in
                 let role = member.target.role ?? ""
-                let chosen = direct.selectedRole == role
+                let chosen = (overview || !teamConversation) && direct.selectedRole == role
                 let name = pair.displayName(member.target)
                 let tint = member.pending.isEmpty
                     ? (member.target.agent == .claude ? DashboardTheme.violet : DashboardTheme.sky)
@@ -606,18 +610,44 @@ struct DashboardView: View {
     }
 
     private func memberBar(_ pair: PairState) -> some View {
-        HStack(spacing: 10) {
-            ViewThatFits(in: .horizontal) {
-                memberTabs(pair, compact: false)
-                memberTabs(pair, compact: true)
-                Menu {
-                    ForEach(orderedMembers(pair), id: \.target) { member in
-                        Button(pair.displayName(member.target)) { selectMember(member.target.role ?? "") }
+        let showingTeam = teamConversation && !overview
+        return HStack(spacing: 10) {
+            Button {
+                teamConversation = true
+                overview = false
+            } label: {
+                Label("全体", systemImage: "bubble.left.and.bubble.right")
+                    .font(.system(size: 13, weight: .semibold))
+                    .padding(.horizontal, 12).frame(height: 35)
+                    .foregroundStyle(showingTeam ? DashboardTheme.sky : DashboardTheme.muted)
+                    .background(DashboardTheme.sky.opacity(showingTeam ? 0.13 : 0), in: Capsule())
+                    .overlay(Capsule().strokeBorder(DashboardTheme.sky.opacity(showingTeam ? 0.8 : 0)))
+                    .contentShape(Capsule())
+            }
+            .fixedSize().buttonStyle(.plain)
+            .accessibilityAddTraits(showingTeam ? .isSelected : [])
+            .disabled(direct.composing || direct.sending)
+            // 幅の試算で AppKit のメニューを作り直さない。狭いときだけ実体を置く。
+            GeometryReader { space in
+                let compactWidth = CGFloat(pair.members.count * 74 + (showingTeam ? 0 : 152)
+                    + pair.members.filter { !$0.pending.isEmpty }.count * 22)
+                HStack(spacing: 0) {
+                    if space.size.width < compactWidth {
+                        Menu {
+                            ForEach(orderedMembers(pair), id: \.target) { member in
+                                Button(pair.displayName(member.target)) { selectMember(member.target.role ?? "") }
+                            }
+                        } label: {
+                            Text(showingTeam ? "担当別の会話" : direct.member(direct.selectedRole).map { pair.displayName($0.target) } ?? "担当を選択")
+                                .lineLimit(1)
+                        }.menuStyle(.borderlessButton)
+                    } else {
+                        ViewThatFits(in: .horizontal) {
+                            memberTabs(pair, compact: false)
+                            memberTabs(pair, compact: true)
+                        }
                     }
-                } label: {
-                    Text(direct.member(direct.selectedRole).map { pair.displayName($0.target) } ?? "担当を選択")
-                        .lineLimit(1)
-                }.menuStyle(.borderlessButton)
+                }.frame(width: space.size.width, height: space.size.height, alignment: .leading)
             }
             .disabled(direct.composing || direct.sending)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -636,6 +666,10 @@ struct DashboardView: View {
                 overviewGrid(pair).padding(.horizontal, 12)
             } else if let member = direct.member(direct.selectedRole) {
                 HStack(spacing: 12) {
+                    if teamConversation {
+                        Text(pair.displayName(member.target)).lineLimit(1)
+                            .foregroundStyle(DashboardTheme.muted).help("送信先の状態と操作")
+                    }
                     if let waiting = PendingRequest.waitingLabel(for: member.pending) {
                         Text(waiting).foregroundStyle(DashboardTheme.pink)
                     } else {
@@ -664,21 +698,23 @@ struct DashboardView: View {
                 .padding(.horizontal, 22).padding(.bottom, 6)
                 .background(DashboardTheme.paper)
                 Divider().overlay(DashboardTheme.line)
-                FocusedConversation(pair: pair, member: member, messages: direct.messages,
+                FocusedConversation(pair: pair, member: teamConversation ? nil : member, messages: direct.messages,
+                                    conversationOrder: direct.conversationOrder,
                                     openImage: { openedImage = ConversationImageSelection(image: $0, pairID: pair.id) },
                                     openFile: { openedFile = DeliverableFileSelection(file: $0, folder: pair.folder) })
-                    .id(member.target)
+                    .id(teamConversation ? nil : member.target)
             } else {
                 Spacer()
             }
-            if !direct.pending.isEmpty && !direct.composing {
-                HStack(spacing: 12) {
-                    Button("判断待ち \(direct.pending.count) 件") { showingInbox = true }
-                        .buttonStyle(DashboardButtonStyle(primary: false))
+            let pending = direct.pending
+            if !pending.isEmpty && !direct.composing {
+                GeometryReader { space in
                     ScrollView(.horizontal, showsIndicators: false) {
-                        HStack {
+                        HStack(spacing: 12) {
+                            Button("判断待ち \(pending.count) 件") { showingInbox = true }
+                                .buttonStyle(DashboardButtonStyle(primary: false))
                             ForEach(pair.members, id: \.target) { member in
-                                if let request = direct.pending.first(where: { $0.key.target == member.target }) {
+                                if let request = pending.first(where: { $0.key.target == member.target }) {
                                     Button {
                                         openDirectQuestion = request.key
                                     } label: {
@@ -687,10 +723,13 @@ struct DashboardView: View {
                                     }.buttonStyle(DashboardButtonStyle(primary: false))
                                 }
                             }
-                        }
-                    }.fixedSize(horizontal: false, vertical: true)
-                }.padding(16)
-            } else {
+                        }.frame(minWidth: space.size.width, alignment: .center)
+                    }
+                }
+                .frame(height: 30)
+                .padding(.horizontal, 16).padding(.vertical, teamConversation && !overview ? 4 : 16)
+            }
+            if pending.isEmpty || direct.composing || (teamConversation && !overview) {
                 composer.frame(maxWidth: 790).padding(.horizontal, 22).padding(.vertical, 14)
             }
         }
@@ -843,9 +882,36 @@ struct DashboardView: View {
                 }
             HStack(spacing: 12) {
                 if let member, let directPair {
-                    Label(directPair.displayName(member.target), systemImage: "paperplane")
+                    let recipient = Label(directPair.displayName(member.target), systemImage: "paperplane")
                         .font(.system(size: 12, weight: .medium)).lineLimit(1)
                         .foregroundStyle(member.target.agent == .claude ? DashboardTheme.violet : DashboardTheme.sky)
+                    if teamConversation && !overview {
+                        Menu {
+                            ForEach(orderedMembers(directPair), id: \.target) { candidate in
+                                if let role = candidate.target.role {
+                                    Button {
+                                        guard direct.selectedPairID == directPair.id,
+                                              direct.member(role)?.target == candidate.target,
+                                              !direct.sending, !direct.composing else { return }
+                                        direct.selectedRole = role
+                                        focusRequest += 1
+                                    } label: {
+                                        let name = directPair.displayName(candidate.target)
+                                        if role == direct.selectedRole { Label(name, systemImage: "checkmark") }
+                                        else { Text(name) }
+                                    }
+                                }
+                            }
+                        } label: {
+                            Label("宛先 · \(directPair.displayName(member.target))", systemImage: "paperplane")
+                                .font(.system(size: 12, weight: .medium)).lineLimit(1)
+                        }
+                        .menuStyle(.borderlessButton).fixedSize()
+                        .disabled(direct.sending || direct.composing)
+                        .help("このメッセージを送る担当を1人選ぶ")
+                    } else {
+                        recipient
+                    }
                 }
                 Spacer()
                 if let feedback {
