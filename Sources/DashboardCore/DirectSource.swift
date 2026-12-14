@@ -26,6 +26,7 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         public var judge: PermissionJudge?
         /// 使っていない組を自動で閉じるまでの長さ（子のメモリを空けるため）。nil なら閉じない
         public var idleClose: Duration? = .seconds(5 * 60)
+        public var openPullWatchPairs: (@MainActor @Sendable () -> Set<String>)?
 
         /// 本物の Claude・Codex。開発用に、アプリを起動するときの環境変数 AGENT_DASHBOARD_MOCK_CLAUDE・AGENT_DASHBOARD_MOCK_CODEX に
         /// scripts/mock-*.py の場所があれば、ふりに差し替える（利用枠を使わずに画面を試すため。保存した設定からは読まない）。
@@ -443,7 +444,8 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
                 await source.relaySweep()
                 await source.deliverySweep()
                 await source.boardSweep()
-                await source.idleSweep()
+                let watching = await source.factory.openPullWatchPairs?() ?? []
+                await source.idleSweep(watching: watching)
             }
         }
     }
@@ -833,13 +835,13 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
     /// 見回り1回。開いている組で、全員が待機中で、起動中でも取り次ぎ中・つながりの確かめ中でもない時間が
     /// idleClose を超えたら閉じる（子のメモリを空けるため）。閉じたことは全員の画面の末尾に出す。続けるときは開き直す（会話は再開される）。
     /// 見て閉じるまで await を挟まない（あいだに送られた文を、閉じたつなぎに残さないため）
-    func idleSweep() {
+    func idleSweep(watching: Set<String>) {
         guard let limit = factory.idleClose else { return }
         let now = ContinuousClock.now
         for id in order {
             guard let runtime = pairs[id], !runtime.closed else { continue }
             let dir = (try? workDir(id))?.path
-            let busy = runtime.pingRequested || runtime.pingToken != nil
+            let busy = watching.contains(PairOrigin.direct.prefix + id) || runtime.pingRequested || runtime.pingToken != nil
                 || (dir.map { prefix in relayInFlight.contains { $0.hasPrefix(prefix + "/") } } ?? false)
                 || runtime.members.values.contains { member in
                     member.state == .connecting || member.status != .idle || !member.pending.isEmpty

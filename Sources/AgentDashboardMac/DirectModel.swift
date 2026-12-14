@@ -35,8 +35,10 @@ final class DirectModel: ObservableObject {
     let hub: PairHub
     private var drafts: [String: String] = [:]
 
-    init(hub: PairHub = PairHub(sources: [DirectSource()])) {
-        self.hub = hub
+    init(hub: PairHub? = nil) {
+        var factory = DirectSource.Factory.live
+        factory.openPullWatchPairs = { [weak watches] in watches?.openPairIDs ?? [] }
+        self.hub = hub ?? PairHub(sources: [DirectSource(factory: factory)])
     }
 
     var selectedPair: PairState? { pairs.first { $0.id == selectedPairID } }

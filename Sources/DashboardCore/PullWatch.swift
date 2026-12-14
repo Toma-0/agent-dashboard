@@ -9,22 +9,30 @@ public struct PullWatch: Codable, Identifiable, Sendable {
     private var seen: [String: String]
     public private(set) var pending: [String]
     public var uncertain = false
+    public private(set) var isOpen: Bool?
 
-    public init(pairID: String, repo: String, number: Int, baseline: [String: String]) {
+    public init(pairID: String, repo: String, number: Int, baseline: (entries: [String: String], isOpen: Bool)) {
         id = UUID()
         self.pairID = pairID
         self.repo = repo
         self.number = number
         checked = Date()
-        seen = baseline
+        seen = baseline.entries
+        isOpen = baseline.isOpen
         pending = []
     }
 
-    public mutating func update(_ current: [String: String]) {
+    public mutating func update(_ result: (entries: [String: String], isOpen: Bool)) {
+        isOpen = result.isOpen
+        let current = result.entries
         let changed = current.keys.filter { seen[$0] != current[$0] }
         pending = Set(pending + changed).filter { current[$0] != nil }.sorted()
         seen = current
         checked = Date()
+    }
+
+    public static func openPairIDs(_ watches: [PullWatch]) -> Set<String> {
+        Set(watches.filter { $0.isOpen == true }.map(\.pairID))
     }
 
     public mutating func takeMessage() -> String? {
@@ -39,7 +47,7 @@ public struct PullWatch: Codable, Identifiable, Sendable {
         """
     }
 
-    public static func read(repo: String, number: Int, gh: String? = Feedback.findGh()) throws -> [String: String] {
+    public static func read(repo: String, number: Int, gh: String? = Feedback.findGh()) throws -> (entries: [String: String], isOpen: Bool) {
         guard number > 0, IssueBoard.repository(fromRemote: "https://github.com/" + repo) == repo else {
             throw IssueBoard.Failure.unreadable
         }
@@ -66,6 +74,8 @@ public struct PullWatch: Codable, Identifiable, Sendable {
                 result["\(kind)#\(item.id)"] = date
             }
         }
-        return result
+        let state = try get(["repos/\(repo)/pulls/\(number)", "--jq", ".state"]).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard state == "open" || state == "closed" else { throw IssueBoard.Failure.unreadable }
+        return (result, state == "open")
     }
 }

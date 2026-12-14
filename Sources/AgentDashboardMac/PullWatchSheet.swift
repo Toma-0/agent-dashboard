@@ -6,6 +6,7 @@ final class PullWatches: ObservableObject {
     private static let key = "dashboard.pullWatches"
     @Published private(set) var items: [PullWatch] {
         didSet {
+            openPairIDs = PullWatch.openPairIDs(items)
             if let data = try? JSONEncoder().encode(items) { UserDefaults.standard.set(data, forKey: Self.key) }
         }
     }
@@ -13,8 +14,11 @@ final class PullWatches: ObservableObject {
     @Published private(set) var busy = Set<UUID>()
     private var attempts = [UUID: Date]()
 
+    private(set) var openPairIDs = Set<String>()
+
     init() {
         items = UserDefaults.standard.data(forKey: Self.key).flatMap { try? JSONDecoder().decode([PullWatch].self, from: $0) } ?? []
+        openPairIDs = PullWatch.openPairIDs(items)
     }
 
     func remove(_ id: UUID) {
@@ -35,6 +39,7 @@ final class PullWatches: ObservableObject {
         }.value
         guard direct.pairs.contains(where: { $0.id == pair.id && $0.preset == "fix" && $0.folder == pair.folder }),
               !items.contains(where: { $0.pairID == pair.id && $0.number == number }) else { throw PairHubError.notFound }
+        attempts[watch.id] = watch.checked
         items.append(watch)
     }
 
@@ -42,7 +47,7 @@ final class PullWatches: ObservableObject {
         while !Task.isCancelled {
             for item in items {
                 guard !Task.isCancelled else { return }
-                let due = Date().timeIntervalSince(attempts[item.id] ?? item.checked) >= 300
+                let due = attempts[item.id].map { Date().timeIntervalSince($0) >= 300 } ?? true
                 if due || (!item.pending.isEmpty && !item.uncertain && !errors.contains(item.id)) {
                     await check(item.id, direct: direct, fetch: due)
                 }
@@ -60,7 +65,7 @@ final class PullWatches: ObservableObject {
         defer { busy.remove(id) }
         if fetch { attempts[id] = Date() }
         do {
-            let entries = try await Task.detached { () throws -> [String: String]? in
+            let entries = try await Task.detached { () throws -> (entries: [String: String], isOpen: Bool)? in
                 guard try IssueBoard.repository(forFolder: pair.folder) == watch.repo else { throw PairHubError.notFound }
                 return fetch ? try PullWatch.read(repo: watch.repo, number: watch.number) : nil
             }.value
@@ -108,7 +113,7 @@ struct PullWatchSheet: View {
                 Spacer()
                 Button("閉じる") { dismiss() }.keyboardShortcut(.cancelAction)
             }
-            Text("この組の origin を5分ごとに確認します。登録後の新着を、接続中の監視担当が待機に戻った時に渡します。GitHub への書き込みは人が判断します。")
+            Text("この組の origin を5分ごとに確認します。開いている PR がある間は、この組を自動停止しません。登録後の新着を、接続中の監視担当が待機に戻った時に渡します。GitHub への書き込みは人が判断します。")
             HStack {
                 TextField("PR 番号", text: $number).textFieldStyle(.roundedBorder)
                 Button("登録") {
@@ -130,6 +135,9 @@ struct PullWatchSheet: View {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("\(item.repo) #\(item.number)").font(.headline)
                         Text("最終確認 \(item.checked.formatted())　引き渡し待ち \(item.pending.count) 件").font(.caption)
+                        if let open = item.isOpen {
+                            Text(open ? "オープン・自動停止の対象外" : "終了").font(.caption)
+                        }
                         if watches.errors.contains(item.id) { Text("取得失敗。次の確認時に再試行します。").foregroundStyle(.orange) }
                         if item.uncertain {
                             Text("前回の送達は不明です。再送しません。").foregroundStyle(.orange)

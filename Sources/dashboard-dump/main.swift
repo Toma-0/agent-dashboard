@@ -908,6 +908,8 @@ if CommandLine.arguments.contains("--hub-mock-probe"), let index = CommandLine.a
             check(factory.idleClose == .seconds(300), "全員が待機中の組は既定で5分後に閉じる")
             var idleFactory = factory
             idleFactory.idleClose = .seconds(3)
+            var watchedPairs = Set<String>()
+            idleFactory.openPullWatchPairs = { watchedPairs }
             let hubI = PairHub(sources: [DirectSource(store: PairStore(url: base.appendingPathComponent("store-idle/direct-pairs.json")),
                                                       factory: idleFactory, workRoot: base.appendingPathComponent("work-idle"))])
             func idleLines(_ kind: AgentKind) async -> Int {
@@ -930,6 +932,12 @@ if CommandLine.arguments.contains("--hub-mock-probe"), let index = CommandLine.a
             let iq = await member(hubI, .claude)!.pending[0]
             try await hubI.answer(iq.key, answers: ["0": ["青"]])
             check(await until(10) { await member(hubI, .claude)?.pending.isEmpty == true }, "質問は片づいた")
+            watchedPairs = [iid]
+            try? await Task.sleep(for: .seconds(6))
+            check(await allConnected(), "監視中の PR が開いていれば全員が待機中でも自動停止しない")
+            watchedPairs = ["direct:別の組"]
+            try? await Task.sleep(for: .seconds(1))
+            check(await allConnected(), "全件終了直後には止めず、待機時間を取り直す")
             // 使っていない時間が長さを超えたら、2人とも止める
             check(await until(20) { await noneConnected() }, "使っていない時間が続くと、2人とも止まる")
             let ic = await idleLines(.claude), ix = await idleLines(.codex)
@@ -940,7 +948,9 @@ if CommandLine.arguments.contains("--hub-mock-probe"), let index = CommandLine.a
             // 開き直せば、また使える（会話は再開する）
             try await hubI.openDirectPair(iid)
             check(await until(15) { await allConnected() }, "開き直すと、2人ともまたつながる")
-            try? await hubI.closeDirectPair(iid)
+            watchedPairs = [iid]
+            try await hubI.closeDirectPair(iid)
+            check(await until(10) { await noneConnected() }, "監視中でも手動で閉じられる")
         } catch { check(false, "使っていない組を閉じる: \(error)") }
 
         print("== 直接の組: モデルを変える（#135）")
