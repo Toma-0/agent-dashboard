@@ -220,8 +220,10 @@ public final class CodexConnection: AgentConnection, @unchecked Sendable {
             return (id, threadModel)
         }
         var params: [String: Any] = ["threadId": threadId, "input": input]
+        let effort = DirectSource.effort(environment: environment)
+        if let effort { params["effort"] = effort }
         if planMode, let model {
-            params["collaborationMode"] = ["mode": "plan", "settings": ["model": model, "reasoning_effort": NSNull(),
+            params["collaborationMode"] = ["mode": "plan", "settings": ["model": model, "reasoning_effort": (effort as Any?) ?? NSNull(),
                                                                          "developer_instructions": NSNull()]]
         }
         // turn/start の返事は待たない（答えは知らせで届く）。断られた・期限までに返事が無いときは、答えの終わり（エラー）として知らせる。
@@ -624,10 +626,21 @@ public final class CodexConnection: AgentConnection, @unchecked Sendable {
     /// 道具の項目から、画面に出す名前と一言を作る。道具でない項目（発言・考えなど）は nil
     static func tool(_ item: [String: Any]) -> ConnectionTool? {
         switch item["type"] as? String {
-        case "commandExecution": return ConnectionTool(name: "Ran", detail: item["command"] as? String)
+        case "commandExecution":
+            var tool = ConnectionTool(name: "Ran", detail: item["command"] as? String)
+            for action in item["commandActions"] as? [[String: Any]] ?? [] where action["type"] as? String == "read" {
+                guard let path = action["path"] as? String else { continue }
+                if path.hasPrefix("/") { tool.filePaths.append(path) }
+                else if let cwd = item["cwd"] as? String, cwd.hasPrefix("/") {
+                    tool.filePaths.append(URL(fileURLWithPath: cwd).appendingPathComponent(path).path)
+                }
+            }
+            return tool
         case "fileChange":
             let paths = (item["changes"] as? [[String: Any]] ?? []).compactMap { $0["path"] as? String }
-            return ConnectionTool(name: "Edited", detail: paths.isEmpty ? nil : paths.joined(separator: ", "))
+            var tool = ConnectionTool(name: "Edited", detail: paths.isEmpty ? nil : paths.joined(separator: ", "))
+            tool.filePaths = paths
+            return tool
         case "webSearch": return ConnectionTool(name: "Searched", detail: item["query"] as? String)
         case "mcpToolCall":
             let name = [item["server"] as? String, item["tool"] as? String].compactMap { $0 }.joined(separator: ".")

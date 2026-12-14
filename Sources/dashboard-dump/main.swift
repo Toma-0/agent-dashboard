@@ -654,6 +654,7 @@ if CommandLine.arguments.contains("--hub-mock-probe"), let index = CommandLine.a
     let factory = DirectSource.Factory(
         claude: { ClaudeConnection(executable: mockClaude, extraArgs: ["--scenario", "pair"] + DirectSource.modelArgs(environment: $0), environment: $0) },
         codex: { CodexConnection(executable: mockCodex, model: DirectSource.model(environment: $0), environment: $0) })
+    await roleSettingsProbe(base: base, folder: folder, factory: factory)
     let workRoot = base.appendingPathComponent("work")
     // 役の型は一時フォルダから読む（ユーザーさんの presets を読まない。無いので、アプリに入っている型だけ）
     let direct = DirectSource(store: PairStore(url: storeURL), factory: factory, workRoot: workRoot,
@@ -688,7 +689,9 @@ if CommandLine.arguments.contains("--hub-mock-probe"), let index = CommandLine.a
     check(await hub2.snapshot().pairs.contains { $0.origin == .direct } == false && mockChildren().isEmpty,
           "断ったときは、組を残さず、子も起動しない")
     do {
-        let pairId = try await hub2.createDirectPair(name: "試し", folder: folder)
+        let pairId = try await hub2.createDirectPair(name: "試し", folder: folder, members: [.claude, .codex],
+                                                      preset: nil, duties: [], useEditor: true)
+        check(await pairState(hub2)?.useEditor == true, "作成時に選んだコードエディタが有効")
         let snap = await hub2.snapshot()
         check(snap.pairs.contains { $0.id == pairId }, "作った組が出る")
         check(snap.pairs.first { $0.id == pairId }?.capabilities == .manage, "直接の組は管理ができる")
@@ -721,6 +724,9 @@ if CommandLine.arguments.contains("--hub-mock-probe"), let index = CommandLine.a
         try await hub2.send("please ask", to: c1b)
         check(await until(10) { await member(hub2, .claude)?.pending.isEmpty == false }, "Claude の質問がもう一度出た")
         let qo = await member(hub2, .claude)!.pending[0]
+        await expectHub("判断待ちの一括反映に質問を混ぜない", .invalidAnswer) {
+            try await hub2.decideIfCurrent(qo, allow: false)
+        }
         if case .question(let items) = qo.kind { check(items.map(\.allowsOther) == [true], "Claude の質問は自分で書いてよい形") }
         else { check(false, "質問として出なかった") }
         try await hub2.answer(qo.key, answers: ["0": ["赤がいい"]])
@@ -742,6 +748,9 @@ if CommandLine.arguments.contains("--hub-mock-probe"), let index = CommandLine.a
         check(results.filter { $0 }.count == 1, "同じ鍵の2回のうち、通ったのは1回（\(results)）")
         check(await until(10) { await texts(hub2, pairId).contains("decision=decline") }, "Codex に拒否が届いた")
 
+        await expectHub("一括反映で済んだ依頼は送り直さない", .staleRequest) {
+            try await hub2.decideIfCurrent(a, allow: true)
+        }
         print("== 直接の組: 画像（195番）")
         let png = folder.appendingPathComponent("send.png")
         try? Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A] + [UInt8](repeating: 0, count: 16)).write(to: png)
@@ -793,6 +802,8 @@ if CommandLine.arguments.contains("--hub-mock-probe"), let index = CommandLine.a
             let ctail = Array(codexScreen.suffix(4))
             check(ctail == ["› usetool please", "• Ran git status", "• Edited a.swift, b.swift", "• tools done"],
                   "Codex の画面: 命令・ファイルの変更・発言。別の会話の命令と発言の始まりは出さない（\(ctail)）")
+            let activity = await pairState(hub2)?.recentFiles ?? []
+            check(Array(activity.prefix(2)) == ["a.swift", "b.swift"], "Codex が変更する2件を別々に出す")
             check(!codexScreen.contains { $0.contains("rm -rf other") }, "別の会話の命令は出さない")
             let historyTexts = await texts(hub2, pairId)
             check(!codexScreen.contains { $0.contains("other thread said") } && !historyTexts.contains("other thread said"),
@@ -893,6 +904,7 @@ if CommandLine.arguments.contains("--hub-mock-probe"), let index = CommandLine.a
 
         print("== 直接の組: 使っていない組を閉じる（メモリを空ける）")
         do {
+            check(factory.idleClose == .seconds(300), "全員が待機中の組は既定で5分後に閉じる")
             var idleFactory = factory
             idleFactory.idleClose = .seconds(3)
             let hubI = PairHub(sources: [DirectSource(store: PairStore(url: base.appendingPathComponent("store-idle/direct-pairs.json")),
@@ -1082,7 +1094,7 @@ if CommandLine.arguments.contains("--hub-mock-probe"), let index = CommandLine.a
         put("\(now)-probe-1.json", #"{"to":"codex","from":"claude","text":"while-waiting"}"#)
         try? await Task.sleep(for: .seconds(2.5))
         check(outboxJSON() == ["\(now)-probe-1.json"], "要求待ちのあいだは送らず、ファイルが残る")
-        try await hub2.decide(await member(hub2, .codex)!.pending[0].key, allow: false)
+        try await hub2.decideIfCurrent(await member(hub2, .codex)!.pending[0], allow: false)
         check(await until(10) { await codexCount(hub2, pairId, "pong") == pongs0 + 1 }, "片づいたら送り、pong が来た")
         check(await until(5) { outboxJSON().isEmpty }, "outbox が空になった（要求待ちのあと）")
 
@@ -3471,6 +3483,7 @@ if CommandLine.arguments.contains("--issues-parse-probe") {
 // ふりの gh は引数（gh:）で渡す（LineProcess.find は決まった場所を PATH より先に探すので、PATH の差し替えでは選ばれない）
 if let index = CommandLine.arguments.firstIndex(of: "--issues-mock-probe"), index + 1 < CommandLine.arguments.count {
     let gh = CommandLine.arguments[index + 1]
+    workspaceToolsProbe(gh: gh)
     let logURL = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("issues-mock-\(UUID().uuidString.prefix(8)).jsonl")
     setenv("MOCK_GH_LOG", logURL.path, 1)
     func calls() -> [[String]] {

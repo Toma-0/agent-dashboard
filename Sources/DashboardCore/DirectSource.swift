@@ -25,7 +25,7 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         /// PermissionTriage.aiMayAllow に当たるものは、AI が許可してよいと答えたらアプリが「今回だけ許可」を送る。nil なら使わない
         public var judge: PermissionJudge?
         /// 使っていない組を自動で閉じるまでの長さ（子のメモリを空けるため）。nil なら閉じない
-        public var idleClose: Duration? = .seconds(30 * 60)
+        public var idleClose: Duration? = .seconds(5 * 60)
 
         /// 本物の Claude・Codex。開発用に、アプリを起動するときの環境変数 AGENT_DASHBOARD_MOCK_CLAUDE・AGENT_DASHBOARD_MOCK_CODEX に
         /// scripts/mock-*.py の場所があれば、ふりに差し替える（利用枠を使わずに画面を試すため。保存した設定からは読まない）。
@@ -123,6 +123,7 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         var messages: [PairMessage] = []
         /// 人ごとの画面の末尾の行（届いた文・発言・使った道具。開き直しても残す。284番）
         var screens: [MemberRole: [ScreenRow]] = [:]
+        var recentFiles: [String] = []
         /// 閉じている（開くまで・閉じたあと）。取り次ぎの見回りをしない
         var closed = true
         /// 取り次げない文を failed/ に移した、などの警告（本文は入れない）。開き直すと消える
@@ -256,6 +257,7 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
     public static func planInstructions(environment: [String: String]) -> String {
         let role = environment[agentEnvironment].flatMap { $0.isEmpty ? nil : $0 } ?? "<役の名前>"
         return """
+        仮想端末を操作する時は毎回 "$AGENT_DASHBOARD_DIR/device/SKILL.md" を読み直し、選択中の端末だけを使う。未選択・接続不一致なら操作しない。
         予定の命令の見せ方:
         - 許可が要りそうな命令（組み立て・試し・書き出しなど）をいくつか続けて動かす作業を始める前に、`bash ~/.claude/agent-dashboard/scripts/plan.sh \(role) "<命令1>" "<命令2>" ...` で、動かす予定の命令をそのままの字で並べる。人が1件ずつ見てまとめて承認すると、字まで同じ命令の確認はアプリが許可する。
         - 予定に書いた命令は、書いたとおりの字で動かす（空白・引数の順が1字でも違うと、ふつうの確認になる）。消す・送る命令や、作業フォルダの外を使う命令は、承認されずにその時に聞かれる。
@@ -279,9 +281,16 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         environment[modelEnvironment].flatMap { isModelName($0) ? $0 : nil }
     }
 
-    /// Claude に足す引数: 選んだモデルがあれば --model で渡す（#135）
+    static func effort(environment: [String: String]) -> String? {
+        guard let value = environment[effortEnvironment], value == "medium" || value == "high" else { return nil }
+        return value
+    }
+
+    /// Claude に足す引数。選んだモデルと役の推論量を、この起動だけに指定する。
     public static func modelArgs(environment: [String: String]) -> [String] {
-        model(environment: environment).map { ["--model", $0] } ?? []
+        var args = model(environment: environment).map { ["--model", $0] } ?? []
+        if let effort = effort(environment: environment) { args += ["--effort", effort] }
+        return args
     }
 
     /// モデルの名前の形か（英数字で始まり、英数字と . _ - : / だけ、100 文字まで。起動の指定に紛れ込ませないため）
@@ -370,6 +379,7 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
     public static let roleInstructionsEnvironment = "AGENT_DASHBOARD_ROLE_INSTRUCTIONS"
     public static let rolePluginEnvironment = "AGENT_DASHBOARD_ROLE_PLUGIN"
     public static let modelEnvironment = "AGENT_DASHBOARD_MODEL"
+    public static let effortEnvironment = "AGENT_DASHBOARD_EFFORT"
     /// アプリが作った worktree に Git LFS のファイルがあれば 1（#84）
     public static let worktreeLFSEnvironment = "AGENT_DASHBOARD_WORKTREE_LFS"
     public static var defaultWorkRoot: URL {
@@ -472,7 +482,10 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
             return memberState
         }
         return PairState(id: pairId, name: runtime.stored.name, origin: .direct, folder: runtime.stored.folder,
-                         baseCommit: runtime.stored.baseCommit, members: members, capabilities: .manage, autoMode: runtime.autoMode,
+                         baseCommit: runtime.stored.baseCommit, preset: runtime.stored.preset,
+                         monitorRole: runtime.stored.resolvedMembers.first { $0.duty == "monitor" }?.role,
+                         useEditor: runtime.stored.useEditor == true,
+                         recentFiles: runtime.recentFiles, members: members, capabilities: .manage, autoMode: runtime.autoMode,
                          turboMode: runtime.turboMode, workspaceRules: runtime.workspaceRules.sorted())
     }
 
@@ -582,21 +595,23 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
     /// preset は役の型の名前。あれば duties に members と同じ順で担当の役の名前を入れる（nil は担当なし）。preset が nil なら duties は空
     /// accounts は種類ごとのアカウント（AgentAccount の id）。無い種類はいつもの。人にいない種類のアカウントは使わない（保存しない）
     public func createPair(name: String, folder: URL, members kinds: [AgentKind], preset: String? = nil, duties: [String?] = [],
-                           accounts chosenAccounts: [AgentKind: String] = [:], worktree: Bool = false) async throws -> String {
+                           accounts chosenAccounts: [AgentKind: String] = [:], worktree: Bool = false, useEditor: Bool = false) async throws -> String {
         guard (2...RolePresets.maxMembers).contains(kinds.count) else {
             throw PairHubError.failed("人数は 2〜\(RolePresets.maxMembers) 人にしてください")
         }
         guard kinds.allSatisfy({ $0 == .claude || $0 == .codex }) else {
             throw PairHubError.failed("組み合わせは Claude か Codex から選んでください")
         }
+        var definitions: [String: RoleDefinition] = [:]
         if let preset {
             guard let found = RolePresets.load(folder: presetsFolder).presets.first(where: { $0.id == preset }) else {
                 throw PairHubError.failed("役の型が見つかりません")
             }
+            definitions = Dictionary(uniqueKeysWithValues: found.roles.map { ($0.id, $0) })
             guard duties.count == kinds.count else { throw PairHubError.failed("担当の数が人数と合いません") }
             for (kind, duty) in zip(kinds, duties) {
                 guard let duty else { continue }
-                guard let role = found.roles.first(where: { $0.id == duty }), role.allows(kind) else {
+                guard let role = definitions[duty], role.allows(kind) else {
                     throw PairHubError.failed("担当の役が型に無いか、その種類では担えません")
                 }
             }
@@ -634,8 +649,14 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         let id = UUID().uuidString
         var stored = StoredPair(id: id, name: name, folder: workFolder.path)
         stored.baseCommit = baseCommit
+        stored.useEditor = useEditor ? true : nil
         stored.members = zip(MemberRole.allCases, kinds).enumerated().map { index, item in
-            StoredMember(role: item.0.rawValue, kind: item.1.rawValue, duty: preset == nil ? nil : duties[index])
+            let duty = preset == nil ? nil : duties[index]
+            let definition = duty.flatMap { definitions[$0] }
+            var member = StoredMember(role: item.0.rawValue, kind: item.1.rawValue, duty: duty,
+                                      model: definition?.initialModel(for: item.1))
+            member.effort = definition?.effort
+            return member
         }
         stored.preset = preset
         stored.claudeAccount = usedAccounts[.claude]
@@ -747,6 +768,7 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         if let model = saved?.model { environment[Self.modelEnvironment] = model }
         // アカウント（CLAUDE_CONFIG_DIR・CODEX_HOME）。いつものなら足さない
         environment.merge(accountEnv[kind] ?? [:]) { _, new in new }
+        if let effort = saved?.effort { environment[Self.effortEnvironment] = effort }
         let connection = kind == .claude ? factory.claude(environment) : factory.codex(environment)
         var member = Member(kind: kind)
         member.stopping = stopping
@@ -798,8 +820,8 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         }
     }
 
-    /// 見回り1回。開いている組で、2人とも作業中でも答え待ちでもなく、起動中でも取り次ぎ中・つながりの確かめ中でもない時間が
-    /// idleClose を超えたら閉じる（子のメモリを空けるため）。閉じたことは2人の画面の末尾に出す。続けるときは開き直す（会話は再開される）。
+    /// 見回り1回。開いている組で、全員が待機中で、起動中でも取り次ぎ中・つながりの確かめ中でもない時間が
+    /// idleClose を超えたら閉じる（子のメモリを空けるため）。閉じたことは全員の画面の末尾に出す。続けるときは開き直す（会話は再開される）。
     /// 見て閉じるまで await を挟まない（あいだに送られた文を、閉じたつなぎに残さないため）
     func idleSweep() {
         guard let limit = factory.idleClose else { return }
@@ -810,13 +832,24 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
             let busy = runtime.pingRequested || runtime.pingToken != nil
                 || (dir.map { prefix in relayInFlight.contains { $0.hasPrefix(prefix + "/") } } ?? false)
                 || runtime.members.values.contains { member in
-                    member.state == .connecting || member.status == .running || member.status == .waiting || !member.pending.isEmpty
+                    member.state == .connecting || member.status != .idle || !member.pending.isEmpty
                 }
             if busy {
                 pairs[id]?.lastBusy = now
                 continue
             }
             guard now - runtime.lastBusy >= limit else { continue }
+            // 取り次ぎの見回り後に届いたものや、まだ送れていない依頼を残して閉じない。
+            if let dir, ["outbox", "board", "deliveries"].contains(where: { name in
+                let folder = URL(fileURLWithPath: dir).appendingPathComponent(name)
+                guard let files = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil) else {
+                    return FileManager.default.fileExists(atPath: folder.path)
+                }
+                return files.contains { $0.pathExtension == "json" && !relayIgnored.contains($0.path) && !deliveryIgnored.contains($0.path) }
+            }) {
+                pairs[id]?.lastBusy = now
+                continue
+            }
             let minutes = Int(limit.components.seconds / 60)
             let line = "使っていない時間が\(minutes > 0 ? "\(minutes) 分" : "\(limit.components.seconds) 秒")続いたので、メモリを空けるために止めました。続けるときは「つなぎ直す」を押してください"
             for role in MemberRole.allCases where runtime.members[role]?.connection != nil {
@@ -1085,6 +1118,11 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
             throw PairHubError.failed(ConnectionError.unreadableImage.description)
         }
         let (id, role, connection) = try current(target)
+        if check?.status == .idle {
+            guard let member = pairs[id]?.members[role], member.status == .idle, member.pending.isEmpty else {
+                throw PairHubError.changedStatus
+            }
+        }
         let date = Date()
         // 送る前に手元で running にする（running の知らせが届くまでのあいだに、取り次ぎが割り込まないように）
         let before = markRunning(id: id, role: role, generation: target.generation)
@@ -1974,6 +2012,16 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
                                                    fromRole: role.rawValue))
             addScreen(id, role, mark: kind == .claude ? "⏺" : "•", Self.withImages(message.text, count: message.images.count))
         case .tool(let tool):
+            if let runtime = pairs[id], runtime.stored.useEditor == true, !tool.filePaths.isEmpty {
+                let folder = URL(fileURLWithPath: runtime.stored.folder)
+                var recent = runtime.recentFiles
+                for raw in tool.filePaths.prefix(30).reversed() {
+                    guard let path = WorkspaceFile.activityPath(raw, folder: folder) else { continue }
+                    recent.removeAll { $0 == path }
+                    recent.insert(path, at: 0)
+                }
+                pairs[id]?.recentFiles = Array(recent.prefix(30))
+            }
             // Claude は「Bash(命令)」、Codex は「Ran 命令」の形（それぞれの端末の見た目に寄せる）
             let line = kind == .claude ? tool.name + (tool.detail.map { "(\($0))" } ?? "")
                                        : tool.name + (tool.detail.map { " " + $0 } ?? "")

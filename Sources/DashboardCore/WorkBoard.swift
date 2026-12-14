@@ -88,6 +88,38 @@ public struct WorkBoard: Sendable {
         return try? Self.encoder.encode(items)
     }
 
+    /// 保存先を選んだ時点の表を読む。引き継ぎで作業の状態や担当は変えない。
+    public func handoffMarkdown() throws -> String {
+        let items = try load().sorted { $0.number < $1.number }
+        func owner(_ value: Owner) -> String {
+            (value.pairName.isEmpty ? "名前の無いワークスペース" : value.pairName) + "（\(value.role)）"
+        }
+        var lines = ["# 作業表の引き継ぎ", "", "書き出し日時　\(Date().ISO8601Format())",
+                     "", "作業中の項目は、担当者に進捗を確認してから引き継いでください。"]
+        for done in [false, true] {
+            let group = items.filter { ($0.state == .done) == done }
+            lines += ["", "## \(done ? "完了" : "未完了")（\(group.count)件）"]
+            for item in group {
+                let state: String
+                switch item.state {
+                case .waiting: state = "待ち"
+                case .taken: state = "作業中"
+                case .done: state = "完了"
+                }
+                lines += ["", "### #\(item.number)　\(item.title)", "",
+                          "- 状態　\(state)",
+                          "- 依頼元　\(item.addedBy.map(owner) ?? "ユーザーさん")",
+                          "- 担当　\(item.takenBy.map(owner) ?? "未割り当て")",
+                          "- 登録日時　\(item.addedAt.ISO8601Format())",
+                          "- 更新日時　\(item.updatedAt.ISO8601Format())"]
+                if !item.text.isEmpty {
+                    lines += ["", "本文", "", "    " + item.text.replacingOccurrences(of: "\n", with: "\n    ")]
+                }
+            }
+        }
+        return lines.joined(separator: "\n") + "\n"
+    }
+
     // MARK: - 書き換える
 
     /// 作業を置く。番号は、今ある一番大きい番号の次

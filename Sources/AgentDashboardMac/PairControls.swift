@@ -12,6 +12,7 @@ struct PairPlan: Equatable {
     }
     /// 役の型の名前。nil は型なし（担当の決まりを渡さない）
     var preset: String?
+    var useEditor = false
     /// 役 a・b・c… の順（2〜5 人。RolePresets.maxMembers）
     var members: [Member] = [Member(kind: .claude), Member(kind: .codex)]
     /// 種類ごとのアカウント（AgentAccount の id）。無い種類はいつもの
@@ -68,6 +69,7 @@ struct PairNameSheet: View {
                 }
                 memberPicker
                 accountPicker
+                Toggle("コードエディタを使用する", isOn: $plan.useEditor)
                 // リポジトリの隣に、このワークスペース用の worktree を作る（#67）
                 Toggle("worktree を作る（リポジトリの隣に、このワークスペース用のフォルダとブランチを作る）", isOn: $worktree)
                     .disabled(isRepository != true)
@@ -168,6 +170,11 @@ struct PairNameSheet: View {
                         ForEach(preset.roles.filter { $0.allows(member(index).kind) }, id: \.id) { Text($0.name).tag(Optional($0.id)) }
                     }
                     .labelsHidden()
+                    if let role = preset.roles.first(where: { $0.id == member(index).duty }), let effort = role.effort {
+                        let model = role.initialModel(for: member(index).kind)
+                        Text((model.map { $0 + " · " } ?? "") + effort)
+                            .font(.caption).foregroundStyle(DashboardTheme.muted)
+                    }
                 }
             }
         }

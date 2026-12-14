@@ -22,6 +22,31 @@ public enum WorkspaceChanges {
         case uncommitted
         /// そのコミット（ワークスペースを作ったとき）と比べる（コミットした変更も含む）
         case since(String)
+        case commit(String)
+    }
+
+    public struct Commit: Identifiable, Equatable, Sendable {
+        public let id: String
+        public let date: String
+        public let subject: String
+    }
+
+    public static func history(folder: URL) throws -> [Commit] {
+        guard Worktree.repositoryRoot(of: folder) != nil else { throw Failure.notRepository }
+        guard baseCommit(of: folder) != nil else { return [] }
+        let output: String
+        do {
+            output = try Worktree.runGit(["-C", folder.path, "log", "--no-show-signature", "-50", "-z",
+                                         "--format=%H%x00%cs%x00%s", "--", "."], timeout: 15)
+        } catch { throw Failure.readFailed }
+        let fields = output.split(separator: "\0", omittingEmptySubsequences: false)
+        var entries: [Commit] = []
+        for i in stride(from: 0, to: fields.count - 2, by: 3) {
+            let id = String(fields[i])
+            guard isCommitId(id) else { throw Failure.readFailed }
+            entries.append(Commit(id: id, date: String(fields[i + 1]), subject: String(fields[i + 2].prefix(300))))
+        }
+        return entries
     }
 
     public enum Status: String, Equatable, Sendable {
@@ -134,18 +159,37 @@ public enum WorkspaceChanges {
         (text.count == 40 || text.count == 64) && text.allSatisfy { $0.isHexDigit && ($0.isNumber || $0.isLowercase) }
     }
 
+    private static func diffCommand(_ base: Base) -> [String] {
+        if case .commit = base {
+            return ["show", "--no-show-signature", "--no-notes", "--root", "--format=", "--diff-merges=first-parent"]
+        }
+        return ["diff"]
+    }
+
     /// 変わったファイルの一覧（場所の順）。追跡していない新しいファイルも入る（git が無視するものは入らない）
     public static func list(folder: URL, base: Base) throws -> [File] {
         let (revision, filters) = try prepare(folder: folder, base: base)
-        let common = ["-C", folder.path, "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-color", "--relative", "-z"]
+        let common = ["-C", folder.path] + diffCommand(base) + ["--no-ext-diff", "--no-textconv", "--no-renames", "--no-color", "--relative", "-z"]
         let nameStatus: String
         let numstat: String
         let untracked: String
         do {
+            if revision.isEmpty {
+                let paths = try Worktree.runGit(["-C", folder.path, "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
+                                                filters: filters, timeout: 30)
+                return Set(paths.split(separator: "\0").map(String.init)).sorted().prefix(maxFiles).map { path in
+                    let counted = newFileLines(folder: folder, path: path)
+                    return File(path: path, status: .added, added: counted.lines, removed: 0, binary: counted.binary)
+                }
+            }
             nameStatus = try Worktree.runGit(common + ["--name-status", revision, "--"], filters: filters, timeout: 60)
             numstat = try Worktree.runGit(common + ["--numstat", revision, "--"], filters: filters, timeout: 60)
-            untracked = try Worktree.runGit(["-C", folder.path, "ls-files", "--others", "--exclude-standard", "-z"],
-                                            filters: filters, timeout: 60)
+            if case .commit = base {
+                untracked = ""
+            } else {
+                untracked = try Worktree.runGit(["-C", folder.path, "ls-files", "--others", "--exclude-standard", "-z"],
+                                                filters: filters, timeout: 60)
+            }
         } catch { throw Failure.readFailed }
         var files = merge(nameStatus: parseNameStatus(nameStatus), numstat: parseNumstat(numstat))
         let known = Set(files.map(\.path))
@@ -163,10 +207,11 @@ public enum WorkspaceChanges {
         if (file.added ?? 0) + (file.removed ?? 0) > maxDiffLines { return FileDiff(hunks: [], note: .tooLarge) }
         if file.status == .untracked { return try newFileDiff(folder: folder, path: file.path) }
         let (revision, filters) = try prepare(folder: folder, base: base)
+        if revision.isEmpty { return try newFileDiff(folder: folder, path: file.path) }
         let out: String
         do {
             // 場所は git の出力から来るので、* などを形として読ませない（--literal-pathspecs）
-            out = try Worktree.runGit(["--literal-pathspecs", "-C", folder.path, "diff", "--no-ext-diff", "--no-textconv", "--no-renames",
+            out = try Worktree.runGit(["--literal-pathspecs", "-C", folder.path] + diffCommand(base) + ["--no-ext-diff", "--no-textconv", "--no-renames",
                                        "--no-color", "--relative", "-U3", revision, "--", file.path], filters: filters, timeout: 60)
         } catch { throw Failure.readFailed }
         if out.utf8.count > maxDiffBytes { return FileDiff(hunks: [], note: .tooLarge) }
@@ -181,9 +226,8 @@ public enum WorkspaceChanges {
         do { filters = try Worktree.filterOverrides(in: folder) } catch { throw Failure.readFailed }
         switch base {
         case .uncommitted:
-            guard baseCommit(of: folder) != nil else { throw Failure.noCommits }
-            return ("HEAD", filters)
-        case .since(let sha):
+            return (baseCommit(of: folder) ?? "", filters)
+        case .since(let sha), .commit(let sha):
             guard isCommitId(sha),
                   (try? Worktree.runGit(["-C", folder.path, "rev-parse", "--verify", "--quiet", sha + "^{commit}"], timeout: 10)) != nil
             else { throw Failure.baseMissing }

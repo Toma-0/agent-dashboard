@@ -14,6 +14,23 @@ if args[:2] == ["auth", "status"]:
     log({"args": args})
     sys.exit(1 if sc == "auth-fail" else 0)
 
+if args[:3] == ["api", "--hostname", "github.com"] and args[3:4] in (["user"], ["--paginate"]):
+    if args[3:] == ["user", "--jq", ".login"]:
+        print("self")
+    elif args[3:5] == ["--paginate", "--slurp"]:
+        row = {"user": {"login": "other"}, "body": "external-text", "id": 3, "updated_at": "today"}
+        if args[-1] == "repos/test/app/pulls/7/comments?per_page=100":
+            print(json.dumps([[row], [dict(row, id=4), dict(row, id=5, user={"login": "self"})]]))
+        elif args[-1] == "repos/test/app/pulls/7/reviews?per_page=100":
+            print(json.dumps([[dict(row, updated_at=None, submitted_at="today", state="CHANGES_REQUESTED", body=None)]]))
+        elif args[-1] == "repos/test/app/issues/7/comments?per_page=100":
+            print(json.dumps([[row]]))
+        else:
+            print("bad")
+    else:
+        sys.exit(1)
+    sys.exit(0)
+
 if args[:1] == ["api"]:
     if sc == "early-exit":
         # 本文を読まずに終わる（アプリが閉じた pipe に書いても落ちないことの確かめ）

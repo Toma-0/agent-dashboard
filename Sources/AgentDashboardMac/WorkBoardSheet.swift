@@ -1,5 +1,6 @@
 import DashboardCore
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// 組をまたいだ共有の作業表を見る・置く（#59・#66）。表の中身と鍵は WorkBoard（#65）。
 /// ファイルを待つので、読む・書くは画面の外で行う。子への写し（board.json）は DirectSource の見回りが作る
@@ -9,6 +10,8 @@ struct WorkBoardSheet: View {
     @State private var error: String?
     @State private var loading = false
     @State private var adding = false
+    @State private var exporting = false
+    @State private var exported = false
     @State private var title = ""
     @State private var text = ""
     @State private var added: Int?
@@ -19,6 +22,10 @@ struct WorkBoardSheet: View {
                 Text("作業表").font(.title2.bold())
                 Spacer()
                 if loading { ProgressView().controlSize(.small).accessibilityLabel("読み込み中") }
+                Button("ダウンロード") { Task { await exportBoard() } }
+                    .buttonStyle(DashboardButtonStyle(primary: false))
+                    .help("全件を未完了から順に、引き継ぎ用の Markdown（.md）で保存します")
+                    .disabled(exporting || loading || adding || items == nil)
                 Button("読み直す") { Task { await load() } }
                     .buttonStyle(DashboardButtonStyle(primary: false))
                     .disabled(loading)
@@ -27,6 +34,7 @@ struct WorkBoardSheet: View {
                 .font(.caption)
                 .foregroundStyle(DashboardTheme.muted)
             if let error { Text(verbatim: error).foregroundStyle(DashboardTheme.warning) }
+            else if exported { Text("作業表を保存しました。").font(.caption).foregroundStyle(DashboardTheme.muted) }
             if let items {
                 let rows = WorkBoardRow.make(items)
                 if rows.isEmpty && !loading {
@@ -78,7 +86,29 @@ struct WorkBoardSheet: View {
     }
 
     @MainActor
+    private func exportBoard() async {
+        guard !exporting else { return }
+        exporting = true
+        exported = false
+        defer { exporting = false }
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "作業表の引き継ぎ.md"
+        panel.allowedContentTypes = [UTType(filenameExtension: "md") ?? .plainText]
+        guard await panel.begin() == .OK, let url = panel.url else { return }
+        do {
+            try await Task.detached(priority: .userInitiated) {
+                try WorkBoard().handoffMarkdown().write(to: url, atomically: true, encoding: .utf8)
+            }.value
+            error = nil
+            exported = true
+        } catch {
+            self.error = (error as? WorkBoard.Failure)?.description ?? "作業表を保存できませんでした。"
+        }
+    }
+
+    @MainActor
     private func load() async {
+        exported = false
         guard !loading else { return }
         loading = true
         defer { loading = false }

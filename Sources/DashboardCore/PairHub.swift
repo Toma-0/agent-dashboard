@@ -154,6 +154,10 @@ public struct PairState: Identifiable, Equatable, Sendable {
     public let folder: String?
     /// ワークスペースを作ったときのコミット（直接の組だけ。StoredPair.baseCommit）
     public let baseCommit: String?
+    public var preset: String? = nil
+    public var monitorRole: String? = nil
+    public var useEditor = false
+    public var recentFiles: [String] = []
     public let members: [MemberState]
     public let capabilities: PairCapabilities
     /// オートモード（直接の組だけ。#130）。オンのあいだ、注意と作業フォルダの外のもの以外の許可の求めをアプリが許可する
@@ -267,7 +271,7 @@ public protocol ManagedPairSource: PairSource {
     /// 人数（2〜5）・種類・役の型・担当・アカウントを決めて作る（members は役 a・b・c… の順。preset が nil なら duties は空。
     /// accounts は種類ごとの AgentAccount の id で、無い種類はいつもの）
     func createPair(name: String, folder: URL, members: [AgentKind], preset: String?, duties: [String?],
-                    accounts: [AgentKind: String], worktree: Bool) async throws -> String
+                    accounts: [AgentKind: String], worktree: Bool, useEditor: Bool) async throws -> String
     func openPair(_ pairId: String) async throws
     func closePair(_ pairId: String) async throws
     func removePair(_ pairId: String) async throws
@@ -343,6 +347,23 @@ public actor PairHub {
         try await source.decide(key, allow: allow)
     }
 
+    /// 一覧で選んだ実行許可だけを送る。自動判断の説明が届いても、依頼自体は変わらない。
+    package func decideIfCurrent(_ selected: PendingRequest, allow: Bool) async throws {
+        let key = selected.key
+        guard case .permission(_, _, _, _, let allowable) = selected.kind, !allow || allowable else {
+            throw PairHubError.invalidAnswer
+        }
+        let source = try owner(key.target.pairId)
+        let pairs = try await source.snapshot()
+        guard let member = pairs.first(where: { $0.id == key.target.pairId })?.members.first(where: { $0.target == key.target }),
+              member.connection == .connected,
+              let request = member.pending.first(where: { $0.key == key }),
+              request.date == selected.date, request.kind == selected.kind, request.triage == selected.triage else {
+            throw PairHubError.staleRequest
+        }
+        try await decide(key, allow: allow)
+    }
+
     public func interrupt(_ target: TargetKey) async throws {
         try await owner(target.pairId).interrupt(target)
     }
@@ -364,9 +385,9 @@ public actor PairHub {
 
     /// 人数・種類・役の型・担当を決めて作る（members は役 a・b・c… の順の種類。duties は members と同じ順の担当の役の名前で、nil は担当なし）
     public func createDirectPair(name: String, folder: URL, members: [AgentKind], preset: String?, duties: [String?],
-                                 accounts: [AgentKind: String] = [:], worktree: Bool = false) async throws -> String {
+                                 accounts: [AgentKind: String] = [:], worktree: Bool = false, useEditor: Bool = false) async throws -> String {
         try await managed().createPair(name: name, folder: folder, members: members, preset: preset, duties: duties,
-                                       accounts: accounts, worktree: worktree)
+                                       accounts: accounts, worktree: worktree, useEditor: useEditor)
     }
 
     /// 保存した会話で、つなぎ直す

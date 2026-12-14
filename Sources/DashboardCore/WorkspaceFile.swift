@@ -93,6 +93,21 @@ public enum WorkspaceFile {
     }
 
     /// ファイルを開く
+    static func activityPath(_ raw: String, folder: URL) -> String? {
+        let path: String
+        if raw.hasPrefix("/") {
+            let root = folder.standardizedFileURL.path
+            let prefix = raw.hasPrefix(root + "/") ? root + "/" : folder.resolvingSymlinksInPath().path + "/"
+            guard raw.hasPrefix(prefix) else { return nil }
+            path = String(raw.dropFirst(prefix.count))
+        } else {
+            path = raw.hasPrefix("./") ? String(raw.dropFirst(2)) : raw
+        }
+        guard let url = try? editableURL(folder: folder, path: path),
+              (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]))?.isSymbolicLink != true else { return nil }
+        return path
+    }
+
     public static func load(folder: URL, path: String) throws -> Loaded {
         let url = try editableURL(folder: folder, path: path)
         guard let data = try currentData(url) else { throw Failure.readFailed }

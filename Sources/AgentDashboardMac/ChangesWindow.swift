@@ -15,6 +15,20 @@ struct ChangesTarget: Codable, Hashable {
 
 struct ChangesView: View {
     let target: ChangesTarget
+    let recentFiles: [String]
+    @Binding var openedFiles: [String]
+    @Binding var embeddedDirty: Bool
+    let onBack: (() -> Void)?
+
+    private enum Section: Hashable { case changes, history, activity }
+    @State private var section: Section = .changes
+    @State private var commits: [WorkspaceChanges.Commit] = []
+    @State private var selectedCommit: String?
+    @State private var historyError: String?
+    @State private var confirmBack = false
+
+    private var embedded: Bool { onBack != nil }
+    private var historical: Bool { section == .history }
 
     private enum Mode: Hashable {
         case sinceCreated, uncommitted
@@ -56,14 +70,20 @@ struct ChangesView: View {
     @State private var pendingOpen: PendingOpen?
     @State private var showingOpen = false
 
-    init(target: ChangesTarget) {
+    init(target: ChangesTarget, recentFiles: [String] = [], openedFiles: Binding<[String]> = .constant([]),
+         embeddedDirty: Binding<Bool> = .constant(false), onBack: (() -> Void)? = nil) {
         self.target = target
-        _mode = State(initialValue: target.baseCommit == nil ? .uncommitted : .sinceCreated)
+        self.recentFiles = recentFiles
+        _openedFiles = openedFiles
+        _embeddedDirty = embeddedDirty
+        self.onBack = onBack
+        _mode = State(initialValue: onBack != nil || target.baseCommit == nil ? .uncommitted : .sinceCreated)
     }
 
     private var folder: URL { URL(fileURLWithPath: target.folder) }
 
     private var base: WorkspaceChanges.Base {
+        if historical, let selectedCommit { return .commit(selectedCommit) }
         switch mode {
         case .sinceCreated: return target.baseCommit.map { .since($0) } ?? .uncommitted
         case .uncommitted: return .uncommitted
@@ -78,7 +98,7 @@ struct ChangesView: View {
     /// 書き換えられるか（消したファイル・バイナリは差分だけ）。もう開いて書き換えているときは、そのあと消されても
     /// 本文と「上書きして保存」を出し続ける（Codex の指摘）
     private var editable: Bool {
-        guard openPath != nil else { return false }
+        guard !historical, openPath != nil else { return false }
         if editor != nil { return true }
         guard let file = openFile else { return true }
         return file.status != .deleted && !file.binary
@@ -87,18 +107,27 @@ struct ChangesView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 10) {
-                Text("変更").font(.title2.bold())
+                if let onBack {
+                    Button { if dirty { confirmBack = true } else { onBack() } } label: {
+                        Label("会話に戻る", systemImage: "chevron.left")
+                    }
+                    .disabled(saving)
+                } else {
+                    Text("変更").font(.title2.bold())
+                }
                 Text(verbatim: target.name).font(.title3).foregroundStyle(DashboardTheme.muted).lineLimit(1)
                 Spacer()
-                Picker("比べる元", selection: $mode) {
-                    Text("作ってから全部").tag(Mode.sinceCreated)
-                    Text("コミット前だけ").tag(Mode.uncommitted)
+                if !historical {
+                    Picker("比べる元", selection: $mode) {
+                        Text("作ってから全部").tag(Mode.sinceCreated)
+                        Text("コミット前だけ").tag(Mode.uncommitted)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(width: 260)
+                    .disabled(target.baseCommit == nil)
+                    .help("作ってから全部: ワークスペースを作ったときのコミットから今まで（コミットした変更も含む）。コミット前だけ: 今のコミットから、まだコミットしていない変更")
                 }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .frame(width: 260)
-                .disabled(target.baseCommit == nil)
-                .help("作ってから全部: ワークスペースを作ったときのコミットから今まで（コミットした変更も含む）。コミット前だけ: 今のコミットから、まだコミットしていない変更")
                 if loading { ProgressView().controlSize(.small).accessibilityLabel("読み込み中") }
                 Button("読み直す") { Task { await loadList() } }
                     .buttonStyle(DashboardButtonStyle(primary: false))
@@ -107,15 +136,53 @@ struct ChangesView: View {
                     .buttonStyle(DashboardButtonStyle(primary: false))
                     .help("ワークスペースのフォルダの中のファイルを選んで、アプリの中で書き換える（隠しファイルは除く）")
             }
-            if target.baseCommit == nil {
+            if embedded {
+                HStack {
+                    Picker("一覧", selection: $section) {
+                        Text("変更").tag(Section.changes)
+                        Text("履歴").tag(Section.history)
+                        Text("AIの操作").tag(Section.activity)
+                    }.pickerStyle(.segmented).labelsHidden().frame(width: 270)
+                    if historical {
+                        Text("直近50件・選んだコミットの差分").font(.caption)
+                    } else {
+                        Label("自動更新", systemImage: "arrow.triangle.2.circlepath").font(.caption)
+                    }
+                    Spacer()
+                    if dirty { Text("未保存の編集あり").font(.caption).foregroundStyle(DashboardTheme.warning) }
+                }
+                if !openedFiles.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(openedFiles, id: \.self) { path in
+                                Button {
+                                    section = .changes
+                                    request(path, fromList: false)
+                                } label: {
+                                    Text(verbatim: (path == openPath && dirty ? "● " : "") + (path as NSString).lastPathComponent)
+                                        .foregroundStyle(path == openPath ? DashboardTheme.sky : DashboardTheme.muted)
+                                }
+                                .help(path)
+                            }
+                        }
+                    }.fixedSize(horizontal: false, vertical: true)
+                }
+            } else if target.baseCommit == nil {
                 Text("このワークスペースは作ったときのコミットを記録していないので、コミット前の変更だけを出します。")
                     .font(.caption)
                     .foregroundStyle(DashboardTheme.muted)
             }
             if let error { Text(verbatim: error).foregroundStyle(DashboardTheme.warning) }
             HSplitView {
-                fileList
-                    .frame(minWidth: 220, idealWidth: 300, maxWidth: 480)
+                VStack(alignment: .leading, spacing: 6) {
+                    if historical { historyList }
+                    if section == .activity {
+                        activityList
+                    } else if !historical || selectedCommit != nil {
+                        fileList
+                    }
+                }
+                .frame(minWidth: 220, idealWidth: 300, maxWidth: 480)
                 rightPane
                     .frame(minWidth: 360, maxWidth: .infinity)
             }
@@ -123,14 +190,37 @@ struct ChangesView: View {
         .padding(16)
         .frame(minWidth: 760, minHeight: 460)
         .background(DashboardTheme.canvas)
-        .background(DraftCloseGuard(hasDraft: dirty))
-        .task(id: mode) { await loadList() }
+        .background { if !embedded { DraftCloseGuard(hasDraft: dirty) } }
+        .onChange(of: dirty) { _, value in embeddedDirty = value }
+        .task(id: base) {
+            diff = nil
+            files = []
+            await loadList()
+        }
+        .task(id: section) {
+            guard embedded else { return }
+            if historical { await loadHistory() }
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(3))
+                guard !Task.isCancelled else { return }
+                if historical {
+                    await loadHistory()
+                } else if !loading && !saving && !diffLoading {
+                    await loadList(silent: true)
+                }
+            }
+        }
+        .alert("保存していない変更があります", isPresented: $confirmBack) {
+            Button("編集を続ける", role: .cancel) {}
+            Button("変更を捨てて戻る", role: .destructive) { onBack?() }
+        } message: { Text("変更を残すには、編集画面で保存してから会話に戻ってください。") }
         .task(id: editGeneration) { await watchDisk() }
         .onChange(of: pane) {
             if pane == .edit && editor == nil { Task { await loadEditor() } }
+            if embedded && pane == .diff { Task { await loadDiff() } }
         }
         .sheet(isPresented: $showingOpen) {
-            OpenFileSheet(folder: folder) { path in request(path, fromList: false) }
+            OpenFileSheet(folder: folder) { path in section = .changes; request(path, fromList: false) }
         }
         .alert("保存していない変更があります", isPresented: Binding(get: { pendingOpen != nil }, set: { if !$0 { pendingOpen = nil } }),
                presenting: pendingOpen) { pending in
@@ -138,6 +228,51 @@ struct ChangesView: View {
             Button("変更を捨てて開く", role: .destructive) { open(pending.path, fromList: pending.fromList) }
         } message: { _ in
             Text("ほかのファイルを開くと、いま書き換えている内容は消えます。")
+        }
+    }
+
+    private var historyList: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if let historyError { Text(historyError).foregroundStyle(DashboardTheme.warning) }
+            else if commits.isEmpty { Text("コミットはありません。").foregroundStyle(DashboardTheme.muted) }
+            List(commits, selection: Binding(get: { selectedCommit }, set: { id in
+                if let id { selectedCommit = id; pane = .diff }
+            })) { entry in
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(verbatim: entry.subject).lineLimit(2)
+                    Text(verbatim: String(entry.id.prefix(8)) + "  " + entry.date).font(.caption.monospaced())
+                }.tag(entry.id)
+            }
+            .listStyle(.sidebar).scrollContentBackground(.hidden)
+        }
+    }
+
+    private var activityList: some View {
+        VStack(alignment: .leading) {
+            Text("AIが操作を開始したファイル（直近30件）").font(.caption)
+            if recentFiles.isEmpty { Text("対象のファイルはありません。").foregroundStyle(DashboardTheme.muted) }
+            List(recentFiles, id: \.self) { path in
+                Button { request(path, fromList: false) } label: {
+                    Text(verbatim: path).lineLimit(2).truncationMode(.middle)
+                        .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                }.buttonStyle(.plain).help(path)
+            }
+            .listStyle(.sidebar).scrollContentBackground(.hidden)
+        }
+    }
+
+    @MainActor
+    private func loadHistory() async {
+        let folder = folder
+        let result = await Task.detached(priority: .utility) { Result { try WorkspaceChanges.history(folder: folder) } }.value
+        guard !Task.isCancelled, historical else { return }
+        switch result {
+        case .success(let list):
+            historyError = nil
+            if commits != list { commits = list }
+            if !list.contains(where: { $0.id == selectedCommit }) { selectedCommit = list.first?.id }
+        case .failure:
+            historyError = "履歴を読み込めませんでした。"
         }
     }
 
@@ -165,7 +300,10 @@ struct ChangesView: View {
     @ViewBuilder
     private var rightPane: some View {
         VStack(alignment: .leading, spacing: 6) {
-            if let openPath {
+            if historical && selectedCommit == nil {
+                Text("左の履歴からコミットを選んでください。").foregroundStyle(DashboardTheme.muted)
+                Spacer()
+            } else if let openPath {
                 HStack {
                     Text(verbatim: openPath).font(.callout.monospaced().weight(.medium)).lineLimit(1).truncationMode(.middle)
                     Spacer()
@@ -210,7 +348,7 @@ struct ChangesView: View {
                     .foregroundStyle(DashboardTheme.warning)
                 Spacer()
                 Button("読み直す（自分の変更を捨てる）") { Task { await loadEditor() } }
-                Button("上書きして保存") { Task { await save(overwrite: true) } }
+                if !embedded { Button("上書きして保存") { Task { await save(overwrite: true) } } }
             }
         }
         if let editError { Text(verbatim: editError).foregroundStyle(DashboardTheme.warning) }
@@ -228,7 +366,7 @@ struct ChangesView: View {
                 Button("保存") { Task { await save(overwrite: false) } }
                     .buttonStyle(DashboardButtonStyle(primary: true))
                     .keyboardShortcut("s", modifiers: .command)
-                    .disabled(!dirty || saving)
+                    .disabled(!dirty || saving || (embedded && changedOnDisk))
                     .help("保存する（⌘S）。開いたあとにほかで書き換えられていたら、保存せずに知らせます")
             }
         } else {
@@ -238,6 +376,9 @@ struct ChangesView: View {
 
     /// ファイルを開く。保存していない変更があれば、先に確かめる
     private func request(_ path: String?, fromList: Bool) {
+        guard !saving else { return }
+        if embedded, path == nil { return }
+        if !fromList && path == openPath { pane = .edit; return }
         guard path != openPath || (fromList && selected != path) else { return }
         if dirty && path != openPath {
             pendingOpen = PendingOpen(path: path, fromList: fromList)
@@ -248,6 +389,9 @@ struct ChangesView: View {
 
     private func open(_ path: String?, fromList: Bool) {
         selected = files.contains { $0.path == path } ? path : nil
+        if embedded, let path, !historical, !openedFiles.contains(path) {
+            openedFiles = Array(([path] + openedFiles).prefix(20))
+        }
         let changed = path != openPath
         openPath = path
         if changed {
@@ -257,7 +401,7 @@ struct ChangesView: View {
             changedOnDisk = false
             editGeneration += 1
         }
-        if !fromList { pane = .edit }
+        if !fromList { pane = .edit } else if embedded { pane = .diff }
         if !editable { pane = .diff }
         Task {
             await loadDiff()
@@ -266,32 +410,32 @@ struct ChangesView: View {
     }
 
     @MainActor
-    private func loadList() async {
+    private func loadList(silent: Bool = false) async {
         listGeneration += 1
         let generation = listGeneration
-        loading = true
+        if !silent { loading = true }
         let folder = folder
         let base = base
         let result: Result<[WorkspaceChanges.File], Error> = await Task.detached(priority: .userInitiated) {
             Result { try WorkspaceChanges.list(folder: folder, base: base) }
         }.value
         // 待っているあいだに、切り替え・読み直しがあった
-        guard generation == listGeneration else { return }
+        guard generation == listGeneration, base == self.base else { return }
         loading = false
         switch result {
         case .success(let list):
-            files = list
+            if files != list { files = list }
             error = nil
         case .failure(let failure):
             files = []
             error = (failure as? WorkspaceChanges.Failure)?.description ?? WorkspaceChanges.Failure.readFailed.description
         }
         selected = files.contains { $0.path == openPath } ? openPath : nil
-        await loadDiff()
+        if !silent || pane == .diff { await loadDiff(silent: silent) }
     }
 
     @MainActor
-    private func loadDiff() async {
+    private func loadDiff(silent: Bool = false) async {
         diffGeneration += 1
         let generation = diffGeneration
         guard let file = openFile else {
@@ -300,17 +444,17 @@ struct ChangesView: View {
             diffLoading = false
             return
         }
-        diffLoading = true
+        if !silent { diffLoading = true }
         let folder = folder
         let base = base
         let result: Result<WorkspaceChanges.FileDiff, Error> = await Task.detached(priority: .userInitiated) {
             Result { try WorkspaceChanges.diff(folder: folder, base: base, file: file) }
         }.value
-        guard generation == diffGeneration else { return }
+        guard generation == diffGeneration, base == self.base, file.path == openPath else { return }
         diffLoading = false
         switch result {
         case .success(let value):
-            diff = value
+            if diff != value { diff = value }
             diffError = nil
         case .failure(let failure):
             diff = nil

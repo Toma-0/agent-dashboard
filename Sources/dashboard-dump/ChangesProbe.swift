@@ -121,7 +121,7 @@ func changesProbe() {
     print("== まだコミットが無い")
     git(["init", "-q"])
     check(W.baseCommit(of: repo) == nil, "コミットが無ければ nil")
-    check((try? W.list(folder: repo, base: .uncommitted)) == nil, "コミットが無ければ一覧は読めない")
+    check((try? W.list(folder: repo, base: .uncommitted)) == [], "初回コミット前は空の一覧から始められる")
     check(W.baseCommit(of: outside) == nil, "リポジトリでないフォルダは nil")
     do { _ = try W.list(folder: outside, base: .uncommitted); check(false, "リポジトリでないフォルダは断る") }
     catch { check(error as? W.Failure == .notRepository, "リポジトリでないフォルダは notRepository") }
@@ -130,6 +130,12 @@ func changesProbe() {
     write("edit.txt", "a\nb\nc\n")
     write("gone.txt", "bye\n")
     write(".gitignore", "ignored.log\n")
+    git(["add", "keep.txt"])
+    let initial = (try? W.list(folder: repo, base: .uncommitted)) ?? []
+    check(initial.map(\.path) == [".gitignore", "edit.txt", "gone.txt", "keep.txt"], "初回コミット前も追加済みと未追跡の両方を出す")
+    if let staged = initial.first(where: { $0.path == "keep.txt" }) {
+        check((try? W.diff(folder: repo, base: .uncommitted, file: staged))?.hunks.first?.lines.map(\.text) == ["1","2","3"], "初回の差分は全行追加")
+    }
     git(["add", "-A"]); git(["commit", "-q", "-m", "first"])
     let created = W.baseCommit(of: repo)
     check(created != nil && created == git(["rev-parse", "HEAD"]), "作ったときのコミット（HEAD）")
@@ -145,6 +151,16 @@ func changesProbe() {
     try? fm.createSymbolicLink(at: repo.appendingPathComponent("link-out"), withDestinationURL: outside)
     try? Data("secret\n".utf8).write(to: outside.appendingPathComponent("s.txt"))
 
+    let commits = (try? W.history(folder: repo)) ?? []
+    check(commits.map(\.subject) == ["agent edit", "first"], "履歴は新しい順")
+    let past = W.Base.commit(commits.first?.id ?? "")
+    let pastFiles = (try? W.list(folder: repo, base: past)) ?? []
+    check(pastFiles.map(\.path) == ["edit.txt"], "そのコミット以外の変更と未追跡のものを混ぜない")
+    if let pastFile = pastFiles.first {
+        check((try? W.diff(folder: repo, base: past, file: pastFile))?.hunks.first?.lines.map(\.text) == ["a", "b", "B", "c"], "履歴の差分を読める")
+    }
+    check((try? W.list(folder: repo, base: .commit(created ?? "")))?.count == 4, "最初のコミットも全件出す")
+    git(["add", "keep.txt"])
     let since = (try? W.list(folder: repo, base: .since(created ?? ""))) ?? []
     check(since.map(\.path) == ["edit.txt", "gone.txt", "keep.txt", "link-out", "pic.bin", "sub/new file.txt"],
           "作ってから全部: コミットした edit.txt も入る。無視するファイルは入らない（\(since.map(\.path))）")

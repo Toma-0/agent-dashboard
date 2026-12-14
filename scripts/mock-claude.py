@@ -54,6 +54,10 @@ elif sc == "pair":
             imgs = [b for b in content if b.get("type") == "image"]
             png = all(base64.b64decode(b["source"]["data"]).startswith(b"\x89PNG") and b["source"]["media_type"] == "image/png" for b in imgs)
             emit(text(f"image={len(imgs)} png={png}")); result()
+        elif content == "role-settings":
+            model = args[args.index("--model") + 1] if "--model" in args else "default"
+            effort = args[args.index("--effort") + 1] if "--effort" in args else "default"
+            emit(text(f"{model}/{effort}")); result()
         elif "つながりの確かめ" in content:
             # 開いたときの ping・pong（#17）: 頼まれた印で、本物の notify.sh を通して Codex に ping を送る（MOCK_NO_PING なら送らない）
             import os, re, subprocess

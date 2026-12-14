@@ -20,6 +20,8 @@ public struct StoredMember: Codable, Equatable, Sendable {
     public var duty: String?
     /// 持ち主が選んだモデル（#135。Claude は --model、Codex は thread/start・thread/resume の model に渡す）。無ければ各 CLI の決まりのまま
     public var model: String?
+    /// 作成時に役から決めた推論量。指定のない組では各 CLI に任せる
+    public var effort: String?
 
     public init(role: String, kind: String, conversation: String? = nil, version: String? = nil, duty: String? = nil,
                 model: String? = nil) {
@@ -60,6 +62,7 @@ public struct StoredPair: Codable, Equatable, Sendable {
     /// 作るときに決め、あとから変えない（会話の記録がアカウントのフォルダの中にあるため）
     public var claudeAccount: String?
     public var codexAccount: String?
+    public var useEditor: Bool?
 
     /// 役 a・b・c… の順の人。members が無いときは、前の形の値から作る（a が Claude、b が Codex の2人）
     public var resolvedMembers: [StoredMember] {

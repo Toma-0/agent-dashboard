@@ -31,6 +31,7 @@ final class DirectModel: ObservableObject {
     /// 持ち主が判断してから、まだ進み具合が増えていないワークスペース（直前の進み具合を控える）
     private var awaitingProgress: [String: TaskProgress?] = [:]
 
+    let watches = PullWatches()
     let hub: PairHub
     private var drafts: [String: String] = [:]
 
@@ -112,7 +113,7 @@ final class DirectModel: ObservableObject {
     func create(name: String, folder: URL, plan: PairPlan, worktree: Bool) async throws {
         let id = try await hub.createDirectPair(name: name, folder: folder, members: plan.members.map(\.kind), preset: plan.preset,
                                                 duties: plan.preset == nil ? [] : plan.members.map(\.duty),
-                                                accounts: plan.accounts, worktree: worktree)
+                                                accounts: plan.accounts, worktree: worktree, useEditor: plan.useEditor)
         await refresh()
         select(id)
     }
@@ -173,6 +174,7 @@ final class DirectModel: ObservableObject {
     /// 一覧と保存から外す（会話は消さない）
     func remove(_ pairId: String) async throws {
         try await hub.removeDirectPair(pairId)
+        watches.removePair(pairId)
         if selectedPairID == pairId {
             draft = ""   // 選択を外すときに退避し直さない（193番 必須2）
             select(nil)
@@ -267,6 +269,24 @@ final class DirectModel: ObservableObject {
         sentLetters += 1
         decided(pairId: key.target.pairId)
         await refresh()
+    }
+
+    func applyDecisions(_ choices: [(PendingRequest, Bool)]) async -> (sent: Int, skipped: Int, failed: Int) {
+        var sent = 0, skipped = 0, failed = 0
+        for (request, allow) in choices {
+            do {
+                try await hub.decideIfCurrent(request, allow: allow)
+                sent += 1
+                sentLetters += 1
+                decided(pairId: request.key.target.pairId)
+            } catch PairHubError.staleRequest, PairHubError.staleTarget, PairHubError.notFound {
+                skipped += 1
+            } catch {
+                failed += 1
+            }
+        }
+        await refresh()
+        return (sent, skipped, failed)
     }
 
     private static let decisionTallyKey = "decisionTally"

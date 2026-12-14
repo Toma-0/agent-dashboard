@@ -38,6 +38,12 @@ public enum CmuxError: Error, Equatable, CustomStringConvertible {
 /// directory: 動かす場所（無ければアプリの今の場所）。environment: 渡す環境（無ければアプリの環境のまま）
 func runProcess(_ path: String, _ args: [String], timeout: TimeInterval = 5, input: Data? = nil,
                 directory: URL? = nil, environment: [String: String]? = nil) throws -> String {
+    String(decoding: try runProcessData(path, args, timeout: timeout, input: input, directory: directory,
+                                        environment: environment), as: UTF8.self)
+}
+
+func runProcessData(_ path: String, _ args: [String], timeout: TimeInterval = 5, input: Data? = nil,
+                    directory: URL? = nil, environment: [String: String]? = nil) throws -> Data {
     let process = Process()
     process.executableURL = URL(fileURLWithPath: path)
     process.arguments = args
@@ -80,5 +86,5 @@ func runProcess(_ path: String, _ args: [String], timeout: TimeInterval = 5, inp
         let answer = String(decoding: errData, as: UTF8.self) + "\n" + String(decoding: outData, as: UTF8.self)
         throw CmuxError.from(answer: answer, exitCode: process.terminationStatus)
     }
-    return String(decoding: outData, as: UTF8.self)
+    return outData
 }

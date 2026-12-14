@@ -83,6 +83,8 @@ struct AgentDashboardMacApp: App {
 struct DashboardView: View {
     /// 直接の組（186番 追記3）
     @StateObject private var direct = DirectModel()
+    @State private var devicePair: PairState?
+    @State private var watchPair: PairState?
     private enum DirectSheet: Identifiable {
         case create
         case rename(PairState)
@@ -129,6 +131,9 @@ struct DashboardView: View {
     @State private var showingWorkBoard = false
     /// 持ち主の判断が要るものの一覧（直接のワークスペースをまたぐ）
     @State private var showingInbox = false
+    @State private var editorPairID: String?
+    @State private var editorDirty = false
+    @State private var openedFiles: [String: [String]] = [:]
     /// 起動までの準備（初回のセットアップ画面）。必須のものがそろうまでは、起動のたびに出す
     @State private var showingOnboarding = false
     @AppStorage("onboardingCompleted") private var onboardingCompleted = false
@@ -173,7 +178,20 @@ struct DashboardView: View {
     @State private var successGlow = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    @ViewBuilder
     private var dashboardContent: some View {
+        if let pair = direct.selectedPair, pair.id == editorPairID, pair.useEditor, let folder = pair.folder {
+            ChangesView(target: ChangesTarget(pairID: pair.id, name: pair.name, folder: folder, baseCommit: pair.baseCommit),
+                        recentFiles: pair.recentFiles, openedFiles: Binding(get: { openedFiles[pair.id] ?? [] },
+                                                                    set: { openedFiles[pair.id] = $0 }),
+                        embeddedDirty: $editorDirty, onBack: { editorPairID = nil; editorDirty = false })
+                .id(pair.id)
+        } else {
+            conversationContent
+        }
+    }
+
+    private var conversationContent: some View {
         GeometryReader { geometry in
             VStack(alignment: .leading, spacing: 12) {
                 pairList.frame(height: min(28 + CGFloat(max(3, direct.pairs.count)) * 23,
@@ -212,16 +230,20 @@ struct DashboardView: View {
                 .help("選んでいるワークスペースのフォルダの GitHub リポジトリ（git の origin）の、開いている issue を親 → 子の形で見る")
                 Button {
                     guard let pair = direct.selectedPair, let folder = pair.folder else { return }
-                    openWindow(id: "changes", value: ChangesTarget(pairID: pair.id, name: pair.name, folder: folder,
-                                                                   baseCommit: pair.baseCommit))
+                    if pair.useEditor {
+                        editorPairID = pair.id
+                    } else {
+                        openWindow(id: "changes", value: ChangesTarget(pairID: pair.id, name: pair.name, folder: folder,
+                                                                       baseCommit: pair.baseCommit))
+                    }
                 } label: {
-                    Text("変更")
+                    Text(direct.selectedPair?.useEditor == true ? "コードエディタ" : "変更")
                         .font(.system(size: 14, weight: .semibold))
                         .frame(minWidth: 62, minHeight: 36)
                 }
                 .buttonStyle(DashboardButtonStyle(primary: false))
                 .disabled(direct.selectedPair?.folder == nil)
-                .help("選んでいるワークスペースで変えたファイルの一覧と、足した行・消した行を、別のウィンドウで見る")
+                .help(direct.selectedPair?.useEditor == true ? "コードと変更履歴を開く" : "変更を別のウィンドウで見る")
                 Button {
                     showingInbox = true
                 } label: {
@@ -311,7 +333,12 @@ struct DashboardView: View {
         }
         .tint(accent)
         .environmentObject(direct)
-        .onChange(of: direct.selectedPairID) { _, _ in openedImage = nil; openedFile = nil }
+        .onChange(of: direct.selectedPairID) { _, _ in
+            openedImage = nil
+            openedFile = nil
+            editorPairID = nil
+            editorDirty = false
+        }
         .onChange(of: direct.pending.map(\.key)) { _, keys in
             dismissedDirectQuestions.formIntersection(keys)
             if let openDirectQuestion, !keys.contains(openDirectQuestion) { self.openDirectQuestion = nil }
@@ -330,6 +357,9 @@ struct DashboardView: View {
                 PairNameSheet(pair: pair) { name, _, _, _ in try await direct.rename(pair.id, name: name) }
             }
         }
+        .sheet(item: $devicePair) { VirtualDeviceSheet(pair: $0) }
+        .sheet(item: $watchPair) { PullWatchSheet(pair: $0, direct: direct, watches: direct.watches) }
+        .task { await direct.watches.poll(direct) }
         .task { await direct.poll() }
         .task {
             // 送信中・書きかけのあいだに来た質問を、あとから開く（cmux の組の見回りが 2 秒ごとに呼んでいたのと同じ間隔）
@@ -363,8 +393,8 @@ struct DashboardView: View {
         .sheet(isPresented: $showingWorkBoard) {
             WorkBoardSheet()
         }
-        .sheet(isPresented: $showingInbox) {
-            HumanInboxSheet(pairs: direct.pairs) { pair, request in
+        .sheet(isPresented: $showingInbox, onDismiss: { showNextQuestion() }) {
+            HumanInboxSheet(direct: direct) { pair, request in
                 selectDirect(pair.id)
                 dismissedDirectQuestions.remove(request.key)
                 openDirectQuestion = request.key
@@ -396,7 +426,7 @@ struct DashboardView: View {
     }
 
     /// 下書きが残っているか（閉じるときの確認）
-    private var hasDraft: Bool { direct.hasDraft }
+    private var hasDraft: Bool { direct.hasDraft || editorDirty }
 
     /// 直接の組を選ぶ
     private func selectDirect(_ id: String?) {
@@ -505,6 +535,10 @@ struct DashboardView: View {
                 }
                 Spacer()
                 if pair.capabilities.contains(.manage) {
+                    if pair.preset == "fix" {
+                        Button("PR 監視") { watchPair = pair }
+                    }
+                    Button("仮想端末") { devicePair = pair }
                     // オフ / オート（#130） / ターボ。ターボはオートの範囲を含む。どちらも保存しない
                     Picker("許可", selection: Binding(
                         get: { pair.turboMode ? 2 : pair.autoMode ? 1 : 0 },
@@ -675,9 +709,10 @@ struct DashboardView: View {
 
     private func showNextQuestion() {
         guard workspaceToClose == nil, !closingWorkspace, directReview == nil, !direct.composing, !direct.sending else { return }
-        guard openDirectQuestion == nil else { return }
+        guard editorPairID == nil, !showingInbox, openDirectQuestion == nil else { return }
         if let next = direct.pending.first(where: { request in
-            !dismissedDirectQuestions.contains(request.key) &&
+            if case .permission = request.kind { return false }
+            return !dismissedDirectQuestions.contains(request.key) &&
                 direct.pending.first(where: { $0.key.target.agent == request.key.target.agent
                     && $0.key.target.role == request.key.target.role })?.key == request.key
         }) {

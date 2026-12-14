@@ -18,7 +18,7 @@ func rolePresetsProbe() {
 
     print("== アプリに入っている型")
     let builtIn = RolePresets.builtIn
-    check(builtIn.map(\.id) == ["development", "murder-mystery"], "型は 開発・マダミス制作 の順（\(builtIn.map(\.id))）")
+    check(builtIn.map(\.id) == ["development", "murder-mystery", "research", "fix", "review"], "型は 開発・マダミス制作・調査・修正・レビュー の順（\(builtIn.map(\.id))）")
     check(builtIn[0].roles.map(\.name) == ["PJM", "PdM", "実装係", "レビュー係"], "開発の役は PJM・PdM・実装係・レビュー係")
     check(builtIn[1].roles.map(\.name) == ["PJM", "シナリオライター", "グラフィック", "ギミッカー", "デバッカー"],
           "マダミス制作の役は PJM・シナリオライター・グラフィック・ギミッカー・デバッカー")
@@ -29,10 +29,31 @@ func rolePresetsProbe() {
     let writer = builtIn[1].roles.first { $0.id == "writer" }
     check(writer?.allows(.codex) == true && writer?.allows(.claude) == true && writer?.allows(.watcher) == false,
           "種類の指定が無い役は Claude・Codex のどちらでも担える（watcher は担えない）")
-    check(builtIn[0].roles.map(\.recommendedKind) == [.claude, .codex, .claude, .codex],
-          "開発のおすすめは PJM Claude・PdM Codex・実装係 Claude・レビュー係 Codex（\(builtIn[0].roles.map(\.recommendedKind.rawValue))）")
-    check(builtIn[1].roles.map(\.recommendedKind) == [.claude, .claude, .codex, .claude, .codex],
-          "マダミス制作のおすすめは PJM・シナリオライター・ギミッカー Claude、グラフィック・デバッカー Codex（\(builtIn[1].roles.map(\.recommendedKind.rawValue))）")
+    check(builtIn[2].roles.map(\.name) == ["調査内容の分析", "調査係", "調査レビュー係", "資料作成係", "資料照合係"],
+          "調査は分析・調査・調査レビュー・資料作成・資料照合の5人")
+    check(builtIn[3].roles.map(\.name) == ["監視PRの管理", "コード修正", "コードレビュー", "GitHub操作"], "修正の4人")
+    check(builtIn[4].roles.map(\.name) == ["コード変更箇所の分析", "指摘箇所の一覧", "レビューコメントの作成", "GitHub操作"], "レビューの4人")
+    check(builtIn.map { $0.roles.map(\.recommendedKind) } == [
+        [.codex, .codex, .claude, .codex],
+        [.codex, .claude, .codex, .codex, .codex],
+        [.codex, .codex, .codex, .claude, .codex],
+        [.codex, .claude, .codex, .codex],
+        [.codex, .codex, .claude, .codex],
+    ], "5つの型の担当")
+    check(builtIn.map { $0.roles.map(\.effort) } == [
+        ["medium", "high", "medium", "high"],
+        ["medium", "medium", "medium", "high", "high"],
+        ["medium", "high", "high", "medium", "high"],
+        ["medium", "medium", "high", "medium"],
+        ["high", "high", "medium", "medium"],
+    ], "5つの型の役ごとの推論量")
+    check(builtIn.flatMap(\.roles).allSatisfy {
+        $0.initialModel(for: .claude) == "sonnet" && $0.initialModel(for: .codex) == nil
+    }, "Claude は Sonnet、Codex は選択済みのモデル")
+    check(DirectSource.modelArgs(environment: [DirectSource.effortEnvironment: "invalid"]).isEmpty,
+          "決まりにない推論量は渡さない")
+    let previous = try? JSONDecoder().decode(StoredMember.self, from: Data(#"{"role":"a","kind":"claude","duty":"pjm","model":"opus"}"#.utf8))
+    check(previous?.model == "opus" && previous?.effort == nil, "旧形式の担当はモデルを保ち、推論量を指定しない")
     check(RoleDefinition(id: "a", name: "A", duty: "x").recommendedKind == .claude
           && RoleDefinition(id: "a", name: "A", duty: "x", kinds: ["codex"]).recommendedKind == .codex,
           "おすすめが無い役は Claude（Claude が担えなければ Codex）")
@@ -98,12 +119,14 @@ func rolePresetsProbe() {
     for index in 0...RolePresets.maxSkills { write("too-many-skills/roles/a/skills/s\(index)/SKILL.md", "x") }
 
     let loaded = RolePresets.load(folder: folder)
-    check(loaded.presets.map(\.id) == ["development", "murder-mystery", "aa-solo", "zz-trpg"],
+    check(loaded.presets.map(\.id) == ["development", "murder-mystery", "research", "fix", "review", "aa-solo", "zz-trpg"],
           "合う型だけを、アプリの型のあとにフォルダの名前の順で足す（\(loaded.presets.map(\.id))）")
     let trpg = loaded.presets.first { $0.id == "zz-trpg" }
     check(trpg?.name == "TRPG 制作" && trpg?.roles.map(\.id) == ["gm", "artist"], "足した型の表示名と役は preset.json の順")
     check(trpg?.roles.first?.duty == "# GM\n進行を決める。\n", "役の説明は AGENTS.md の中身そのまま")
     check(trpg?.roles.last?.allows(.claude) == false, "足した型の種類の指定も効く")
+    check(trpg?.roles.first?.effort == nil && trpg?.roles.first?.initialModel(for: .claude) == nil,
+          "自分で足した型にはモデルと推論量を足さない")
     check(trpg?.roles.map(\.recommendedKind) == [.codex, .codex], "足した型のおすすめも効く")
     let skills = trpg?.roles.first?.skills ?? []
     check(skills.map(\.name) == ["draw-map", "write-rules"], "スキルは名前の順で、. で始まるものは見ない（\(skills.map(\.name))）")
@@ -227,4 +250,39 @@ func rolePresetsProbe() {
         let cleared = try RoleLaunch.prepare(in: roles, preset: nil, team: team)
         check(cleared.isEmpty && !FileManager.default.fileExists(atPath: roles.path), "役の型が無ければ、用意したものを消すだけ")
     } catch { check(false, "担当の決まりを用意できなかった（\(error)）") }
+}
+
+func roleSettingsProbe(base: URL, folder: URL, factory: DirectSource.Factory) async {
+    print("== 調査の5人の起動指定と再開")
+    let store = PairStore(url: base.appendingPathComponent("research.json"))
+    let source = DirectSource(store: store, factory: factory, workRoot: base.appendingPathComponent("research"),
+                              board: nil, presetsFolder: base.appendingPathComponent("presets"))
+    let hub = PairHub(sources: [source])
+    let preset = RolePresets.builtIn[2]
+    do {
+        let id = try await hub.createDirectPair(name: "調査", folder: folder, members: preset.roles.map(\.recommendedKind),
+                                                preset: preset.id, duties: preset.roles.map(\.id))
+        let saved = try store.load().first?.resolvedMembers ?? []
+        check(saved.map(\.model) == [nil, nil, nil, "sonnet", nil] && saved.map(\.effort) == preset.roles.map(\.effort),
+              "調査の担当ごとにモデルと推論量を保存")
+        let expected = ["codex/medium", "codex/high", "codex/high", "sonnet/medium", "codex/high"]
+        for round in 1...2 {
+            if round == 2 { try await hub.openDirectPair(id) }
+            let ready = await until(10) {
+                let members = await hub.snapshot().pairs.first?.members ?? []
+                return members.count == 5 && members.allSatisfy { $0.connection == .connected }
+            }
+            check(ready, "調査の5人がつながる（\(round)回目）")
+            let members = await hub.snapshot().pairs.first?.members ?? []
+            check(members.map(\.duty) == preset.roles.map(\.name), "5人に正しい担当が付く")
+            for (member, value) in zip(members, expected) {
+                let before = await hub.history(pairId: id).count
+                try await hub.send("role-settings", to: member.target)
+                check(await until(5) {
+                    await hub.history(pairId: id).dropFirst(before).contains { $0.from != .user && $0.text == value }
+                }, "\(member.target.role ?? "?") が \(value) を受け取る（\(round)回目）")
+            }
+            try await hub.closeDirectPair(id)
+        }
+    } catch { check(false, "調査の5人の起動指定: \(error)") }
 }

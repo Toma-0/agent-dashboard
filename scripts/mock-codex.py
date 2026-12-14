@@ -307,7 +307,9 @@ elif sc == "pair":
             continue
         reply(m, {"turn": {"id": "U1"}}); status("active")
         imgs = [i for i in m["params"]["input"] if i.get("type") == "localImage"]
-        if "つながりの確かめ" in text:
+        if text == "role-settings":
+            message("codex/" + m["params"].get("effort", "default"))
+        elif "つながりの確かめ" in text:
             # 開いたときの ping・pong（#17）: 届いた印で、本物の notify.sh を通して Claude に pong を返す（MOCK_NO_PONG なら返さない）
             import re, subprocess
             tok = re.search(r"ping (\w+)", text).group(1)

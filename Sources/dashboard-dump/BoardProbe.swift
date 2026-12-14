@@ -18,6 +18,8 @@ func boardMockProbe(mockClaude: String, mockCodex: String) async {
     do {
         let empty = try board.load()
         check(empty.isEmpty, "ファイルが無いときは空")
+        let emptyExport = try board.handoffMarkdown()
+        check(emptyExport.contains("## 未完了（0件）") && emptyExport.contains("## 完了（0件）"), "空の表も書き出せる")
         let emptyMirror = board.mirrorData().flatMap { try? decoder.decode([WorkBoard.Item].self, from: $0) }
         check(emptyMirror?.isEmpty == true, "ファイルが無いときは、空の表を写す")
         check(!FileManager.default.fileExists(atPath: board.url.path + ".lock"), "読むだけでは鍵のファイルを作らない")
@@ -47,7 +49,21 @@ func boardMockProbe(mockClaude: String, mockCodex: String) async {
         catch { check(error as? WorkBoard.Failure == .notTaker, "終わった作業は、もう終えられない") }
         let again = try board.take(by: y)
         check(again?.number == 2, "戻した #2 は、また取れる")
+        try board.add(title: "三つ目", text: "前半\n後半", by: nil, now: Date(timeIntervalSince1970: 0))
+        let before = try Data(contentsOf: board.url)
+        let md = try board.handoffMarkdown()
+        let headings = md.components(separatedBy: "\n").filter { $0.hasPrefix("##") }
+        check(headings == ["## 未完了（2件）", "### #2　二つ目の作業", "### #3　三つ目", "## 完了（1件）", "### #1　一つ目の作業"],
+              "作業中・待ちを番号順にまとめ、完了を後にして全件出す")
+        check(md.contains("状態　作業中\n- 依頼元　一つ目（a）\n- 担当　二つ目（b）")
+              && md.contains("状態　待ち\n- 依頼元　ユーザーさん\n- 担当　未割り当て")
+              && md.contains("状態　完了\n- 依頼元　ユーザーさん\n- 担当　二つ目（b）"), "依頼元・担当・状態が分かる")
+        check(md.contains("登録日時　1970-01-01T00:00:00Z\n- 更新日時　1970-01-01T00:00:00Z")
+              && md.contains("    前半\n    後半") && md.contains("    中身1") && md.contains("    中身2"), "日時と複数行の本文を保つ")
+        check((try? Data(contentsOf: board.url)) == before, "書き出しても作業表は変わらない")
         try Data("not json".utf8).write(to: board.url)
+        do { _ = try board.handoffMarkdown(); check(false, "壊れた表を書き出した") }
+        catch { check(error as? WorkBoard.Failure == .unreadable, "壊れた表は書き出さない") }
         do { _ = try board.load(); check(false, "壊れた表を読めてしまった") }
         catch { check(error as? WorkBoard.Failure == .unreadable, "形の違う表は unreadable") }
         do { try board.add(title: "t", text: "", by: nil); check(false, "壊れた表に書いてしまった") }

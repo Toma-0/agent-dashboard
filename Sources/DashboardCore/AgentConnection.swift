@@ -130,6 +130,8 @@ public struct ConnectionTool: Sendable, Equatable {
     public let name: String
     public let detail: String?
 
+    var filePaths: [String] = []
+
     public init(name: String, detail: String?) {
         self.name = name
         self.detail = detail.map(Self.oneLine).flatMap { $0.isEmpty ? nil : $0 }
@@ -149,7 +151,10 @@ public struct ConnectionTool: Sendable, Equatable {
                                      "MultiEdit": "file_path", "NotebookEdit": "notebook_path", "Grep": "pattern",
                                      "Glob": "pattern", "WebFetch": "url", "WebSearch": "query", "Task": "description",
                                      "Agent": "description"]
-        return ConnectionTool(name: name, detail: key[name].flatMap { input[$0] as? String })
+        let value = key[name].flatMap { input[$0] as? String }
+        var tool = ConnectionTool(name: name, detail: value)
+        if let value, ["Read", "Write", "Edit", "MultiEdit", "NotebookEdit"].contains(name) { tool.filePaths = [value] }
+        return tool
     }
 }
 
