@@ -7,8 +7,69 @@ enum ReplyBlock: Equatable {
     case heading(Int, String)
     case item(String, String)
     case code(String, String)
+    case table([String], [[String]])
+
+    private static func displayLine(_ raw: String, escaped: Bool) -> String {
+        guard escaped else { return raw }
+        var line = raw
+        if line.hasSuffix("\\"), !line.hasSuffix("\\\\") { line.removeLast() }
+        for space in ["&#x20;", "&#32;"] where line.hasPrefix(space) {
+            line = " " + line.dropFirst(space.count)
+        }
+        if line.trimmingCharacters(in: .whitespaces).hasPrefix("\\|") {
+            line = line.replacingOccurrences(of: "\\|", with: "|", options: [], range: line.range(of: "\\|"))
+        }
+        if let split = line.firstIndex(of: " "), line[..<split].hasSuffix("\\."),
+           line[..<split].dropLast(2).allSatisfy(\.isNumber) {
+            line.remove(at: line.index(split, offsetBy: -2))
+        }
+        for mark in ["`", "*", "(", ")", ":"] where line.contains("\\") {
+            line = line.replacingOccurrences(of: "\\" + mark, with: mark)
+        }
+        return line
+    }
+
+    private static func cells(_ line: String) -> [String]? {
+        guard line.contains("|") else { return nil }
+        var cells = [""]
+        var inCode = false
+        var escaped = false
+        for c in line.trimmingCharacters(in: .whitespaces) {
+            if !escaped && c == "`" { inCode.toggle() }
+            if !escaped && !inCode && c == "|" { cells.append("") }
+            else { cells[cells.count - 1].append(c) }
+            escaped = !escaped && c == "\\"
+        }
+        guard cells.count > 1 else { return nil }
+        if cells.last == "" { cells.removeLast() }
+        if cells.first == "" { cells.removeFirst() }
+        return cells.isEmpty ? nil : cells.map { $0.trimmingCharacters(in: .whitespaces) }
+    }
+
+    private static let digest = try! NSRegularExpression(
+        pattern: #"https?://[^\s]+|(?<![A-Za-z0-9_])([0-9a-fA-F]{64}|[0-9a-fA-F]{40})(?![A-Za-z0-9_])"#,
+        options: .caseInsensitive)
+
+    private static func shortened(_ line: String, hashes: inout [String]) -> String {
+        guard line.utf8.count >= 40 else { return line }
+        var output = ""
+        var start = line.startIndex
+        for match in digest.matches(in: line, range: NSRange(line.startIndex..., in: line)) {
+            guard let range = Range(match.range(at: 1), in: line) else { continue }
+            let hash = String(line[range])
+            if !hashes.contains(hash) { hashes.append(hash) }
+            output += line[start..<range.lowerBound] + hash.prefix(8) + "…" + hash.suffix(4)
+            start = range.upperBound
+        }
+        return output.isEmpty ? line : output + line[start...]
+    }
 
     static func parse(_ source: String) -> [ReplyBlock] {
+        var hashes: [String] = []
+        return parse(source, hashes: &hashes)
+    }
+
+    static func parse(_ source: String, hashes: inout [String]) -> [ReplyBlock] {
         var result: [ReplyBlock] = []
         var lines: [String] = []
         var fence: String?
@@ -17,21 +78,41 @@ enum ReplyBlock: Equatable {
             if !lines.isEmpty { result.append(.paragraph(lines.joined(separator: "\n"))) }
             lines.removeAll(keepingCapacity: true)
         }
-        for line in source.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n") {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
+        let raw = source.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+        let escaped = source.contains("]\\(http") || source.contains("&#x20;") ||
+            source.contains("\\\n") || source.contains("\\*\\*") && source.contains("\\`")
+        func display(_ index: Int) -> String { displayLine(raw[index], escaped: escaped) }
+        var index = 0
+        while index < raw.count {
+            let original = raw[index]
+            index += 1
             if let marker = fence {
+                let trimmed = original.trimmingCharacters(in: .whitespaces)
                 if trimmed.count >= marker.count && trimmed.allSatisfy({ $0 == marker.first }) {
                     result.append(.code(language, lines.joined(separator: "\n")))
                     fence = nil
                     lines.removeAll(keepingCapacity: true)
-                } else { lines.append(line) }
+                } else { lines.append(original) }
                 continue
             }
+            let line = shortened(display(index - 1), hashes: &hashes)
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
             if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") {
                 flush()
                 let marker = trimmed.prefix { $0 == trimmed.first }
                 fence = String(marker)
                 language = trimmed.dropFirst(marker.count).trimmingCharacters(in: .whitespaces)
+            } else if index < raw.count, let header = cells(line), let separator = cells(display(index)),
+                      header.count == separator.count,
+                      separator.allSatisfy({ $0.range(of: #"^:?-{3,}:?$"#, options: .regularExpression) != nil }) {
+                flush()
+                index += 1
+                var rows: [[String]] = []
+                while index < raw.count, let row = cells(display(index)), row.count == header.count {
+                    rows.append(row.map { shortened($0, hashes: &hashes) })
+                    index += 1
+                }
+                result.append(.table(header, rows))
             } else if trimmed.isEmpty {
                 flush()
             } else if let space = trimmed.firstIndex(of: " ") {
@@ -78,7 +159,7 @@ private struct CopyTextButton: View {
     }
 }
 
-private struct ReplyBody: View {
+private struct ReplyBody: View, Equatable {
     let text: String
 
     private func inline(_ string: String) -> Text {
@@ -96,9 +177,37 @@ private struct ReplyBody: View {
         return Text(value)
     }
 
+    private func table(_ header: [String], _ rows: [[String]]) -> some View {
+        let all = [header] + rows
+        let widths = header.indices.map { col -> CGFloat in
+            let longest = all.map { $0[col].utf8.count }.max() ?? 0
+            return min(col == 0 ? 166 : 390, max(92, CGFloat(longest) * 7 + 28))
+        }
+        return ScrollView(.horizontal) {
+            Grid(alignment: .topLeading, horizontalSpacing: 0, verticalSpacing: 0) {
+                ForEach(all.indices, id: \.self) { row in
+                    GridRow {
+                        ForEach(header.indices, id: \.self) { col in
+                            inline(all[row][col])
+                                .font(.system(size: 14, weight: row == 0 ? .semibold : .regular))
+                                .fixedSize(horizontal: false, vertical: true)
+                                .padding(.horizontal, 12).padding(.vertical, 9)
+                                .frame(width: widths[col], alignment: .leading)
+                        }
+                    }
+                    .background(row == 0 ? DashboardTheme.terminalHeader : row.isMultiple(of: 2) ? DashboardTheme.blueTint : Color.clear)
+                    .overlay(alignment: .bottom) { Divider().overlay(DashboardTheme.line) }
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 9))
+            .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(DashboardTheme.line))
+        }
+    }
+
     var body: some View {
-        let blocks = ReplyBlock.parse(text)
-        VStack(alignment: .leading, spacing: 10) {
+        var hashes: [String] = []
+        let blocks = ReplyBlock.parse(text, hashes: &hashes)
+        return VStack(alignment: .leading, spacing: 10) {
             ForEach(blocks.indices, id: \.self) { index in
                 switch blocks[index] {
                 case .heading(let level, let title):
@@ -111,6 +220,8 @@ private struct ReplyBody: View {
                         Text(verbatim: marker).foregroundStyle(DashboardTheme.muted).fixedSize()
                         inline(content)
                     }.padding(.leading, 6)
+                case .table(let header, let rows):
+                    table(header, rows)
                 case .code(let language, let code):
                     VStack(alignment: .leading, spacing: 0) {
                         HStack {
@@ -131,6 +242,18 @@ private struct ReplyBody: View {
                     .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(DashboardTheme.line))
                 }
             }
+            if !hashes.isEmpty {
+                DisclosureGroup("SHA の全文（\(hashes.count)件）") {
+                    ForEach(hashes, id: \.self) { hash in
+                        HStack(alignment: .firstTextBaseline, spacing: 12) {
+                            Text(verbatim: hash).font(.system(size: 13, design: .monospaced))
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 0)
+                            CopyTextButton(text: hash).fixedSize()
+                        }.padding(.vertical, 5)
+                    }
+                }.font(.callout).tint(DashboardTheme.sky)
+            }
         }
         .font(.system(size: 16))
         .lineSpacing(6)
@@ -142,6 +265,7 @@ private struct ReplyBody: View {
 private struct ConversationEntry: View {
     let pair: PairState
     let message: PairMessage
+    let team: Bool
     let openImage: (PairImage) -> Void
     let openFile: (PairFile) -> Void
 
@@ -151,6 +275,9 @@ private struct ConversationEntry: View {
         case .unknown: return "お知らせ"
         case .agent(let kind):
             if let role, let member = pair.members.first(where: { $0.target.role == role && $0.target.agent == kind }) {
+                if team, let duty = member.duty, pair.members.filter({ $0.duty == duty }).count == 1 {
+                    return duty
+                }
                 return pair.displayName(member.target)
             }
             return kindName(kind)
@@ -159,7 +286,7 @@ private struct ConversationEntry: View {
 
     var body: some View {
         let human = message.from == .user
-        let relay = message.from != .user && message.to != .user
+        let relay = message.to != .user && (!human || team)
         let tint = message.from == .agent(.claude) ? DashboardTheme.violet : DashboardTheme.sky
         VStack(alignment: human ? .trailing : .leading, spacing: 9) {
             HStack(spacing: 8) {
@@ -176,16 +303,14 @@ private struct ConversationEntry: View {
                 }
             }
             if !message.text.isEmpty {
-                if human {
-                    Text(verbatim: message.text).font(.system(size: 16)).lineSpacing(5)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .textSelection(.enabled)
+                if human || team {
+                    ReplyBody(text: message.text).equatable()
                         .padding(.vertical, 13).padding(.horizontal, 18)
-                        .background(DashboardTheme.blueTint, in: RoundedRectangle(cornerRadius: 19))
-                        .overlay(RoundedRectangle(cornerRadius: 19).strokeBorder(DashboardTheme.blue.opacity(0.32)))
-                        .padding(.leading, 46)
+                        .background(human ? DashboardTheme.blueTint : DashboardTheme.surface, in: RoundedRectangle(cornerRadius: 18))
+                        .overlay(RoundedRectangle(cornerRadius: 18).strokeBorder((human ? DashboardTheme.blue : tint).opacity(0.28)))
+                        .padding(human ? .leading : .trailing, 42)
                 } else {
-                    ReplyBody(text: message.text)
+                    ReplyBody(text: message.text).equatable()
                 }
             }
             ForEach(message.images.indices, id: \.self) { i in
@@ -196,7 +321,6 @@ private struct ConversationEntry: View {
             ForEach(message.files.indices, id: \.self) { i in
                 DeliverableFileRow(file: message.files[i], maker: nil) { openFile(message.files[i]) }
             }
-            if !human && !message.text.isEmpty { CopyTextButton(text: message.text) }
         }
         .foregroundStyle(DashboardTheme.ink)
         .frame(maxWidth: .infinity, alignment: human ? .trailing : .leading)
@@ -205,26 +329,33 @@ private struct ConversationEntry: View {
 
 struct FocusedConversation: View {
     let pair: PairState
-    let member: MemberState
+    let member: MemberState?
     let messages: [PairMessage]
+    let conversationOrder: [Int]
     let openImage: (PairImage) -> Void
     let openFile: (PairFile) -> Void
     @State private var atEnd = true
 
     var body: some View {
-        let entries = messages.filter { $0.involves(member.target) }
+        let entries = member.map { selected in messages.indices.filter { messages[$0].involves(selected.target) } } ?? conversationOrder
+        let participants = member.map { [$0] } ?? pair.members
+        let active = participants.filter { $0.connection == .connected && $0.status == .running }
+        let waiting = PendingRequest.waitingLabel(for: participants.flatMap(\.pending))
         ScrollViewReader { reader in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 28) {
-                    ForEach(entries.indices, id: \.self) { index in
-                        ConversationEntry(pair: pair, message: entries[index], openImage: openImage, openFile: openFile)
+                    ForEach(entries, id: \.self) { index in
+                        ConversationEntry(pair: pair, message: messages[index], team: member == nil,
+                                          openImage: openImage, openFile: openFile)
                     }
-                    if let waiting = PendingRequest.waitingLabel(for: member.pending) {
+                    if let waiting {
                         Label(waiting, systemImage: "bubble.left.and.bubble.right").foregroundStyle(DashboardTheme.pink)
-                    } else if member.connection == .connected && member.status == .running {
+                    }
+                    ForEach(active, id: \.target) { worker in
                         HStack(spacing: 10) {
                             ProgressView().controlSize(.small)
-                            Text(member.task ?? "作業中…").lineLimit(2)
+                            if member == nil { Text(pair.displayName(worker.target)).fontWeight(.medium) }
+                            Text(worker.task ?? "作業中…").lineLimit(2)
                         }.foregroundStyle(DashboardTheme.muted)
                     }
                     Color.clear.frame(height: 1).id("end")
@@ -237,11 +368,13 @@ struct FocusedConversation: View {
             }
             .defaultScrollAnchor(.bottom)
             .overlay {
-                if entries.isEmpty && member.status != .running && member.pending.isEmpty {
+                if entries.isEmpty && active.isEmpty && waiting == nil {
                     VStack(spacing: 12) {
                         Image(systemName: "bubble.left.and.text.bubble.right").font(.system(size: 30)).foregroundStyle(DashboardTheme.blue)
-                        Text(pair.displayName(member.target)).font(.title2.weight(.semibold))
-                        Text(member.connection == .connected ? "下の入力欄から話しかけてください。" : "接続すると会話を始められます。")
+                        Text(member.map { pair.displayName($0.target) } ?? "全体の会話").font(.title2.weight(.semibold))
+                        Text(participants.contains { $0.connection == .connected }
+                             ? (member == nil ? "下の入力欄で宛先を選んで話しかけてください。" : "下の入力欄から話しかけてください。")
+                             : "接続すると会話を始められます。")
                             .foregroundStyle(DashboardTheme.muted)
                     }.allowsHitTesting(false)
                 }
