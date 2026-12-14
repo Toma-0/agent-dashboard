@@ -271,22 +271,11 @@ final class DirectModel: ObservableObject {
         await refresh()
     }
 
-    func applyDecisions(_ choices: [(PendingRequest, Bool)]) async -> (sent: Int, skipped: Int, failed: Int) {
-        var sent = 0, skipped = 0, failed = 0
-        for (request, allow) in choices {
-            do {
-                try await hub.decideIfCurrent(request, allow: allow)
-                sent += 1
-                sentLetters += 1
-                decided(pairId: request.key.target.pairId)
-            } catch PairHubError.staleRequest, PairHubError.staleTarget, PairHubError.notFound {
-                skipped += 1
-            } catch {
-                failed += 1
-            }
-        }
+    func decideCurrent(_ request: PendingRequest, allow: Bool) async throws {
+        try await hub.decideIfCurrent(request, allow: allow)
+        sentLetters += 1
+        decided(pairId: request.key.target.pairId)
         await refresh()
-        return (sent, skipped, failed)
     }
 
     private static let decisionTallyKey = "decisionTally"

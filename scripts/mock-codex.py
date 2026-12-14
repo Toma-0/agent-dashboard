@@ -442,6 +442,25 @@ elif sc == "steer":
         message(f"steer:{p['input'][0]['text']} expected={p.get('expectedTurnId')}")
     turn_done(); status("idle")
     read(30)
+elif sc in ("unsupported-ping", "unsupported-regular", "unsupported-after-tool"):
+    handshake()
+    turn_start()
+    def unsupported(turn_id):
+        note("turn/completed", {"threadId": "T1", "turn": {"id": turn_id, "status": "failed",
+             "error": {"message": "The model is not supported for this account."}}})
+    unsupported("old")
+    if sc == "unsupported-after-tool":
+        note("item/started", {"threadId": "T1", "turnId": "U1", "item": {"id": "cmd", "type": "commandExecution",
+             "command": "echo done", "cwd": here, "commandActions": []}})
+    unsupported("U1")
+    status("idle")
+    m = read(20)
+    if m and m.get("method") == "turn/start":
+        reply(m, {"turn": {"id": "U2"}})
+        message(m["params"].get("model", "missing") + "/" + m["params"]["input"][0]["text"])
+        unsupported("U2")
+        status("idle")
+    read(20)
 elif sc == "instructions":
     handshake()
     read(30)

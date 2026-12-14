@@ -66,6 +66,7 @@ func probeName(_ e: ConnectionEvent) -> String {
     case .turnFinished(let err): return "turnFinished(error=\(err))"
     case .ended: return "ended"
     case .tool(let t): return "tool(\(t.name))"
+    case .unsupportedModel: return "unsupportedModel"
     case .models(let names): return "models(\(names.count))"
     }
 }
@@ -1838,6 +1839,28 @@ if let index = CommandLine.arguments.firstIndex(of: "--codex-mock-probe"), index
             lock.lock(); defer { lock.unlock() }
             return (error, at!)
         }
+    }
+
+    for scenario in ["unsupported-ping", "unsupported-regular", "unsupported-after-tool"] {
+        let (c, log, folder) = make(scenario)
+        do {
+            try c.start(folder: folder, resume: nil)
+            let text = scenario == "unsupported-regular" ? "ordinary" :
+                "[相方から] ping 1234abcd: これはつながりの確かめです。 bash ~/.claude/agent-dashboard/scripts/notify.sh a \"pong 1234abcd\""
+            try c.sendConfirmed(text)
+            let isUnsupported: (ConnectionEvent) -> Bool = { if case .unsupportedModel = $0 { return true }; return false }
+            if case .unsupportedModel(let model, let token)? = await log.wait(from: 0, timeout: 5, isUnsupported) {
+                check(model == "mock-model-mini", "\(scenario) 使用不可のモデルを避ける")
+                check(token == (scenario == "unsupported-ping" ? "1234abcd" : nil), "\(scenario) 未実行の疎通確認だけを識別")
+            } else { check(false, "\(scenario) 非対応が届く") }
+            let start = log.count
+            try c.send("next")
+            if case .unsupportedModel(let model, _)? = await log.wait(from: start, timeout: 5, isUnsupported) {
+                check(model == nil && log.all.filter(isUnsupported).count == 2, "\(scenario) 古い回は除き切り替えは1回")
+            } else { check(false, "\(scenario) 次の回の失敗が届く") }
+            check(log.texts(from: 0) == ["mock-model-mini/next"], "\(scenario) 再送せず次の回は新しいモデル")
+        } catch { check(false, "\(scenario) モデル切り替えの試し") }
+        c.stop()
     }
 
     print("== basic: 始める・利用上限・送る・会話の記憶")

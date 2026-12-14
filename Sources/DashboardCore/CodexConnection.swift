@@ -74,6 +74,10 @@ public final class CodexConnection: AgentConnection, @unchecked Sendable {
     private var unknownCount = 0
     private var threadId: String?
     private var threadModel: String?
+    private var availableModels: [String] = []
+    private var replacementModel: String?
+    private var pingTurn: (id: String, token: String)?
+
     /// 照らし合わせて確かめた作業場所（実体のパス）
     private var threadCwd: String?
     private var currentTurnId: String?
@@ -164,7 +168,11 @@ public final class CodexConnection: AgentConnection, @unchecked Sendable {
             }
             // 選べるモデルも、返事を待たずに頼む。返事が無い・読めないときは出さない（画面は「決まりのまま」だけになる。#135）
             _ = try? request("model/list", [:], failOnTimeout: false) { [weak self] result in
-                if case .success(let r) = result, let names = Self.modelNames(r) { self?.continuation.yield(.models(names)) }
+                guard let self, case .success(let r) = result, let names = Self.modelNames(r) else { return }
+                let choices = r["data"] as? [[String: Any]] ?? []
+                let preferred = choices.first { $0["isDefault"] as? Bool == true }?["model"] as? String
+                availableModels = names.filter { $0 == preferred } + names.filter { $0 != preferred }
+                continuation.yield(.models(names))
             }
         } catch {
             proc.stop()
@@ -213,13 +221,15 @@ public final class CodexConnection: AgentConnection, @unchecked Sendable {
             guard ImageFile.read(url) != nil else { throw ConnectionError.unreadableImage }
             input.append(["type": "localImage", "path": url.path])
         }
-        let (threadId, model): (String, String?) = try proc.queue.sync {
+        let (threadId, model, replacement): (String, String?, String?) = try proc.queue.sync {
             guard proc.accepting, let id = self.threadId else { throw ConnectionError.notRunning }
             // 書く前に流す（相手がすぐ答えても、running が idle の後に来ないように）
             continuation.yield(.status(.running))
-            return (id, threadModel)
+            return (id, replacementModel ?? threadModel, replacementModel)
         }
         var params: [String: Any] = ["threadId": threadId, "input": input]
+        if let replacement { params["model"] = replacement }
+        let ping = then == nil ? nil : Self.checkToken(text)
         let effort = DirectSource.effort(environment: environment)
         if let effort { params["effort"] = effort }
         if planMode, let model {
@@ -231,7 +241,10 @@ public final class CodexConnection: AgentConnection, @unchecked Sendable {
         _ = try request("turn/start", params) { [weak self] result in
             guard let self else { return }
             switch result {
-            case .success(let r): currentTurnId = (r["turn"] as? [String: Any])?["id"] as? String
+            case .success(let r):
+                currentTurnId = (r["turn"] as? [String: Any])?["id"] as? String
+                pingTurn = nil
+                if let ping, let id = currentTurnId, !id.isEmpty { pingTurn = (id, ping) }
             case .failure(.noReply): break
             case .failure:
                 continuation.yield(.turnFinished(isError: true))
@@ -496,6 +509,10 @@ public final class CodexConnection: AgentConnection, @unchecked Sendable {
             guard isCurrentThread(params) else { break }
             currentTurnId = (params["turn"] as? [String: Any])?["id"] as? String
         case "item/started":
+            if isCurrentThread(params), let ping = pingTurn, params["turnId"] as? String == ping.id,
+               (params["item"] as? [String: Any])?["type"] as? String != "userMessage" {
+                pingTurn = nil
+            }
             // 利用枠を使い切ったあとの画像の生成は、クレジットを使う（ふつうの3〜5倍の速さで枠を使う）。ユーザーさんの決まり「枠の中で止める」に
             // 従い、その画像の番を止めて知らせる。枠が分からないあいだ（利用上限がまだ届いていない）も止める（#95 の P1）。
             // 止めるのは通知にある番（無ければ今の番）。前の番から遅れて届いた通知では、今の番を止めない（#95 の P2）
@@ -547,7 +564,18 @@ public final class CodexConnection: AgentConnection, @unchecked Sendable {
             // 今の会話の番の終わりだけ。別の番の終わりで、今の番の ID を消さない（248番 必須2）
             guard isCurrentThread(params) else { break }
             let turn = params["turn"] as? [String: Any] ?? [:]
-            if currentTurnId == nil || turn["id"] as? String == currentTurnId { currentTurnId = nil }
+            if let id = turn["id"] as? String, id == currentTurnId {
+                if turn["status"] as? String == "failed", let failure = turn["error"] as? [String: Any],
+                   let reason = (failure["message"] as? String)?.lowercased(),
+                   reason.contains("model"), reason.contains("not supported"), reason.contains("account") {
+                    let token = pingTurn?.id == id ? pingTurn?.token : nil
+                    let next = replacementModel == nil ? availableModels.first { $0 != threadModel && $0 != model } : nil
+                    if let next { replacementModel = next }
+                    continuation.yield(.unsupportedModel(replacement: next, ping: token))
+                }
+                pingTurn = nil
+                currentTurnId = nil
+            }
             if let ended = turn["id"] as? String { startedFileChanges = startedFileChanges.filter { $0.value.turnId != ended } }
             if imageTurn == nil || turn["id"] as? String == imageTurn { imageTurn = nil }
             continuation.yield(.turnFinished(isError: turn["status"] as? String == "failed"))
@@ -588,6 +616,14 @@ public final class CodexConnection: AgentConnection, @unchecked Sendable {
         return ["primary", "secondary"].contains { key in
             ((snapshot[key] as? [String: Any])?["usedPercent"] as? Double).map { $0 >= 100 } ?? false
         }
+    }
+
+    /// 受け付けが確かな組の疎通確認だけに使う。送信本文は保持しない。
+    private static func checkToken(_ text: String) -> String? {
+        guard text.contains("これはつながりの確かめです。"),
+              let match = text.range(of: #"ping [0-9a-f]{8}: "#, options: .regularExpression) else { return nil }
+        let token = String(text[match].dropFirst(5).prefix(8))
+        return text.contains("notify.sh a \"pong \(token)\"") ? token : nil
     }
 
     /// model/list の返事から、選べるモデルの名前を出す（#135）。data の各項目の model（無ければ id）。隠すもの（hidden）は除く。

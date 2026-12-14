@@ -11,23 +11,24 @@ struct ChangesTarget: Codable, Hashable {
     let name: String
     let folder: String
     let baseCommit: String?
+    var useEditor: Bool? = nil
 }
 
 struct ChangesView: View {
     let target: ChangesTarget
-    let recentFiles: [String]
-    @Binding var openedFiles: [String]
-    @Binding var embeddedDirty: Bool
-    let onBack: (() -> Void)?
+    @ObservedObject var direct: DirectModel
+    @State private var openedFiles: [String] = []
+    private var recentFiles: [String] {
+        direct.pairs.first { $0.id == target.pairID && $0.folder == target.folder }?.recentFiles ?? []
+    }
 
     private enum Section: Hashable { case changes, history, activity }
     @State private var section: Section = .changes
     @State private var commits: [WorkspaceChanges.Commit] = []
     @State private var selectedCommit: String?
     @State private var historyError: String?
-    @State private var confirmBack = false
 
-    private var embedded: Bool { onBack != nil }
+    private var useEditor: Bool { target.useEditor == true }
     private var historical: Bool { section == .history }
 
     private enum Mode: Hashable {
@@ -70,14 +71,10 @@ struct ChangesView: View {
     @State private var pendingOpen: PendingOpen?
     @State private var showingOpen = false
 
-    init(target: ChangesTarget, recentFiles: [String] = [], openedFiles: Binding<[String]> = .constant([]),
-         embeddedDirty: Binding<Bool> = .constant(false), onBack: (() -> Void)? = nil) {
+    init(target: ChangesTarget, direct: DirectModel) {
         self.target = target
-        self.recentFiles = recentFiles
-        _openedFiles = openedFiles
-        _embeddedDirty = embeddedDirty
-        self.onBack = onBack
-        _mode = State(initialValue: onBack != nil || target.baseCommit == nil ? .uncommitted : .sinceCreated)
+        self.direct = direct
+        _mode = State(initialValue: target.useEditor == true || target.baseCommit == nil ? .uncommitted : .sinceCreated)
     }
 
     private var folder: URL { URL(fileURLWithPath: target.folder) }
@@ -107,14 +104,7 @@ struct ChangesView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 10) {
-                if let onBack {
-                    Button { if dirty { confirmBack = true } else { onBack() } } label: {
-                        Label("会話に戻る", systemImage: "chevron.left")
-                    }
-                    .disabled(saving)
-                } else {
-                    Text("変更").font(.title2.bold())
-                }
+                Text(useEditor ? "コードエディタ" : "変更").font(.title2.bold())
                 Text(verbatim: target.name).font(.title3).foregroundStyle(DashboardTheme.muted).lineLimit(1)
                 Spacer()
                 if !historical {
@@ -136,7 +126,7 @@ struct ChangesView: View {
                     .buttonStyle(DashboardButtonStyle(primary: false))
                     .help("ワークスペースのフォルダの中のファイルを選んで、アプリの中で書き換える（隠しファイルは除く）")
             }
-            if embedded {
+            if useEditor {
                 HStack {
                     Picker("一覧", selection: $section) {
                         Text("変更").tag(Section.changes)
@@ -190,15 +180,14 @@ struct ChangesView: View {
         .padding(16)
         .frame(minWidth: 760, minHeight: 460)
         .background(DashboardTheme.canvas)
-        .background { if !embedded { DraftCloseGuard(hasDraft: dirty) } }
-        .onChange(of: dirty) { _, value in embeddedDirty = value }
+        .background(DraftCloseGuard(hasDraft: dirty))
         .task(id: base) {
             diff = nil
             files = []
             await loadList()
         }
         .task(id: section) {
-            guard embedded else { return }
+            guard useEditor else { return }
             if historical { await loadHistory() }
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(3))
@@ -210,14 +199,10 @@ struct ChangesView: View {
                 }
             }
         }
-        .alert("保存していない変更があります", isPresented: $confirmBack) {
-            Button("編集を続ける", role: .cancel) {}
-            Button("変更を捨てて戻る", role: .destructive) { onBack?() }
-        } message: { Text("変更を残すには、編集画面で保存してから会話に戻ってください。") }
         .task(id: editGeneration) { await watchDisk() }
         .onChange(of: pane) {
             if pane == .edit && editor == nil { Task { await loadEditor() } }
-            if embedded && pane == .diff { Task { await loadDiff() } }
+            if useEditor && pane == .diff { Task { await loadDiff() } }
         }
         .sheet(isPresented: $showingOpen) {
             OpenFileSheet(folder: folder) { path in section = .changes; request(path, fromList: false) }
@@ -348,7 +333,7 @@ struct ChangesView: View {
                     .foregroundStyle(DashboardTheme.warning)
                 Spacer()
                 Button("読み直す（自分の変更を捨てる）") { Task { await loadEditor() } }
-                if !embedded { Button("上書きして保存") { Task { await save(overwrite: true) } } }
+                if !useEditor { Button("上書きして保存") { Task { await save(overwrite: true) } } }
             }
         }
         if let editError { Text(verbatim: editError).foregroundStyle(DashboardTheme.warning) }
@@ -366,7 +351,7 @@ struct ChangesView: View {
                 Button("保存") { Task { await save(overwrite: false) } }
                     .buttonStyle(DashboardButtonStyle(primary: true))
                     .keyboardShortcut("s", modifiers: .command)
-                    .disabled(!dirty || saving || (embedded && changedOnDisk))
+                    .disabled(!dirty || saving || (useEditor && changedOnDisk))
                     .help("保存する（⌘S）。開いたあとにほかで書き換えられていたら、保存せずに知らせます")
             }
         } else {
@@ -377,7 +362,7 @@ struct ChangesView: View {
     /// ファイルを開く。保存していない変更があれば、先に確かめる
     private func request(_ path: String?, fromList: Bool) {
         guard !saving else { return }
-        if embedded, path == nil { return }
+        if useEditor, path == nil { return }
         if !fromList && path == openPath { pane = .edit; return }
         guard path != openPath || (fromList && selected != path) else { return }
         if dirty && path != openPath {
@@ -389,7 +374,7 @@ struct ChangesView: View {
 
     private func open(_ path: String?, fromList: Bool) {
         selected = files.contains { $0.path == path } ? path : nil
-        if embedded, let path, !historical, !openedFiles.contains(path) {
+        if useEditor, let path, !historical, !openedFiles.contains(path) {
             openedFiles = Array(([path] + openedFiles).prefix(20))
         }
         let changed = path != openPath
@@ -401,7 +386,7 @@ struct ChangesView: View {
             changedOnDisk = false
             editGeneration += 1
         }
-        if !fromList { pane = .edit } else if embedded { pane = .diff }
+        if !fromList { pane = .edit } else if useEditor { pane = .diff }
         if !editable { pane = .diff }
         Task {
             await loadDiff()

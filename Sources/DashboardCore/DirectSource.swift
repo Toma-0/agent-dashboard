@@ -109,6 +109,7 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         var judging: Set<String> = []
         /// 選べるモデル（#135。Codex が model/list で返した名前。Claude は使わない）
         var models: [String] = []
+        var replacementModel: String?
         /// 持ち主がまとめて承認した予定の命令（#132）と、承認したときのつなぎの世代・予定の印（plan.sh が書くたびに変わる）。
         /// つなぎ直した・予定が書き直された（同じ命令でも）ら使わない
         var approvedPlan: Set<String> = []
@@ -477,7 +478,7 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
             var memberState = MemberState(target: target, status: m.status, connection: m.state, contextPercent: m.contextPercent,
                                           fiveHour: m.fiveHour, sevenDay: m.sevenDay, task: task, progress: progress, pending: pending,
                                           duty: runtime.dutyNames[role], plan: plan)
-            memberState.model = runtime.stored.resolvedMembers.first { $0.role == role.rawValue }?.model
+            memberState.model = m.replacementModel ?? runtime.stored.resolvedMembers.first { $0.role == role.rawValue }?.model
             memberState.models = Self.modelChoices(kind: m.kind, codexModels: m.models)
             return memberState
         }
@@ -2099,6 +2100,22 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
             }
         case .turnFinished:
             break
+        case .unsupportedModel(let replacement, let ping):
+            if let replacement {
+                member.replacementModel = replacement
+                addScreen(id, role, mark: "↻", "このアカウントで使えないモデルのため、この接続では「\(replacement)」に切り替えました。通常の伝言は再送しません。")
+            } else {
+                addScreen(id, role, mark: "!", "このアカウントでは指定のモデルを使えません。別のモデルを選んでください。")
+            }
+            if let ping, pairs[id]?.pingToken == ping, role == .a || role == .b {
+                if replacement != nil {
+                    let token = String(UUID().uuidString.prefix(8)).lowercased()
+                    pairs[id]?.pingToken = token
+                    Task { await self.pingStart(id: id, token: token) }
+                } else {
+                    pingFinish(id: id, token: ping, ok: false, reason: "使えるモデルを確認できませんでした")
+                }
+            }
         case .models(let names):
             member.models = names
         case .ended(let reason):

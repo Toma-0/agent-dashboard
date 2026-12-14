@@ -7,6 +7,7 @@ private let accent = DashboardTheme.blue
 
 @main
 struct AgentDashboardMacApp: App {
+    @StateObject private var direct = DirectModel()
     @NSApplicationDelegateAdaptor(DashboardQuitDelegate.self) private var quitDelegate
 
     private static let instance: SingleInstance = {
@@ -64,7 +65,7 @@ struct AgentDashboardMacApp: App {
 
     var body: some Scene {
         Window("Agent Dashboard", id: "dashboard") {
-            DashboardView()
+            DashboardView(direct: direct)
                 .preferredColorScheme(.dark)
                 .frame(minWidth: 870, minHeight: 470)
         }
@@ -72,7 +73,7 @@ struct AgentDashboardMacApp: App {
         // ワークスペースで変えたファイルの一覧と差分（ChangesWindow.swift）。ワークスペースごとに1つ
         WindowGroup("変更", id: "changes", for: ChangesTarget.self) { $target in
             if let target {
-                ChangesView(target: target)
+                ChangesView(target: target, direct: direct)
                     .preferredColorScheme(.dark)
             }
         }
@@ -82,7 +83,7 @@ struct AgentDashboardMacApp: App {
 
 struct DashboardView: View {
     /// 直接の組（186番 追記3）
-    @StateObject private var direct = DirectModel()
+    @ObservedObject var direct: DirectModel
     @State private var devicePair: PairState?
     @State private var watchPair: PairState?
     private enum DirectSheet: Identifiable {
@@ -131,9 +132,7 @@ struct DashboardView: View {
     @State private var showingWorkBoard = false
     /// 持ち主の判断が要るものの一覧（直接のワークスペースをまたぐ）
     @State private var showingInbox = false
-    @State private var editorPairID: String?
-    @State private var editorDirty = false
-    @State private var openedFiles: [String: [String]] = [:]
+    @State private var dashboardBurstID: UUID?
     /// 起動までの準備（初回のセットアップ画面）。必須のものがそろうまでは、起動のたびに出す
     @State private var showingOnboarding = false
     @AppStorage("onboardingCompleted") private var onboardingCompleted = false
@@ -147,16 +146,13 @@ struct DashboardView: View {
     @State private var dismissedDirectQuestions: Set<RequestKey> = []
     private var activeDirectQuestion: PendingRequest? { direct.pending.first { $0.key == openDirectQuestion } }
 
-    /// 前の「左右の入れ替え」の値。並びを覚えていないワークスペースの、はじめの並びにだけ使う（#117）
-    @AppStorage("conversationCodexOnLeft") private var codexOnLeft = false
-    /// ワークスペースごとに覚えた会話のペインの並び（ワークスペースの ID → 役の順。#117）
-    @AppStorage("conversationPaneOrders") private var paneOrdersData = Data()
+    @State private var paneOrders: [String: [String]] = [:]
 
-    /// 会話のペインの役の順（覚えた並び。無ければ種類の並び → 役の順）
     private func paneOrder(_ pair: PairState) -> [String] {
         PaneOrder.arrange(members: pair.members.compactMap { member in member.target.role.map { (role: $0, kind: member.target.agent) } },
-                          saved: PaneOrder.decode(paneOrdersData)[pair.id], codexFirst: codexOnLeft)
+                          saved: paneOrders[pair.id], codexFirst: false)
     }
+
 
     /// 会話のペインを、覚えた並びの順にする。役の無い人は後ろ
     private func orderedMembers(_ pair: PairState) -> [MemberState] {
@@ -170,26 +166,11 @@ struct DashboardView: View {
 
     /// 役のペインを offset だけ動かし、そのワークスペースの並びとして覚える
     private func movePane(_ pair: PairState, role: String, by offset: Int) {
-        var orders = PaneOrder.decode(paneOrdersData)
-        orders[pair.id] = PaneOrder.moved(paneOrder(pair), role: role, by: offset)
-        paneOrdersData = PaneOrder.encode(orders)
+        paneOrders[pair.id] = PaneOrder.moved(paneOrder(pair), role: role, by: offset)
     }
 
     @State private var successGlow = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    @ViewBuilder
-    private var dashboardContent: some View {
-        if let pair = direct.selectedPair, pair.id == editorPairID, pair.useEditor, let folder = pair.folder {
-            ChangesView(target: ChangesTarget(pairID: pair.id, name: pair.name, folder: folder, baseCommit: pair.baseCommit),
-                        recentFiles: pair.recentFiles, openedFiles: Binding(get: { openedFiles[pair.id] ?? [] },
-                                                                    set: { openedFiles[pair.id] = $0 }),
-                        embeddedDirty: $editorDirty, onBack: { editorPairID = nil; editorDirty = false })
-                .id(pair.id)
-        } else {
-            conversationContent
-        }
-    }
 
     private var conversationContent: some View {
         GeometryReader { geometry in
@@ -230,12 +211,8 @@ struct DashboardView: View {
                 .help("選んでいるワークスペースのフォルダの GitHub リポジトリ（git の origin）の、開いている issue を親 → 子の形で見る")
                 Button {
                     guard let pair = direct.selectedPair, let folder = pair.folder else { return }
-                    if pair.useEditor {
-                        editorPairID = pair.id
-                    } else {
-                        openWindow(id: "changes", value: ChangesTarget(pairID: pair.id, name: pair.name, folder: folder,
-                                                                       baseCommit: pair.baseCommit))
-                    }
+                    openWindow(id: "changes", value: ChangesTarget(pairID: pair.id, name: pair.name, folder: folder,
+                                                                 baseCommit: pair.baseCommit, useEditor: pair.useEditor))
                 } label: {
                     Text(direct.selectedPair?.useEditor == true ? "コードエディタ" : "変更")
                         .font(.system(size: 14, weight: .semibold))
@@ -288,7 +265,7 @@ struct DashboardView: View {
     }
 
     var body: some View {
-        dashboardContent
+        conversationContent
         .disabled(activeDirectQuestion != nil)
         .accessibilityHidden(activeDirectQuestion != nil)
         .overlay {
@@ -313,12 +290,14 @@ struct DashboardView: View {
                     .allowsHitTesting(false)
             }
         }
+        .onChange(of: direct.decisionBurst?.id) { _, id in
+            if !showingInbox { dashboardBurstID = id }
+        }
         .overlay {
-            // 許可・拒否を押した瞬間に弾ける（#131）。押した確認の画面は閉じるので、画面全体の上に出す
-            if let burst = direct.decisionBurst {
+            if let dashboardBurstID {
                 // 文と数は出さず、紙飛行機が飛んでいく（ユーザーさん 2026-12-10）
                 DecisionBurstOverlay()
-                    .id(burst.id)
+                    .id(dashboardBurstID)
                     .allowsHitTesting(false)
             }
         }
@@ -336,8 +315,6 @@ struct DashboardView: View {
         .onChange(of: direct.selectedPairID) { _, _ in
             openedImage = nil
             openedFile = nil
-            editorPairID = nil
-            editorDirty = false
         }
         .onChange(of: direct.pending.map(\.key)) { _, keys in
             dismissedDirectQuestions.formIntersection(keys)
@@ -426,7 +403,7 @@ struct DashboardView: View {
     }
 
     /// 下書きが残っているか（閉じるときの確認）
-    private var hasDraft: Bool { direct.hasDraft || editorDirty }
+    private var hasDraft: Bool { direct.hasDraft }
 
     /// 直接の組を選ぶ
     private func selectDirect(_ id: String?) {
@@ -585,7 +562,7 @@ struct DashboardView: View {
             }
             GeometryReader { geometry in
                 PaneColumns(count: pair.members.count, size: geometry.size) { width in
-                    // ワークスペースごとに覚えた並び（#117）。覚えていなければ種類の並び → 役の順（#27）
+                    // 起動時は役の順。起動中に並べ替えたときだけ、その順を使う。
                     let order = paneOrder(pair)
                     ForEach(orderedMembers(pair), id: \.target) { member in
                         let role = member.target.role ?? ""
@@ -688,7 +665,9 @@ struct DashboardView: View {
     private func manage(_ action: PairManagementAction, _ pair: PairState) {
         switch action {
         case .rename: directSheet = .rename(pair)
-        case .open: direct.run { try await direct.open(pair.id) }
+        case .open:
+            paneOrders[pair.id] = nil
+            direct.run { try await direct.open(pair.id) }
         case .remove: direct.run { try await direct.remove(pair.id) }
         }
     }
@@ -709,7 +688,7 @@ struct DashboardView: View {
 
     private func showNextQuestion() {
         guard workspaceToClose == nil, !closingWorkspace, directReview == nil, !direct.composing, !direct.sending else { return }
-        guard editorPairID == nil, !showingInbox, openDirectQuestion == nil else { return }
+        guard !showingInbox, openDirectQuestion == nil else { return }
         if let next = direct.pending.first(where: { request in
             if case .permission = request.kind { return false }
             return !dismissedDirectQuestions.contains(request.key) &&

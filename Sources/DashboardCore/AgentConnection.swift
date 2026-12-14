@@ -123,6 +123,7 @@ public enum ConnectionEvent: Sendable {
     case tool(ConnectionTool)
     /// 選べるモデルの名前（#135。Codex の model/list の返事。Claude は出さない）
     case models([String])
+    case unsupportedModel(replacement: String?, ping: String?)
 }
 
 /// 使った道具の名前と、画面に出す一言（命令・ファイルの場所・検索の言葉など。1行に縮める）

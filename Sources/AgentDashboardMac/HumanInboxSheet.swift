@@ -3,12 +3,12 @@ import SwiftUI
 
 /// 持ち主の判断が要るものの一覧（直接のワークスペースをまたぐ）。
 /// 読むだけと分かる許可の求めはアプリが許可するので（PermissionTriage）、ここに出るのは持ち主が決めるものだけ。
-/// 実行許可は選んだ分だけ反映する。質問には各ワークスペースの画面で答える。
+/// 実行許可は行ごとに反映する。質問には各ワークスペースの画面で答える。
 struct HumanInboxSheet: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject var direct: DirectModel
-    @State private var choices: [RequestKey: (request: PendingRequest, allow: Bool)] = [:]
-    @State private var applying = false
+    @State private var burstID: UUID?
+    @State private var applying = Set<RequestKey>()
     @State private var feedback: String?
     let open: (PairState, PendingRequest) -> Void
 
@@ -36,12 +36,10 @@ struct HumanInboxSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("判断待ち").font(.title2.bold())
-            Text("実行内容を確認して判断を選んでください。「保留」は送信しません。質問には「開く」から回答できます。")
+            Text("許可は今回の1件だけに適用されます。質問には「開く」から回答できます。")
                 .font(.caption)
                 .foregroundStyle(DashboardTheme.muted)
             let list = rows
-            let selected = list.compactMap { choices[$0.id] }
-            let allowed = selected.filter { $0.1 }.count
             if list.isEmpty {
                 Text("判断待ちはありません。").foregroundStyle(DashboardTheme.muted)
             }
@@ -55,39 +53,35 @@ struct HumanInboxSheet: View {
             .dashboardSurface()
             if let feedback { Text(feedback).font(.callout).foregroundStyle(DashboardTheme.muted) }
             HStack {
-                Text("今回だけ許可 \(allowed) 件　拒否 \(selected.count - allowed) 件").monospacedDigit()
                 Spacer()
-                Button(applying ? "反映中…" : "まとめて反映") {
-                    guard !applying else { return }
-                    applying = true
-                    feedback = nil
-                    Task {
-                        let result = await direct.applyDecisions(selected)
-                        choices.removeAll()
-                        feedback = "送信 \(result.sent) 件　対象外になった依頼 \(result.skipped) 件　送信を確認できない依頼 \(result.failed) 件"
-                        applying = false
-                    }
-                }
-                .buttonStyle(DashboardButtonStyle(primary: true))
-                .disabled(selected.isEmpty)
-                Button("閉じる") { dismiss() }
-                    .keyboardShortcut(.cancelAction)
-            }
-        }
-        .disabled(applying)
-        .interactiveDismissDisabled(applying)
-        .onChange(of: rows.map(\.request)) { previous, current in
-            guard !applying else { return }
-            for old in previous where choices[old.key] != nil {
-                let next = current.first { $0.key == old.key }
-                if next?.date != old.date || next?.kind != old.kind || next?.triage != old.triage {
-                    choices[old.key] = nil
-                    feedback = "解決済み、または内容が変わった依頼を選択から外しました。"
-                }
+                Button("閉じる") { dismiss() }.keyboardShortcut(.cancelAction)
             }
         }
         .padding(20)
         .frame(width: 760, height: 540)
+        .onChange(of: direct.decisionBurst?.id) { _, id in burstID = id }
+        .overlay {
+            if let burstID {
+                DecisionBurstOverlay()
+                    .id(burstID)
+                    .allowsHitTesting(false)
+            }
+        }
+    }
+
+    private func decide(_ row: Row, allow: Bool) {
+        guard applying.insert(row.id).inserted else { return }
+        feedback = nil
+        Task {
+            defer { applying.remove(row.id) }
+            do {
+                try await direct.decideCurrent(row.request, allow: allow)
+            } catch PairHubError.staleRequest, PairHubError.staleTarget, PairHubError.notFound {
+                feedback = "依頼が変わったため反映しませんでした。"
+            } catch {
+                feedback = "反映を確認できませんでした。会話で状態を確認してください。"
+            }
+        }
     }
 
     private func rowView(_ row: Row) -> some View {
@@ -124,23 +118,18 @@ struct HumanInboxSheet: View {
             }
             Spacer()
             if case .permission(_, _, _, _, let allowable) = row.request.kind {
-                Picker("判断", selection: Binding<Bool?>(
-                    get: { choices[row.id]?.allow },
-                    set: { choices[row.id] = $0.map { (row.request, $0) }; feedback = nil }
-                )) {
-                    Text("保留").tag(Bool?.none)
-                    Text("拒否").tag(Optional(false))
-                    if allowable { Text("今回だけ許可").tag(Optional(true)) }
-                }
-                .labelsHidden()
-                .pickerStyle(.segmented)
-                .frame(width: 260)
+                Button("許可") { decide(row, allow: true) }
+                    .disabled(!allowable || applying.contains(row.id))
+                    .help("今回の1件だけ許可")
+                Button("拒否") { decide(row, allow: false) }
+                    .disabled(applying.contains(row.id))
             }
             Button("開く") {
                 dismiss()
                 open(row.pair, row.request)
             }
             .buttonStyle(DashboardButtonStyle(primary: false))
+            .disabled(applying.contains(row.id))
         }
         .padding(.vertical, 4)
     }

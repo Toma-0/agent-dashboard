@@ -7,10 +7,12 @@ func paneOrderProbe() {
     let team: [(role: String, kind: AgentKind)] = [(role: "a", kind: .claude), (role: "b", kind: .codex),
                                                    (role: "c", kind: .claude), (role: "d", kind: .codex)]
 
-    print("== 覚えた並びが無いとき（前の左右の入れ替えの値に従う）")
-    check(PaneOrder.arrange(members: team, saved: nil, codexFirst: false) == ["a", "c", "b", "d"], "Claude が左: a・c・b・d")
-    check(PaneOrder.arrange(members: team, saved: nil, codexFirst: true) == ["b", "d", "a", "c"], "Codex が左: b・d・a・c")
-    check(PaneOrder.arrange(members: team, saved: [], codexFirst: false) == ["a", "c", "b", "d"], "空の並びは無いのと同じ")
+    print("== 起動時の役順")
+    check(PaneOrder.arrange(members: Array((team + [(role: "e", kind: .claude)]).reversed()), saved: nil,
+                            codexFirst: true) == ["a", "b", "c", "d", "e"], "種類や登録順によらず5人を役の順に並べる")
+    check(PaneOrder.arrange(members: team, saved: nil, codexFirst: false) == ["a", "b", "c", "d"], "起動時は役の順")
+    check(PaneOrder.arrange(members: team, saved: nil, codexFirst: true) == ["a", "b", "c", "d"], "以前の左右設定によらず役の順")
+    check(PaneOrder.arrange(members: team, saved: [], codexFirst: false) == ["a", "b", "c", "d"], "空の並びは無いのと同じ")
 
     print("== 覚えた並びがあるとき")
     check(PaneOrder.arrange(members: team, saved: ["d", "a", "b", "c"], codexFirst: false) == ["d", "a", "b", "c"],
