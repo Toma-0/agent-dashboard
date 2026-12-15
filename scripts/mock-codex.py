@@ -42,6 +42,20 @@ def handshake(rate_limits=True, limits=None):
     m = read()  # initialized
     m = read()
     p = m["params"]
+    if sc.startswith("resume-missing"):
+        assert m["method"] == "thread/resume" and p["threadId"] == "T9"
+        error = {"code": -32600, "message": "no rollout found for thread id T9"}
+        if sc == "resume-missing-code": error["code"] = -32000
+        if sc == "resume-missing-other": error["message"] = "no rollout found for thread id T90"
+        if sc == "resume-missing-denied": error["message"] = "permission denied"
+        response = {"id": m["id"], "error": error}
+        if sc == "resume-missing-mixed": response["result"] = {}
+        emit(response)
+        m = read()
+        if not m: sys.exit(0)
+        del p["threadId"]
+        p["ephemeral"] = False
+        assert m["method"] == "thread/start" and m["params"] == p
     global access_settings
     access_settings = "/".join([p["sandbox"], p["approvalPolicy"], p.get("approvalsReviewer", "user")])
     if sc == "instructions":
@@ -52,7 +66,7 @@ def handshake(rate_limits=True, limits=None):
                        "hasModel": "model" in p, "model": p.get("model")}, f, ensure_ascii=False)
     r = {"thread": {"id": p.get("threadId", "T1")}, "model": "mock-model", "cwd": p["cwd"],
          "sandbox": SANDBOX[p["sandbox"]], "approvalPolicy": p["approvalPolicy"], "approvalsReviewer": p.get("approvalsReviewer", "user")}
-    if sc == "weak-sandbox": r["sandbox"] = {"type": "dangerFullAccess"}
+    if sc in ("weak-sandbox", "resume-missing-weak"): r["sandbox"] = {"type": "dangerFullAccess"}
     if sc == "network-on": r["sandbox"] = dict(SANDBOX[p["sandbox"]], networkAccess=True)
     if sc == "outside-root": r["sandbox"] = dict(SANDBOX["workspace-write"], writableRoots=["/"])
     if sc == "wrong-cwd": r["cwd"] = "/"
@@ -100,9 +114,10 @@ def approval(rid, **over):
     for k in [k for k, v in over.items() if v is ...]: del params[k]
     emit({"id": rid, "method": "item/commandExecution/requestApproval", "params": params})
 
-if sc in ("basic", "resume"):
+if sc in ("basic", "resume") or sc.startswith("resume-missing"):
     handshake()
     m = turn_start()
+    if sc == "resume-missing": assert m["method"] == "turn/start" and m["params"]["threadId"] == "T1"
     note("thread/tokenUsage/updated", {"threadId": "T1", "turnId": "U1", "tokenUsage": {"last": {"totalTokens": 50}, "modelContextWindow": 200}})
     message("pong"); turn_done(); status("idle")
     read(30)

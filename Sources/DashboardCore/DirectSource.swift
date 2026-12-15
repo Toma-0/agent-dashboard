@@ -853,7 +853,10 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
                 } else {
                     try connection.start(folder: folder, resume: resume)
                 }
-                await self?.markConnected(id: id, role: role, generation: generation)
+                // Codex は再開時に ID が変わり得るので、started で宛先を反映してから送れるようにする。
+                if !(connection is CodexConnection) {
+                    await self?.markConnected(id: id, role: role, generation: generation)
+                }
                 if supportsDelegation(kind) {
                     await self?.markDelegationAvailable(id: id, role: role, generation: generation)
                 }
@@ -1969,7 +1972,7 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
 
     private func markDelegationAvailable(id: String, role: MemberRole, generation: Int) {
         guard let pair = pairs[id], !pair.closed, pair.members[role]?.generation == generation,
-              pair.members[role]?.state == .connected else { return }
+              pair.members[role]?.state == .connected || pair.members[role]?.state == .connecting else { return }
         pairs[id]?.members[role]?.canDelegate = true
     }
 
@@ -2217,6 +2220,9 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
             }
         }
         pairs[id]?.members[role] = member
+        if case .started = event, member.connection is CodexConnection {
+            markConnected(id: id, role: role, generation: generation)
+        }
         if becameIdle { noticeIdle(id: id, role: role) }
     }
 

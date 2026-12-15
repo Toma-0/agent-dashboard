@@ -87,7 +87,8 @@ public final class CodexConnection: AgentConnection, MemberAccessConnection, @un
     // ここから下は proc.queue の列の中でだけ触る
     private var started = false
     private var nextCallId = 0
-    private var calls: [Int: (Result<[String: Any], ConnectionError>) -> Void] = [:]
+    private var calls: [Int: (done: (Result<[String: Any], ConnectionError>) -> Void,
+                              rejected: (([String: Any]) -> Void)?)] = [:]
     private var pending: [String: Pending] = [:]
     private var seenRequestIds: Set<String> = []
     private var unknownCount = 0
@@ -164,19 +165,33 @@ public final class CodexConnection: AgentConnection, MemberAccessConnection, @un
             params["approvalsReviewer"] = access == .delegated ? "auto_review" : "user"
             if let model { params["model"] = model }
             if let developerInstructions { params["developerInstructions"] = developerInstructions }
-            let opened: [String: Any]
+            var resumed: [String: Any]?
             if let threadId {
-                params["threadId"] = threadId
-                opened = try call("thread/resume", params)
+                var resumeParams = params
+                resumeParams["threadId"] = threadId
+                // 初回の発言前に閉じた会話は、ID があっても再開する履歴が無いことがある。
+                var missingHistory = false
+                do {
+                    resumed = try call("thread/resume", resumeParams) { error in
+                        missingHistory = error["code"] as? Int == -32600
+                            && error["message"] as? String == "no rollout found for thread id \(threadId)"
+                    }
+                } catch ConnectionError.writeFailed where missingHistory {
+                    resumed = nil
+                }
+            }
+            let opened: [String: Any]
+            if let resumed {
+                opened = resumed
             } else {
                 params["ephemeral"] = false
                 opened = try call("thread/start", params)
             }
             let id = (opened["thread"] as? [String: Any])?["id"] as? String
             let problem: String?
-            if id == nil {
+            if id?.isEmpty != false {
                 problem = "会話の ID が返らなかった"
-            } else if let threadId, id != threadId {
+            } else if resumed != nil, id != threadId {
                 problem = "再開した会話の ID がちがう"
             } else {
                 problem = protectionProblem(opened, folder: folder)
@@ -419,10 +434,11 @@ public final class CodexConnection: AgentConnection, MemberAccessConnection, @un
     /// failOnTimeout ならつなぎも止める
     private func request(_ method: String, _ params: [String: Any], failOnTimeout: Bool = true,
                          valid: @escaping () -> Bool = { true },
+                         rejected: (([String: Any]) -> Void)? = nil,
                          done: @escaping (Result<[String: Any], ConnectionError>) -> Void) throws -> Int {
         let id: Int = proc.queue.sync {
             nextCallId += 1
-            calls[nextCallId] = done
+            calls[nextCallId] = (done, rejected)
             return nextCallId
         }
         do { try proc.write(["id": id, "method": method, "params": params], valid: valid) } catch {
@@ -431,19 +447,20 @@ public final class CodexConnection: AgentConnection, MemberAccessConnection, @un
         }
         proc.queue.asyncAfter(deadline: .now() + Self.callTimeout) { [weak self] in
             // 返事が先に来ていれば、もう表に無い
-            guard let self, let done = self.calls.removeValue(forKey: id) else { return }
-            done(.failure(.notRunning))
+            guard let self, let call = self.calls.removeValue(forKey: id) else { return }
+            call.done(.failure(.notRunning))
             if failOnTimeout { self.proc.fail("\(method) の返事が来なかった") }
         }
         return id
     }
 
     /// 呼び出しを送って返事を待つ（queue の列の外から呼ぶ）。期限は request の側で見る
-    private func call(_ method: String, _ params: [String: Any]) throws -> [String: Any] {
+    private func call(_ method: String, _ params: [String: Any],
+                      rejected: (([String: Any]) -> Void)? = nil) throws -> [String: Any] {
         final class Box: @unchecked Sendable { var result: Result<[String: Any], ConnectionError>? }
         let box = Box()
         let done = DispatchSemaphore(value: 0)
-        _ = try request(method, params) { result in box.result = result; done.signal() }
+        _ = try request(method, params, rejected: rejected) { result in box.result = result; done.signal() }
         done.wait()
         return try proc.queue.sync { try box.result!.get() }
     }
@@ -503,7 +520,7 @@ public final class CodexConnection: AgentConnection, MemberAccessConnection, @un
         pending.removeAll()
         let waiting = calls.values
         calls.removeAll()
-        for done in waiting { done(.failure(.notRunning)) }
+        for call in waiting { call.done(.failure(.notRunning)) }
         continuation.yield(.ended(reason: reason))
         continuation.finish()
     }
@@ -515,7 +532,7 @@ public final class CodexConnection: AgentConnection, MemberAccessConnection, @un
             handleServerRequest(method: method, rawId: rawId, params: json["params"] as? [String: Any] ?? [:])
         } else if let method {
             handleNotification(method, json["params"] as? [String: Any] ?? [:])
-        } else if let id = json["id"] as? Int, let done = calls.removeValue(forKey: id) {
+        } else if let id = json["id"] as? Int, let (done, rejected) = calls.removeValue(forKey: id) {
             // 成功か断りの一方だけを裏付ける返事だけを採る。両方ある・中身の分からないエラーは noReply（206番 必須）
             let result = json["result"].flatMap { $0 is NSNull ? nil : $0 }
             let error = (json["error"] as? [String: Any]).flatMap { $0["code"] is Int || $0["message"] is String ? $0 : nil }
@@ -523,7 +540,10 @@ public final class CodexConnection: AgentConnection, MemberAccessConnection, @un
             if result != nil, errorPresent { done(.failure(.noReply)) }
             else if let result = result as? [String: Any] { done(.success(result)) }
             else if json["result"] != nil, !errorPresent { done(.success([:])) }
-            else if error != nil { done(.failure(.writeFailed)) }
+            else if let error {
+                rejected?(error)
+                done(.failure(.writeFailed))
+            }
             else { done(.failure(.noReply)) }
         }
     }

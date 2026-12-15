@@ -1909,6 +1909,25 @@ if let index = CommandLine.arguments.firstIndex(of: "--codex-mock-probe"), index
         } else { check(false, "started が来ない") }
     } catch { check(false, "resume: \(error)") }
 
+    print("== resume-missing: 再開する履歴が無いときだけ、新しい会話につなぐ")
+    do {
+        let (c, log, folder) = make("resume-missing")
+        try c.start(folder: folder, resume: "T9")
+        try c.send("go")
+        check(await log.wait(from: 0, timeout: 10, isTurnEnd) != nil, "新しい会話で返事が終わった")
+        let ids = log.all.compactMap { if case .started(let id, _, _) = $0 { return id }; return nil }
+        check(ids == ["T1"] && log.texts(from: 0) == ["pong"], "新しい ID だけを通知し、その宛先から1回だけ返事が来た")
+    } catch { check(false, "resume-missing: \(error)") }
+
+    for (scenario, expected) in [("resume-missing-code", ConnectionError.writeFailed),
+                                 ("resume-missing-other", .writeFailed), ("resume-missing-denied", .writeFailed),
+                                 ("resume-missing-mixed", .noReply), ("resume-missing-weak", .launchFailed)] {
+        let (c, log, folder) = make(scenario)
+        expectThrow(scenario, expected) { try c.start(folder: folder, resume: "T9") }
+        check(await log.wait(from: 0, timeout: 10, isEnded) != nil, "\(scenario): つなぎが終わった")
+        check(!log.all.contains { if case .started = $0 { return true }; return false }, "\(scenario): ID を更新しない")
+    }
+
     print("== approval: コマンドの確認。断るべき答えを断り、拒否は1回だけ届く")
     do {
         let (c, log, folder) = make("approval")
