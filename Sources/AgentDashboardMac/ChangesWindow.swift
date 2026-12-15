@@ -24,9 +24,12 @@ struct ChangesView: View {
 
     private enum Section: Hashable { case changes, history, activity }
     @State private var section: Section = .changes
-    @State private var commits: [WorkspaceChanges.Commit] = []
+    /// 履歴（ブランチの線つき。CommitGraph）
+    @State private var graph: CommitGraph.Graph?
     @State private var selectedCommit: String?
     @State private var historyError: String?
+    /// 「AI に頼む」の結果の文
+    @State private var actionMessage: String?
 
     private var useEditor: Bool { target.useEditor == true }
     private var historical: Bool { section == .history }
@@ -134,7 +137,7 @@ struct ChangesView: View {
                         Text("AIの操作").tag(Section.activity)
                     }.pickerStyle(.segmented).labelsHidden().frame(width: 270)
                     if historical {
-                        Text("直近50件・選んだコミットの差分").font(.caption)
+                        Text("全部のブランチ・新しい\(CommitGraph.maxCommits)件・右クリックで AI にチェリーピック／リバートを頼む").font(.caption)
                     } else {
                         Label("自動更新", systemImage: "arrow.triangle.2.circlepath").font(.caption)
                     }
@@ -216,20 +219,57 @@ struct ChangesView: View {
         }
     }
 
+    /// 履歴: ブランチの線つきで並べる（Fork・VS Code の Git Graph のような形）。右クリックで AI にチェリーピック・リバートを頼む
     private var historyList: some View {
         VStack(alignment: .leading, spacing: 4) {
             if let historyError { Text(historyError).foregroundStyle(DashboardTheme.warning) }
-            else if commits.isEmpty { Text("コミットはありません。").foregroundStyle(DashboardTheme.muted) }
-            List(commits, selection: Binding(get: { selectedCommit }, set: { id in
-                if let id { selectedCommit = id; pane = .diff }
-            })) { entry in
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(verbatim: entry.subject).lineLimit(2)
-                    Text(verbatim: String(entry.id.prefix(8)) + "  " + entry.date).font(.caption.monospaced())
-                }.tag(entry.id)
+            else if graph?.rows.isEmpty == true { Text("コミットはありません。").foregroundStyle(DashboardTheme.muted) }
+            if let stopped = graph?.stopped {
+                HStack(spacing: 8) {
+                    Text("\(stopped.title)が途中で止まっています（ぶつかったところがあります）。")
+                        .font(.caption)
+                        .foregroundStyle(DashboardTheme.warning)
+                    Spacer(minLength: 0)
+                    Button("AI に中止を頼む") { askAI(CommitGraph.abortRequest(stopped)) }
+                        .help("中止してもらう文を、このワークスペースの入力欄に入れる（送る相手を選んで送る）")
+                }
             }
-            .listStyle(.sidebar).scrollContentBackground(.hidden)
+            if let actionMessage { Text(verbatim: actionMessage).font(.caption).foregroundStyle(DashboardTheme.muted) }
+            if let graph, graph.rows.count >= CommitGraph.maxCommits {
+                Text("新しい \(CommitGraph.maxCommits) 件だけ出しています。").font(.caption).foregroundStyle(DashboardTheme.muted)
+            }
+            ScrollView {
+                // 行の高さは決まった値（線を行の上の端から下の端までつなぐため）
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    ForEach(graph?.rows ?? []) { row in
+                        CommitGraphRow(row: row, isHead: row.id == graph?.head, selected: row.id == selectedCommit)
+                            .contentShape(Rectangle())
+                            .onTapGesture { selectedCommit = row.id; pane = .diff }
+                            .contextMenu { actionMenu(for: row.commit) }
+                    }
+                }
+            }
         }
+    }
+
+    @ViewBuilder
+    private func actionMenu(for commit: CommitGraph.Commit) -> some View {
+        let inHead = graph?.inHead.contains(commit.id) == true
+        let merge = commit.parents.count > 1
+        Button("AI にチェリーピックを頼む") { askAI(CommitGraph.request(.cherryPick, commit: commit.id, merge: merge)) }
+            .disabled(inHead || graph?.stopped != nil)
+        Button("AI にリバートを頼む") { askAI(CommitGraph.request(.revert, commit: commit.id, merge: merge)) }
+            .disabled(!inHead || graph?.stopped != nil)
+    }
+
+    /// 頼む文を、このワークスペースの入力欄の下書きに足す。アプリ自身は git を書き換えない（子が書き換えられる .git を、
+    /// 囲いの外から書き換えると、フォルダの外に書かされることがあるため。Codex のセキュリティの指摘）。
+    /// 送る相手と送るかどうかは、持ち主がいつもの入力欄で決める
+    private func askAI(_ text: String?) {
+        guard let text else { return }
+        actionMessage = direct.appendDraft(text, pairId: target.pairID)
+            ? "頼む文をこのワークスペースの入力欄に入れました。メインの画面で、頼む AI を選んで送ってください。"
+            : "いまは入力欄に入れられませんでした（送っている途中など）。少し待ってからもう一度選んでください。"
     }
 
     private var activityList: some View {
@@ -249,15 +289,17 @@ struct ChangesView: View {
     @MainActor
     private func loadHistory() async {
         let folder = folder
-        let result = await Task.detached(priority: .utility) { Result { try WorkspaceChanges.history(folder: folder) } }.value
+        let result = await Task.detached(priority: .utility) { Result { try CommitGraph.read(folder: folder) } }.value
         guard !Task.isCancelled, historical else { return }
         switch result {
-        case .success(let list):
+        case .success(let read):
             historyError = nil
-            if commits != list { commits = list }
-            if !list.contains(where: { $0.id == selectedCommit }) { selectedCommit = list.first?.id }
-        case .failure:
-            historyError = "履歴を読み込めませんでした。"
+            if graph != read { graph = read }
+            if !read.rows.contains(where: { $0.id == selectedCommit }) {
+                selectedCommit = read.rows.contains { $0.id == read.head } ? read.head : read.rows.first?.id
+            }
+        case .failure(let failure):
+            historyError = (failure as? CommitGraph.Failure)?.description ?? CommitGraph.Failure.readFailed.description
         }
     }
 
@@ -524,6 +566,84 @@ struct ChangesView: View {
                 return
             }
         }
+    }
+}
+
+/// 履歴の1行: 左にブランチの線と点、右にコミットの題・ブランチ・タグ・ID・日付・書いた人
+private struct CommitGraphRow: View {
+    let row: CommitGraph.Row
+    let isHead: Bool
+    let selected: Bool
+
+    static let height: CGFloat = 40
+    static let laneWidth: CGFloat = 12
+    /// 線を描く列の数の上限（これより右の列は切る）
+    static let maxLanes = 12
+    static let palette: [Color] = [DashboardTheme.sky, DashboardTheme.pink, DashboardTheme.mint, DashboardTheme.violet,
+                                   DashboardTheme.warning, DashboardTheme.blue]
+
+    private var graphWidth: CGFloat { CGFloat(min(row.width, Self.maxLanes)) * Self.laneWidth + 6 }
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Canvas { context, size in
+                let mid = size.height / 2
+                func x(_ lane: Int) -> CGFloat { CGFloat(lane) * Self.laneWidth + Self.laneWidth / 2 + 3 }
+                func color(_ index: Int) -> Color { Self.palette[index % Self.palette.count] }
+                func draw(_ segment: CommitGraph.Segment, from top: CGFloat, to bottom: CGFloat) {
+                    var path = Path()
+                    let start = CGPoint(x: x(segment.from), y: top)
+                    let end = CGPoint(x: x(segment.to), y: bottom)
+                    path.move(to: start)
+                    if segment.from == segment.to {
+                        path.addLine(to: end)
+                    } else {
+                        let half = (bottom - top) / 2
+                        path.addCurve(to: end, control1: CGPoint(x: start.x, y: top + half), control2: CGPoint(x: end.x, y: bottom - half))
+                    }
+                    context.stroke(path, with: .color(color(segment.color)), lineWidth: 2)
+                }
+                for segment in row.up { draw(segment, from: 0, to: mid) }
+                for segment in row.down { draw(segment, from: mid, to: size.height) }
+                let center = CGPoint(x: x(row.lane), y: mid)
+                let radius: CGFloat = isHead ? 5 : 4
+                let dot = Path(ellipseIn: CGRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2))
+                if row.commit.parents.count > 1 {
+                    // マージのコミットは中を抜く
+                    context.fill(dot, with: .color(DashboardTheme.canvas))
+                    context.stroke(dot, with: .color(color(row.color)), lineWidth: 2)
+                } else {
+                    context.fill(dot, with: .color(color(row.color)))
+                }
+                if isHead {
+                    let ring = Path(ellipseIn: CGRect(x: center.x - radius - 2, y: center.y - radius - 2,
+                                                      width: (radius + 2) * 2, height: (radius + 2) * 2))
+                    context.stroke(ring, with: .color(DashboardTheme.ink), lineWidth: 1)
+                }
+            }
+            .frame(width: graphWidth, height: Self.height)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 4) {
+                    ForEach(row.commit.refs, id: \.self) { name in
+                        Text(verbatim: name)
+                            .font(.caption2.weight(.semibold))
+                            .lineLimit(1)
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 1)
+                            .background(Capsule().fill(Self.palette[row.color % Self.palette.count].opacity(0.25)))
+                    }
+                    Text(verbatim: row.commit.subject).lineLimit(1)
+                }
+                Text(verbatim: String(row.id.prefix(8)) + "  " + row.commit.date + "  " + row.commit.author)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(DashboardTheme.muted)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 0)
+        }
+        .frame(height: Self.height)
+        .background(selected ? DashboardTheme.blueTint : Color.clear)
+        .help(row.commit.subject)
     }
 }
 

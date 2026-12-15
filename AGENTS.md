@@ -26,6 +26,7 @@ git diff --check
 .build/debug/dashboard-dump --issues-mock-probe "$PWD/scripts/mock-gh.py"
 .build/debug/dashboard-dump --onboarding-probe
 .build/debug/dashboard-dump --changes-parse-probe --changes-probe
+.build/debug/dashboard-dump --commit-graph-probe
 .build/debug/dashboard-dump --progress-feel-probe
 .build/debug/dashboard-dump --effort-probe "$PWD/scripts/agent-scripts/tag.sh"
 .build/debug/dashboard-dump --accounts-mock-probe "$PWD/scripts/mock-claude.py" "$PWD/scripts/mock-codex.py"

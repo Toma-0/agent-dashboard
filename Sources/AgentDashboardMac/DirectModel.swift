@@ -79,6 +79,22 @@ final class DirectModel: ObservableObject {
         !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
+    /// その組の下書きの終わりに文を足す（変更のウィンドウの「AI に頼む」から）。送るのは持ち主が入力欄から（宛先を選び、確かめて送る）。
+    /// 送っている・作っている途中は足さない（false）
+    @discardableResult
+    func appendDraft(_ text: String, pairId: String) -> Bool {
+        guard !sending, !composing, pairs.contains(where: { $0.id == pairId }) else { return false }
+        if selectedPairID == pairId {
+            draft = (Self.filled(draft) ? draft + "\n\n" : "") + text
+        } else {
+            let saved = drafts[pairId] ?? ""
+            // drafts は知らせない入れ物なので、閉じるときの確認（hasDraft）を見ている画面に知らせる
+            objectWillChange.send()
+            drafts[pairId] = (Self.filled(saved) ? saved + "\n\n" : "") + text
+        }
+        return true
+    }
+
     // MARK: - 様子
 
     func poll() async {

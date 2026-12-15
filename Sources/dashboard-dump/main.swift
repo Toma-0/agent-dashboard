@@ -3048,6 +3048,13 @@ if CommandLine.arguments.contains("--changes-parse-probe") || CommandLine.argume
     exit(probeFailures.isEmpty ? 0 : 1)
 }
 
+// --commit-graph-probe: 履歴の線と、チェリーピック・リバート（CommitGraphProbe.swift）。一覧を出す前に分かれる
+if CommandLine.arguments.contains("--commit-graph-probe") {
+    commitGraphProbe()
+    print(probeFailures.isEmpty ? "合格" : "不合格: \(probeFailures.count) 件")
+    exit(probeFailures.isEmpty ? 0 : 1)
+}
+
 // --onboarding-probe: 初回のセットアップ画面の、台本の確かめと配置（OnboardingProbe.swift）。一覧を出す前に分かれる
 if CommandLine.arguments.contains("--onboarding-probe") {
     onboardingProbe()
