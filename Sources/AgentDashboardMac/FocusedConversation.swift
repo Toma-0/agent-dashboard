@@ -369,8 +369,10 @@ struct FocusedConversation: View {
             // 高さの見積もりが揺れても追従が反転しないよう、末尾から8pt以内で再開し、40ptを超えたら解除する。
             .onScrollGeometryChange(for: Bool.self) { geometry in
                 let distance = geometry.contentSize.height - geometry.containerSize.height - geometry.contentOffset.y
+                AtEndFlipProbe.lastDistance = distance
                 return atEnd ? distance <= 40 : distance <= 8
             } action: { _, visible in
+                AtEndFlipProbe.record(visible)
                 if atEnd != visible { atEnd = visible }
             }
             .overlay {
@@ -432,6 +434,28 @@ struct ActivityDetails: View {
                     try? await Task.sleep(for: .seconds(1))
                 }
             }
+        }
+    }
+}
+
+/// 【確認用】会話欄の下端判定（atEnd）が反転し続けていないかを数える（v0.2.3 の応答停止の確認）。
+/// 1秒ごとに、その1秒の反転回数と最後に測った下端までの距離を NSLog に出す（Console.app で「AtEndFlipProbe」で絞る）。
+/// 値は @State に置かない（置くと書き込みで画面の作り直しが増え、確認そのものが結果を変えるため）
+@MainActor
+enum AtEndFlipProbe {
+    nonisolated(unsafe) static var lastDistance: CGFloat = 0
+    private static var flips = 0
+    private static var last: Bool?
+    private static var windowStart = Date()
+
+    static func record(_ visible: Bool) {
+        if let last, last != visible { flips += 1 }
+        last = visible
+        let now = Date()
+        if now.timeIntervalSince(windowStart) >= 1 {
+            NSLog("AtEndFlipProbe flips=%d visible=%d distance=%.1f", flips, visible ? 1 : 0, Double(lastDistance))
+            flips = 0
+            windowStart = now
         }
     }
 }
