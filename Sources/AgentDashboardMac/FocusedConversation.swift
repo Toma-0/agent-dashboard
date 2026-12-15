@@ -343,7 +343,9 @@ struct FocusedConversation: View {
         let waiting = PendingRequest.waitingLabel(for: participants.flatMap(\.pending))
         ScrollViewReader { reader in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 28) {
+                // LazyVStack だと、ワークスペースや会話の切り替えで行の高さの見積もりと配置が収束せず、
+                // 画面が固まりメモリが増え続けた（v0.2.3〜v0.2.5）。見積もりを使わない VStack で全部の行を並べる
+                VStack(alignment: .leading, spacing: 28) {
                     ForEach(entries, id: \.self) { index in
                         ConversationEntry(pair: pair, message: messages[index], team: member == nil,
                                           openImage: openImage, openFile: openFile)
