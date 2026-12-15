@@ -688,7 +688,9 @@ struct DashboardView: View {
                                     conversationOrder: direct.conversationOrder,
                                     openImage: { openedImage = ConversationImageSelection(image: $0, pairID: pair.id) },
                                     openFile: { openedFile = DeliverableFileSelection(file: $0, folder: pair.folder) })
-                    .id(teamConversation ? nil : member.target)
+                    // 全体の会話でもワークスペースごとに作り直す。使い回すと、番号を ID にした行の中身が
+                    // 切り替えで全部入れ替わり、LazyVStack の配置が収束せずに固まることがあった（v0.2.3）
+                    .id(teamConversation ? AnyHashable(pair.id) : AnyHashable(member.target))
             } else {
                 Spacer()
             }
