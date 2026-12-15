@@ -567,6 +567,23 @@ struct DashboardView: View {
         focusRequest += 1
     }
 
+    /// 吹き出しの「返信」: 宛先をその発言をした担当にして、本文を引用（> ）で入力欄に足す
+    private func replyTo(_ message: PairMessage, in pair: PairState) {
+        guard !direct.composing, !direct.sending, direct.selectedPairID == pair.id,
+              case .agent(let kind) = message.from, let role = message.fromRole,
+              direct.member(role)?.target.agent == kind else { return }
+        let quote = message.text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+            .map { "> " + $0 }.joined(separator: "\n")
+        let written = !direct.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        direct.draft = (written ? direct.draft + "\n\n" : "") + quote + "\n\n"
+        if teamConversation {
+            direct.selectedRole = role
+            focusRequest += 1
+        } else {
+            selectMember(role)
+        }
+    }
+
     private func memberTabs(_ pair: PairState, compact: Bool) -> some View {
         HStack(spacing: 7) {
             ForEach(orderedMembers(pair), id: \.target) { member in
@@ -687,7 +704,8 @@ struct DashboardView: View {
                 FocusedConversation(pair: pair, member: teamConversation ? nil : member, messages: direct.messages,
                                     conversationOrder: direct.conversationOrder,
                                     openImage: { openedImage = ConversationImageSelection(image: $0, pairID: pair.id) },
-                                    openFile: { openedFile = DeliverableFileSelection(file: $0, folder: pair.folder) })
+                                    openFile: { openedFile = DeliverableFileSelection(file: $0, folder: pair.folder) },
+                                    reply: { replyTo($0, in: pair) })
                     // 全体の会話でもワークスペースごとに作り直す。使い回すと、番号を ID にした行の中身が
                     // 切り替えで全部入れ替わり、LazyVStack の配置が収束せずに固まることがあった（v0.2.3）
                     .id(teamConversation ? AnyHashable(pair.id) : AnyHashable(member.target))

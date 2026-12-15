@@ -268,6 +268,7 @@ private struct ConversationEntry: View {
     let team: Bool
     let openImage: (PairImage) -> Void
     let openFile: (PairFile) -> Void
+    let reply: (PairMessage) -> Void
 
     private func name(_ participant: PairMessage.Participant, _ role: String?) -> String {
         switch participant {
@@ -300,6 +301,18 @@ private struct ConversationEntry: View {
                     .foregroundStyle(human ? DashboardTheme.ink : tint)
                 if let date = message.date {
                     Text(date, style: .time).font(.system(size: 12)).foregroundStyle(DashboardTheme.muted)
+                }
+                if !message.text.isEmpty {
+                    CopyTextButton(text: message.text).fixedSize()
+                    if case .agent = message.from, message.fromRole != nil {
+                        Button { reply(message) } label: {
+                            Label("返信", systemImage: "arrowshape.turn.up.left").font(.system(size: 12))
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(DashboardTheme.blue)
+                        .fixedSize()
+                        .help("宛先をこの発言をした担当にして、本文を引用で入力欄に入れる")
+                    }
                 }
             }
             if !message.text.isEmpty {
@@ -334,6 +347,7 @@ struct FocusedConversation: View {
     let conversationOrder: [Int]
     let openImage: (PairImage) -> Void
     let openFile: (PairFile) -> Void
+    let reply: (PairMessage) -> Void
     @State private var atEnd = true
 
     var body: some View {
@@ -348,7 +362,7 @@ struct FocusedConversation: View {
                 VStack(alignment: .leading, spacing: 28) {
                     ForEach(entries, id: \.self) { index in
                         ConversationEntry(pair: pair, message: messages[index], team: member == nil,
-                                          openImage: openImage, openFile: openFile)
+                                          openImage: openImage, openFile: openFile, reply: reply)
                     }
                     if let waiting {
                         Label(waiting, systemImage: "bubble.left.and.bubble.right").foregroundStyle(DashboardTheme.pink)
