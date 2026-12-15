@@ -3,7 +3,7 @@ import PackageDescription
 
 let package = Package(
     name: "AgentDashboardMac",
-    platforms: [.macOS(.v14)],
+    platforms: [.macOS("15.0")],
     targets: [
         // データと操作（Claude の担当）: 直接のワークスペース・取り次ぎ・作業の一言・履歴・送信
         .target(name: "DashboardCore"),

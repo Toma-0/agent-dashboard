@@ -7,7 +7,7 @@
 # 置き先は /Applications。試しのときだけ、環境変数 AGENT_DASHBOARD_APPS_DIR で差し替えられる。
 #
 # すること:
-#   1. 要るもの（macOS 14 以上・Apple シリコン・claude と codex のどちらか1つ・jq・python3、組み立てるなら swift）を確かめる。
+#   1. 要るもの（macOS 15 以上・Apple シリコン・claude と codex のどちらか1つ・jq・python3、組み立てるなら swift）を確かめる。
 #      足りなければ、何が足りないか・どう入れるかを出して、何も変えずに止める（勝手に入れない）
 #   2. scripts/agent-scripts/ の notify.sh・set-task.sh・board.sh・deliver.sh・plan.sh を ~/.claude/agent-dashboard/scripts/ に置く。
 #      同じ中身なら何もしない。違う中身があれば、日時付きの控え（<名前>.YYYYMMDD-HHMMSS.bak）を作ってから置く。
@@ -88,7 +88,7 @@ find_cli() {
 }
 
 OS_VER="$(sw_vers -productVersion 2>/dev/null || echo 0)"
-if [[ "${OS_VER%%.*}" -lt 14 ]]; then missing "macOS 14 以上が要る（今は ${OS_VER}）。macOS を更新する"; fi
+if [[ "${OS_VER%%.*}" -lt 15 ]]; then missing "macOS 15 以上が要る（今は ${OS_VER}）。macOS を更新する"; fi
 if [[ "$(uname -m)" != "arm64" ]]; then missing "Apple シリコンの Mac が要る（今は $(uname -m)）。Intel の Mac では動かない"; fi
 # claude と codex は、どちらか1つあればよい。両方無いときだけ止める。片方だけ無いときは、そのままにしたことに書く
 HAVE_CLAUDE=0; HAVE_CODEX=0

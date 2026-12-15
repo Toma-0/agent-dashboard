@@ -360,19 +360,19 @@ struct FocusedConversation: View {
                     }
                     Color.clear.frame(height: 1).id("end")
                 }
-                // 末尾の行の先読み・破棄ではなく、会話全体の下端が見えるかで判定する。
-                .onGeometryChange(for: Bool.self) { geometry in
-                    guard let viewport = geometry.bounds(of: .scrollView) else { return true }
-                    return geometry.size.height <= viewport.maxY + 1
-                } action: { visible in
-                    atEnd = visible
-                }
                 .padding(.top, 24)
                 .padding(.horizontal, 28)
                 .frame(maxWidth: 800)
                 .frame(maxWidth: .infinity)
             }
             .defaultScrollAnchor(.bottom)
+            // 高さの見積もりが揺れても追従が反転しないよう、末尾から8pt以内で再開し、40ptを超えたら解除する。
+            .onScrollGeometryChange(for: Bool.self) { geometry in
+                let distance = geometry.contentSize.height - geometry.containerSize.height - geometry.contentOffset.y
+                return atEnd ? distance <= 40 : distance <= 8
+            } action: { _, visible in
+                if atEnd != visible { atEnd = visible }
+            }
             .overlay {
                 if entries.isEmpty && active.isEmpty && waiting == nil {
                     VStack(spacing: 12) {

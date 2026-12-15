@@ -14,11 +14,11 @@
 ## 1. Mac が対応しているか
 
 ```sh
-sw_vers -productVersion   # 14 以上
+sw_vers -productVersion   # 15 以上
 uname -m                  # arm64
 ```
 
-どちらかが合わなければ、そこで止めて報告する（Intel の Mac・macOS 13 以下では動かない）。
+どちらかが合わなければ、そこで止めて報告する（Intel の Mac・macOS 14 以下では動かない）。
 
 ## 2. 道具があるか・ログイン済みか
 
@@ -57,7 +57,7 @@ scripts/setup.sh --app-zip <zip の場所>   # 組み立て済みの zip を渡�
 
 すること:
 
-- 要るもの（macOS 14 以上・arm64・claude と codex のどちらか1つ・jq・python3、組み立てるなら swift）を確かめる。足りなければ、何も変えずに止める（片方だけ無いのは止めない。「そのままにしたこと」に出す）。
+- 要るもの（macOS 15 以上・arm64・claude と codex のどちらか1つ・jq・python3、組み立てるなら swift）を確かめる。足りなければ、何も変えずに止める（片方だけ無いのは止めない。「そのままにしたこと」に出す）。
 - `scripts/agent-scripts/` の `notify.sh`・`set-task.sh` を `~/.claude/agent-dashboard/scripts/` に置く。
   - 同じ中身なら何もしない。
   - 違う中身なら、`<名前>.YYYYMMDD-HHMMSS.bak` の控えを作ってから置く。
