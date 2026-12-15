@@ -51,11 +51,13 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
                                                                      "Bash(bash ~/.claude/agent-dashboard/scripts/board.sh:*)",
                                                                      "Bash(bash ~/.claude/agent-dashboard/scripts/deliver.sh:*)",
                                                                      "Bash(bash ~/.claude/agent-dashboard/scripts/plan.sh:*)",
+                                                                     "Bash(bash ~/.claude/agent-dashboard/scripts/tag.sh:*)",
                                                                      "Bash(bash \(NSHomeDirectory())/.claude/agent-dashboard/scripts/notify.sh:*)",
                                                                      "Bash(bash \(NSHomeDirectory())/.claude/agent-dashboard/scripts/set-task.sh:*)",
                                                                      "Bash(bash \(NSHomeDirectory())/.claude/agent-dashboard/scripts/board.sh:*)",
                                                                      "Bash(bash \(NSHomeDirectory())/.claude/agent-dashboard/scripts/deliver.sh:*)",
                                                                      "Bash(bash \(NSHomeDirectory())/.claude/agent-dashboard/scripts/plan.sh:*)",
+                                                                     "Bash(bash \(NSHomeDirectory())/.claude/agent-dashboard/scripts/tag.sh:*)",
                                                                      "--append-system-prompt",
                                                                      DirectSource.launchInstructions(environment: childEnv, kind: .claude)]
                                                                     + DirectSource.pluginArgs(environment: childEnv)
@@ -260,6 +262,7 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
     /// 起動時に渡す決まり: 送り方の決まり（partnerInstructions）に、担当の決まり（AGENT_DASHBOARD_ROLE_INSTRUCTIONS のファイル）を足す
     public static func launchInstructions(environment: [String: String], kind: AgentKind) -> String {
         var base = partnerInstructions(environment: environment, kind: kind) + "\n\n" + planInstructions(environment: environment)
+            + "\n\n" + tagInstructions(environment: environment)
         let questionTool = kind == .claude ? "AskUserQuestion" : "request_user_input"
         base += "\n\n利用者の判断や入力が必要なときは、通常モードでも必ず \(questionTool) を使う。決めてほしいこと、選択肢と影響を短く示し、自由入力も受け付ける。文章だけの問いかけや実行許可で代用しない。回答に依存する作業は回答まで止める。取消・中断・無回答を同意とみなさず、決定済みのことは聞き直さない。"
         guard let path = environment[roleInstructionsEnvironment], let data = FileManager.default.contents(atPath: path),
@@ -276,6 +279,17 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         - 許可が要りそうな命令（組み立て・試し・書き出しなど）をいくつか続けて動かす作業を始める前に、`bash ~/.claude/agent-dashboard/scripts/plan.sh \(role) "<命令1>" "<命令2>" ...` で、動かす予定の命令をそのままの字で並べる。人が1件ずつ見てまとめて承認すると、字まで同じ命令の確認はアプリが許可する。
         - 予定に書いた命令は、書いたとおりの字で動かす（空白・引数の順が1字でも違うと、ふつうの確認になる）。消す・送る命令や、作業フォルダの外を使う命令は、承認されずにその時に聞かれる。
         - 作業が変わったら、新しい予定で書き直す（前の予定と承認は消える）。命令を書かずに `plan.sh \(role)` だけ動かすと、予定を消す。
+        """
+    }
+
+    /// 工数のタグのつけ方。役の名前は AGENT_DASHBOARD_AGENT（無ければ <役の名前>）
+    public static func tagInstructions(environment: [String: String]) -> String {
+        let role = environment[agentEnvironment].flatMap { $0.isEmpty ? nil : $0 } ?? "<役の名前>"
+        return """
+        工数のタグ:
+        - 取り組む機能が決まったとき・変わったときに、`bash ~/.claude/agent-dashboard/scripts/tag.sh \(role) "<機能の名前>"` を実行する。アプリは、だれかが作業中だった時間を、このタグ（機能）ごとに月でまとめる。
+        - タグはワークスペースに1つで、だれが書いても同じ。同じ機能なら毎回同じ名前を使う。`tag.sh \(role)` だけ動かすと、今のタグが出る（変えない）。
+        - tag.sh はほかの命令をつなげずに単独で実行し、隔離のままで動かす（上の権限は求めない）。
         """
     }
 
@@ -422,6 +436,26 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
     private let board: WorkBoard?
     /// 組ごとに、最後に写した作業表（同じなら書かない）
     private var boardMirrored: [String: Data] = [:]
+    /// 工数の記録（EffortLog）。nil なら記録しない（試しで本物の記録に書かないよう、決まりは nil。アプリが渡す）
+    private let effortLog: EffortLog?
+    /// 組ごとの、まだ記録に書いていない作業中の時間（始まり・最後に作業中と見えた時刻・組の名前・AI のタグ）
+    private struct EffortSpan {
+        var start: Date
+        var last: Date
+        var name: String
+        /// この時間を始めたときの AI のタグ（tag.json）。変わったら区切る
+        var aiTag: EffortLog.CurrentTag?
+    }
+    private var effortSpans: [String: EffortSpan] = [:]
+    /// 書けなかった時間（次の見回りで書き直す。多すぎるときは古いものから捨てる）
+    private var effortUnwritten: [(id: String, span: EffortSpan, to: Date)] = []
+    static let effortUnwrittenLimit = 500
+    /// 工数の記録を書けなかった（本文は入れない）
+    private var effortWarning: String?
+    /// 見回りのあいだがこれより空いたら（Mac が眠っていたなど）、そのあいだは数えない
+    static let effortSampleGap: TimeInterval = 15
+    /// 作業中が続いているときに、記録に書く間隔（アプリが落ちても、失うのはこの長さまで）
+    static let effortFlushInterval: TimeInterval = 60
     /// 取り次ぎの見回りの間隔
     static let relayInterval: Duration = .milliseconds(700)
     /// 取り次ぐ文の大きさの上限
@@ -429,8 +463,9 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
 
     public init(store: PairStore = PairStore(), factory: Factory = .live, workRoot: URL = DirectSource.defaultWorkRoot,
                 board: WorkBoard? = WorkBoard(), presetsFolder: URL = RolePresets.defaultFolder,
-                accounts: AccountStore = AccountStore()) {
+                accounts: AccountStore = AccountStore(), effortLog: EffortLog? = nil) {
         self.store = store
+        self.effortLog = effortLog
         self.accounts = accounts
         self.factory = factory
         self.workRoot = workRoot
@@ -454,6 +489,14 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
                 await source.boardSweep()
                 let watching = await source.factory.openPullWatchPairs?() ?? []
                 await source.idleSweep(watching: watching)
+            }
+        }
+        // 工数の見回りは別に回す（取り次ぎの受け付け待ちで、ほかのワークスペースの時間が抜けないように）
+        Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: DirectSource.relayInterval)
+                guard let source = self else { return }
+                await source.effortSweep()
             }
         }
     }
@@ -597,7 +640,7 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
     }
 
     public func warning() async -> String? {
-        loadError ?? saveWarning ?? worktreeWarning ?? order.lazy.compactMap { self.pairs[$0]?.relayWarning }.first
+        loadError ?? saveWarning ?? worktreeWarning ?? order.lazy.compactMap { self.pairs[$0]?.relayWarning }.first ?? effortWarning
     }
 
     public func history(pairId: String) async -> [PairMessage] {
@@ -918,6 +961,76 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
                 addScreen(id, role, mark: "⏸", line)
             }
             stopPair(id)
+        }
+    }
+
+    /// 見回り1回（工数）。開いている組で、だれかが作業中なら、その時間を数える。作業中でなくなった・見回りが空いた・
+    /// AI のタグが変わった・effortFlushInterval たったら、記録（EffortLog）に書く。タグは AI が tag.sh で書いた tag.json から読む
+    func effortSweep(now: Date = Date()) {
+        guard effortLog != nil else { return }
+        // 前に書けなかった分を書き直す
+        if !effortUnwritten.isEmpty {
+            let retry = effortUnwritten
+            effortUnwritten = []
+            for item in retry { effortFlush(item.id, item.span, to: item.to) }
+        }
+        // 外した組の、書いていない分を書く
+        for (id, span) in effortSpans where pairs[id] == nil {
+            effortFlush(id, span, to: span.last)
+            effortSpans[id] = nil
+        }
+        for id in order {
+            guard let runtime = pairs[id] else { continue }
+            // 子が終わった人（つなぎが無い）は、作業中のまま残っていても数えない
+            let running = !runtime.closed && runtime.members.values.contains { $0.connection != nil && $0.status == .running }
+            guard var span = effortSpans[id] else {
+                if running { effortSpans[id] = EffortSpan(start: now, last: now, name: runtime.stored.name, aiTag: effortAITag(id)) }
+                continue
+            }
+            if !running || now.timeIntervalSince(span.last) > Self.effortSampleGap {
+                effortFlush(id, span, to: span.last)
+                effortSpans[id] = running ? EffortSpan(start: now, last: now, name: runtime.stored.name, aiTag: effortAITag(id)) : nil
+                continue
+            }
+            span.name = runtime.stored.name
+            // AI がタグを変えたら、そこで区切る（前の分は前のタグ、ここからは新しいタグ）
+            let aiTag = effortAITag(id)
+            if aiTag != span.aiTag {
+                effortFlush(id, span, to: now)
+                effortSpans[id] = EffortSpan(start: now, last: now, name: runtime.stored.name, aiTag: aiTag)
+                continue
+            }
+            span.last = now
+            if now.timeIntervalSince(span.start) >= Self.effortFlushInterval {
+                // 書けなかった分は effortUnwritten に残るので、ここからは新しい時間として数える
+                effortFlush(id, span, to: now)
+                span.start = now
+            }
+            effortSpans[id] = span
+        }
+    }
+
+    /// AI が tag.sh で書いた今のタグ（組の作業用の場所の tag.json）。無い・形が違えば nil
+    public static func aiTag(_ dict: [String: Any]?) -> EffortLog.CurrentTag? {
+        guard let dict, let raw = dict["tag"] as? String, let tag = EffortLog.normalizedTag(raw),
+              let at = dict["updated_at"] as? Double else { return nil }
+        return EffortLog.CurrentTag(tag: tag, origin: .ai, at: Date(timeIntervalSince1970: at))
+    }
+
+    private func effortAITag(_ id: String) -> EffortLog.CurrentTag? {
+        Self.aiTag((try? workDir(id)).flatMap { Collector.readJSON($0.appendingPathComponent("tag.json")) })
+    }
+
+    /// span の始まりから to までを、span を始めたときの AI のタグで記録に書く。書けなければ effortUnwritten に残し、次の見回りで書き直す
+    private func effortFlush(_ id: String, _ span: EffortSpan, to: Date) {
+        guard let effortLog, to > span.start else { return }
+        do {
+            try effortLog.record(pair: id, pairName: span.name, aiTag: span.aiTag, from: span.start, to: to)
+            if effortUnwritten.isEmpty { effortWarning = nil }
+        } catch {
+            effortUnwritten.append((id: id, span: span, to: to))
+            if effortUnwritten.count > Self.effortUnwrittenLimit { effortUnwritten.removeFirst(effortUnwritten.count - Self.effortUnwrittenLimit) }
+            effortWarning = "工数の記録（effort-log.json）を書けませんでした（書き直しを続けます）"
         }
     }
 

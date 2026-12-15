@@ -1,13 +1,27 @@
 #!/usr/bin/env -S python3 -I
 """Claude Code のふりをする試し用（171番）。--scenario <名前> で動きを変える。本物の Claude は呼ばない。"""
-import json, sys, threading, time
+import datetime, json, os, sys, threading, time
 
 args = sys.argv
 sc = args[args.index("--scenario") + 1]
 out = sys.stdout.buffer
 
+# 会話の記録（工数の過去の分の推し量りの試し）: CLAUDE_CONFIG_DIR があり、MOCK_CONVERSATION_LOG=1 のときだけ、本物と同じ置き場所
+# （<設定フォルダ>/projects/<フォルダごとの名前>/<session_id>.jsonl）に、出した行ごとに timestamp の行を足す。
+# 本物には timestamp の無い行もあるので、その形の行も混ぜる。無いとき（家の ~/.claude）には書かない
+LOG_DIR = os.environ.get("CLAUDE_CONFIG_DIR") if os.environ.get("MOCK_CONVERSATION_LOG") == "1" else None
+def log_line(o):
+    if not LOG_DIR: return
+    folder = os.path.join(LOG_DIR, "projects", os.getcwd().replace("/", "-"))
+    os.makedirs(folder, exist_ok=True)
+    now = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    with open(os.path.join(folder, "mock-session.jsonl"), "a") as f:
+        f.write(json.dumps({"type": o.get("type"), "sessionId": "mock-session", "timestamp": now}) + "\n")
+        f.write(json.dumps({"type": "last-prompt", "sessionId": "mock-session"}) + "\n")
+
 def emit(o):
     out.write(json.dumps(o, ensure_ascii=False).encode() + b"\n"); out.flush()
+    log_line(o)
 
 def emit_split(o):
     # 7バイトずつ送る（行の途中・UTF-8 の文字の途中でも切れる）

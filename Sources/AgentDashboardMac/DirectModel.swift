@@ -34,6 +34,8 @@ final class DirectModel: ObservableObject {
     private var awaitingProgress: [String: TaskProgress?] = [:]
 
     let watches = PullWatches()
+    /// 工数（機能ごとの開発時間）。サイドバーの今月の時間と「工数」シートが見る
+    let effort: EffortModel
     let hub: PairHub
     private var drafts: [String: String] = [:]
 
@@ -46,7 +48,9 @@ final class DirectModel: ObservableObject {
             return (try? await context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason)) == true
         }
         factory.openPullWatchPairs = { [weak watches] in watches?.openPairIDs ?? [] }
-        self.hub = hub ?? PairHub(sources: [DirectSource(factory: factory)])
+        let effort = EffortModel()
+        self.effort = effort
+        self.hub = hub ?? PairHub(sources: [DirectSource(factory: factory, effortLog: effort.log)])
     }
 
     var selectedPair: PairState? { pairs.first { $0.id == selectedPairID } }

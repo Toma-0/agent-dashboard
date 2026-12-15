@@ -2817,11 +2817,13 @@ if let index = CommandLine.arguments.firstIndex(of: "--relay-real-probe"), index
                                            "Bash(bash ~/.claude/agent-dashboard/scripts/board.sh:*)",
                                            "Bash(bash ~/.claude/agent-dashboard/scripts/deliver.sh:*)",
                                            "Bash(bash ~/.claude/agent-dashboard/scripts/plan.sh:*)",
+                                           "Bash(bash ~/.claude/agent-dashboard/scripts/tag.sh:*)",
                                            "Bash(bash \(NSHomeDirectory())/.claude/agent-dashboard/scripts/notify.sh:*)",
                                            "Bash(bash \(NSHomeDirectory())/.claude/agent-dashboard/scripts/set-task.sh:*)",
                                            "Bash(bash \(NSHomeDirectory())/.claude/agent-dashboard/scripts/board.sh:*)",
                                            "Bash(bash \(NSHomeDirectory())/.claude/agent-dashboard/scripts/deliver.sh:*)",
-                                           "Bash(bash \(NSHomeDirectory())/.claude/agent-dashboard/scripts/plan.sh:*)"], environment: env)
+                                           "Bash(bash \(NSHomeDirectory())/.claude/agent-dashboard/scripts/plan.sh:*)",
+                                           "Bash(bash \(NSHomeDirectory())/.claude/agent-dashboard/scripts/tag.sh:*)"], environment: env)
         let log = attach(c)
         var requests: [String] = []
         do {
@@ -3056,6 +3058,14 @@ if CommandLine.arguments.contains("--onboarding-probe") {
 // --progress-feel-probe: 許可を押すたびに進んでいる手応えを見せる（#130）の試し（ProgressFeelProbe.swift）。一覧を出す前に分かれる
 if CommandLine.arguments.contains("--progress-feel-probe") {
     progressFeelProbe()
+    print(probeFailures.isEmpty ? "合格" : "不合格: \(probeFailures.count) 件")
+    exit(probeFailures.isEmpty ? 0 : 1)
+}
+
+// --effort-probe [tag.sh の場所]: 工数（機能ごとの開発時間の月のまとめ）の試し（EffortProbe.swift）。一覧を出す前に分かれる
+if let index = CommandLine.arguments.firstIndex(of: "--effort-probe") {
+    let next = CommandLine.arguments.dropFirst(index + 1).first
+    await effortProbe(tagScript: next.flatMap { $0.hasPrefix("--") ? nil : $0 })
     print(probeFailures.isEmpty ? "合格" : "不合格: \(probeFailures.count) 件")
     exit(probeFailures.isEmpty ? 0 : 1)
 }

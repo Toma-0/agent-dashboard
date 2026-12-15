@@ -1,15 +1,29 @@
 #!/usr/bin/env -S python3 -I
 """codex app-server のふりをする試し用。環境変数ではなく、作業フォルダの名前で場面を決める（CodexConnection は引数を足せないため）。
 作業フォルダの名前が場面の名前（例: .../approval）。本物の Codex は呼ばない。"""
-import json, os, select, sys, time
+import datetime, json, os, select, sys, time
 
 sc = os.path.basename(os.getcwd())
 here = os.getcwd()  # 実体のパス（/private/var/...）
 out = sys.stdout.buffer
 raw = b""
 
+# 会話の記録（工数の過去の分の推し量りの試し）: CODEX_HOME があり、MOCK_CONVERSATION_LOG=1 のときだけ、本物と同じ置き場所
+# （<CODEX_HOME>/sessions/年/月/日/rollout-<時刻>-<threadId>.jsonl。threadId はふりの T1）に、出した行ごとに timestamp の行を足す。
+# 無いとき（家の ~/.codex）には書かない
+LOG_HOME = os.environ.get("CODEX_HOME") if os.environ.get("MOCK_CONVERSATION_LOG") == "1" else None
+def log_line(o):
+    if not LOG_HOME: return
+    now = datetime.datetime.now(datetime.timezone.utc)
+    folder = os.path.join(LOG_HOME, "sessions", now.strftime("%Y"), now.strftime("%m"), now.strftime("%d"))
+    os.makedirs(folder, exist_ok=True)
+    stamp = now.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    with open(os.path.join(folder, "rollout-2026-01-01T00-00-00-T1.jsonl"), "a") as f:
+        f.write(json.dumps({"timestamp": stamp, "type": "event_msg", "payload": {"method": o.get("method")}}) + "\n")
+
 def emit(o):
     out.write(json.dumps(o, ensure_ascii=False).encode() + b"\n"); out.flush()
+    log_line(o)
 
 def read(timeout=30):
     """1行読む。timeout 秒来なければ {}、入力が閉じたら None"""

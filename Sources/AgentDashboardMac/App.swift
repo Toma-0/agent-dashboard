@@ -131,6 +131,8 @@ struct DashboardView: View {
     @Environment(\.openWindow) private var openWindow
     /// ワークスペースをまたぐ作業表（#66）
     @State private var showingWorkBoard = false
+    /// 工数（機能ごとの開発時間を月ごとに）
+    @State private var showingEffort = false
     /// 持ち主の判断が要るものの一覧（直接のワークスペースをまたぐ）
     @State private var showingInbox = false
     @State private var dashboardBurstID: UUID?
@@ -369,6 +371,10 @@ struct DashboardView: View {
         .sheet(isPresented: $showingWorkBoard) {
             WorkBoardSheet()
         }
+        .sheet(isPresented: $showingEffort) {
+            EffortSheet(effort: direct.effort)
+        }
+        .task { await direct.effort.poll() }
         .sheet(isPresented: $showingInbox, onDismiss: { showNextQuestion() }) {
             HumanInboxSheet(direct: direct) { pair, request in
                 selectDirect(pair.id)
@@ -456,6 +462,10 @@ struct DashboardView: View {
                 Label("作業表", systemImage: "checklist").padding(.horizontal, 12)
                     .frame(maxWidth: .infinity, minHeight: 32, alignment: .leading).contentShape(Rectangle())
             }
+            Button { showingEffort = true } label: {
+                Label("工数", systemImage: "clock").padding(.horizontal, 12)
+                    .frame(maxWidth: .infinity, minHeight: 32, alignment: .leading).contentShape(Rectangle())
+            }
             Divider().padding(.vertical, 6)
             Text("ワークスペース").font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(DashboardTheme.muted).padding(.horizontal, 12)
@@ -504,6 +514,7 @@ struct DashboardView: View {
                 HStack(spacing: 8) {
                     Text(pair.name).lineLimit(1).font(.system(size: 14, weight: selected ? .semibold : .regular))
                     Spacer(minLength: 0)
+                    EffortMonthBadge(effort: direct.effort, pairID: pair.id) { showingEffort = true }
                     if !pending.isEmpty { Text("\(pending.count)").foregroundStyle(DashboardTheme.pink) }
                 }
                 let cats = HStack(spacing: 6) {
@@ -557,6 +568,7 @@ struct DashboardView: View {
             if pair.capabilities.contains(.manage) {
                 Button("名前を変更") { manage(.rename, pair) }
             }
+            Button("工数を見る") { showingEffort = true }
         }
     }
 
