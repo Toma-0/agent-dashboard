@@ -243,7 +243,7 @@ public final class CodexConnection: AgentConnection, MemberAccessConnection, @un
         } catch ConnectionError.writeUnconfirmed { throw ConnectionError.noReply }
         done.wait()
         // 受け付けは返事に始まった回の ID があるときだけ、断りはエラーの返事のときだけ。ほかは分からない（203番 必須2）
-        switch try proc.queue.sync(execute: { box.result! }) {
+        switch proc.queue.sync(execute: { box.result! }) {
         case .success(let r):
             guard let id = (r["turn"] as? [String: Any])?["id"] as? String, !id.isEmpty else { throw ConnectionError.noReply }
         case .failure(.writeFailed): throw ConnectionError.rejected

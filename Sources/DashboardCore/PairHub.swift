@@ -328,7 +328,7 @@ public actor PairHub {
                 pairs += try await source.snapshot()
                 if let warning = await source.warning() { errors[source.origin] = warning }
             } catch {
-                errors[source.origin] = (error as? CustomStringConvertible)?.description ?? "読めませんでした"
+                errors[source.origin] = String(describing: error)
             }
         }
         revision += 1

@@ -861,7 +861,7 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
                     await self?.markDelegationAvailable(id: id, role: role, generation: generation)
                 }
             } catch {
-                let text = (error as? CustomStringConvertible)?.description ?? "起動できませんでした"
+                let text = String(describing: error)
                 await self?.markFailed(id: id, role: role, generation: generation, reason: text)
             }
         }
@@ -1205,7 +1205,7 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
             byText[q.text] = chosen
         }
         let generation = key.target.generation, requestId = key.requestId
-        try await Self.run { try connection.answer(requestId: requestId, generation: generation, answers: byText) }
+        try await Self.run { [byText] in try connection.answer(requestId: requestId, generation: generation, answers: byText) }
     }
 
     public func decide(_ key: RequestKey, allow: Bool) async throws {
