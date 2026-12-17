@@ -147,6 +147,9 @@ struct DashboardView: View {
     @State private var showingOverview = false
     /// 今あるルールのファイル
     @State private var showingRules = false
+    /// AI・iOS・Kotlin・マダミスのニュース（毎朝集める）
+    @State private var showingNews = false
+    @StateObject private var news = NewsModel()
     @State private var showingAccounts = false
     /// プロジェクトの分け方に使う、計画の控え（roadmaps.json）
     @StateObject private var roadmapRecords = RoadmapRecords()
@@ -578,6 +581,10 @@ struct DashboardView: View {
         .sheet(isPresented: $showingAccounts) {
             AccountsSheet(changed: {})
         }
+        .sheet(isPresented: $showingNews) {
+            NewsSheet(news: news)
+        }
+        .task { await news.poll() }
         .task { await roadmapRecords.poll() }
         .alert("「\(managementConfirmation?.pair.name ?? "")」\(managementConfirmation?.action == .remove ? "を一覧から外しますか？" : "をつなぎ直しますか？")",
                isPresented: Binding(get: { managementConfirmation != nil }, set: { if !$0 { managementConfirmation = nil } }),
@@ -707,6 +714,7 @@ struct DashboardView: View {
             sidebarButton("作業表", "checklist") { showingWorkBoard = true }
             sidebarButton("工数", "clock") { showingEffort = true }
             sidebarButton("ルール", "book.closed") { showingRules = true }
+            NewsSidebarButton(news: news) { showingNews = true }
             Spacer(minLength: 0)
             Divider()
             RemainingLimits(pairs: direct.pairs)

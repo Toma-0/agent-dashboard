@@ -3096,6 +3096,15 @@ if let index = CommandLine.arguments.firstIndex(of: "--roadmap-probe") {
     exit(probeFailures.isEmpty ? 0 : 1)
 }
 
+// --news-probe <mock-claude.py>: ニュース（RSS・Atom の読み方・朝の時刻・並べ方・記録・集め方・AI の要約）の試し（NewsProbe.swift）。
+// 外へは取りに行かない。一覧を出す前に分かれる
+if let index = CommandLine.arguments.firstIndex(of: "--news-probe") {
+    let next = CommandLine.arguments.dropFirst(index + 1).first
+    await newsProbe(mockClaude: next.flatMap { $0.hasPrefix("--") ? nil : $0 })
+    print(probeFailures.isEmpty ? "合格" : "不合格: \(probeFailures.count) 件")
+    exit(probeFailures.isEmpty ? 0 : 1)
+}
+
 // --projects-probe: プロジェクト（計画1つ）への分け方・路線図の列・ルールのファイルの試し（ProjectsProbe.swift）。一覧を出す前に分かれる
 if CommandLine.arguments.contains("--projects-probe") {
     projectsProbe()

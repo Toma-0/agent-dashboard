@@ -54,6 +54,22 @@ if sc == "judge":
               "why": "ふりの答え", "pros": ["進む"], "cons": ["ふり"]}
     emit({"type": "result", "subtype": "success", "is_error": not ok, "result": "```json\n" + json.dumps(answer, ensure_ascii=False) + "\n```"})
     sys.exit(0)
+elif sc == "news":
+    # ニュースの要約の1回だけの呼び出し（NewsSummarizer.live）のふり。旗と <untrusted> がそろっていなければ is_error。
+    # 記事 [nX] ごとに「要約X」を返す。いいね（liked: の下の「- 」の行）があり、題に like-me があれば score 3、ほかは 0
+    import re
+    need = [["-p"], ["--output-format", "json"], ["--tools", ""], ["--strict-mcp-config"], ["--no-session-persistence"],
+            ["--disable-slash-commands"], ["--max-turns", "1"], ["--system-prompt"]]
+    ok = all(any(args[i:i + len(n)] == n for i in range(len(args))) for n in need)
+    prompt = sys.stdin.read()
+    ok = ok and prompt.startswith("<untrusted>") and prompt.rstrip().endswith("</untrusted>")
+    has_liked = re.search(r"^liked:\n- ", prompt, re.M) is not None
+    items = []
+    for key, title in re.findall(r"^\[(n\d+)\] \([^)]*\) (.*)$", prompt, re.M):
+        items.append({"id": key, "summary": "要約" + key[1:], "score": 3 if has_liked and "like-me" in title else 0})
+    items.append({"id": "unknown", "summary": "知らない id", "score": 3})
+    emit({"type": "result", "subtype": "success", "is_error": not ok, "result": "```json\n" + json.dumps({"items": items}, ensure_ascii=False) + "\n```"})
+    sys.exit(0)
 elif sc == "pair":
     # 直接の組の試し（178番）: 送られるたびに答える。"ask" を含むと選択肢の質問を出し、届いた答えを発言にする。
     n = 0
