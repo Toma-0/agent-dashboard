@@ -147,14 +147,16 @@ final class DirectModel: ObservableObject {
 
     // MARK: - 組の管理（PairNameSheet・PairManagementMenu から呼ぶ）
 
-    /// 作る。作った組を選ぶ。plan は人数・種類・役の型・担当（PairNameSheet で選ぶ）
-    func create(name: String, folder: URL, plan: PairPlan, worktree: Bool) async throws {
+    /// 作る。作った組を選ぶ。plan は人数・種類・役の型・担当（PairNameSheet で選ぶ）。作った組の ID を返す
+    @discardableResult
+    func create(name: String, folder: URL, plan: PairPlan, worktree: Bool) async throws -> String {
         let id = try await hub.createDirectPair(name: name, folder: folder, members: plan.members.map(\.kind), preset: plan.preset,
                                                 duties: plan.preset == nil ? [] : plan.members.map(\.duty),
                                                 accounts: plan.accounts, worktree: worktree, useEditor: plan.useEditor,
                                                 defaultAccess: plan.defaultAccess)
         await refresh()
         select(id)
+        return id
     }
 
     func rename(_ pairId: String, name: String) async throws {
@@ -252,6 +254,44 @@ final class DirectModel: ObservableObject {
         } catch {
             show(error)
             return false
+        }
+    }
+
+    /// instruct の結果。uncertain は書き始めたあとの失敗などで、届いたかもしれない（送り直さない）
+    enum InstructResult { case sent, notSent, uncertain }
+
+    /// 届いていないと分かる送信の失敗（書く前に止まった・断られた・相手が変わった）。ほかの失敗は届いたかもしれない
+    nonisolated static func knownNotSent(_ error: Error) -> Bool {
+        guard let error = error as? PairHubError else { return false }
+        return error == .staleTarget || error == .changedStatus
+            || error == .failed(ConnectionError.writeFailed.description) || error == .failed(ConnectionError.rejected.description)
+    }
+
+    /// アプリから決まった文を、組の role の人に送る（計画の「[計画から]」の頼みなど）。下書きと選択は触らない。
+    /// seen は押した時点の相手（組・人・世代・会話）。読み直して同じで、つながっていて要求が無いときだけ送る
+    @discardableResult
+    func instruct(_ text: String, to seen: TargetKey) async -> InstructResult {
+        let pairId = seen.pairId
+        guard !sending, Self.filled(text), let role = seen.role else { return .notSent }
+        sending = true
+        clearFeedback()
+        defer { sending = false }
+        await refresh()
+        guard let latestPair = pairs.first(where: { $0.id == pairId }), let latest = member(role, in: latestPair),
+              latest.target == seen, latest.connection == .connected, latest.pending.isEmpty else {
+            show(PairHubError.staleTarget)
+            return .notSent
+        }
+        let target = seen
+        do {
+            try await hub.send(text, to: target)
+            sentLetters += 1
+            feedback = "送信しました"
+            await refresh()
+            return .sent
+        } catch {
+            show(error)
+            return Self.knownNotSent(error) ? .notSent : .uncertain
         }
     }
 

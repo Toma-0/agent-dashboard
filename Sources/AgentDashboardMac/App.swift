@@ -133,6 +133,8 @@ struct DashboardView: View {
     @State private var showingWorkBoard = false
     /// 工数（機能ごとの開発時間を月ごとに）
     @State private var showingEffort = false
+    /// 全体の予定から AI が作った計画
+    @State private var showingRoadmap = false
     /// 持ち主の判断が要るものの一覧（直接のワークスペースをまたぐ）
     @State private var showingInbox = false
     @State private var dashboardBurstID: UUID?
@@ -375,6 +377,9 @@ struct DashboardView: View {
         .sheet(isPresented: $showingEffort) {
             EffortSheet(effort: direct.effort)
         }
+        .sheet(isPresented: $showingRoadmap) {
+            RoadmapSheet(direct: direct, pairID: direct.selectedPairID)
+        }
         .task { await direct.effort.poll() }
         .sheet(isPresented: $showingInbox, onDismiss: { showNextQuestion() }) {
             HumanInboxSheet(direct: direct) { pair, request in
@@ -465,6 +470,10 @@ struct DashboardView: View {
             }
             Button { showingEffort = true } label: {
                 Label("工数", systemImage: "clock").padding(.horizontal, 12)
+                    .frame(maxWidth: .infinity, minHeight: 32, alignment: .leading).contentShape(Rectangle())
+            }
+            Button { showingRoadmap = true } label: {
+                Label("計画", systemImage: "point.topleft.down.to.point.bottomright.curvepath").padding(.horizontal, 12)
                     .frame(maxWidth: .infinity, minHeight: 32, alignment: .leading).contentShape(Rectangle())
             }
             Divider().padding(.vertical, 6)

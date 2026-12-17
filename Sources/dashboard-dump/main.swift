@@ -2819,13 +2819,15 @@ if let index = CommandLine.arguments.firstIndex(of: "--relay-real-probe"), index
                                            "Bash(bash ~/.claude/agent-dashboard/scripts/plan.sh:*)",
                                            "Bash(bash ~/.claude/agent-dashboard/scripts/tag.sh:*)",
                                            "Bash(bash ~/.claude/agent-dashboard/scripts/watch-pr.sh:*)",
+                                           "Bash(bash ~/.claude/agent-dashboard/scripts/roadmap.sh:*)",
                                            "Bash(bash \(NSHomeDirectory())/.claude/agent-dashboard/scripts/notify.sh:*)",
                                            "Bash(bash \(NSHomeDirectory())/.claude/agent-dashboard/scripts/set-task.sh:*)",
                                            "Bash(bash \(NSHomeDirectory())/.claude/agent-dashboard/scripts/board.sh:*)",
                                            "Bash(bash \(NSHomeDirectory())/.claude/agent-dashboard/scripts/deliver.sh:*)",
                                            "Bash(bash \(NSHomeDirectory())/.claude/agent-dashboard/scripts/plan.sh:*)",
                                            "Bash(bash \(NSHomeDirectory())/.claude/agent-dashboard/scripts/tag.sh:*)",
-                                           "Bash(bash \(NSHomeDirectory())/.claude/agent-dashboard/scripts/watch-pr.sh:*)"], environment: env)
+                                           "Bash(bash \(NSHomeDirectory())/.claude/agent-dashboard/scripts/watch-pr.sh:*)",
+                                           "Bash(bash \(NSHomeDirectory())/.claude/agent-dashboard/scripts/roadmap.sh:*)"], environment: env)
         let log = attach(c)
         var requests: [String] = []
         do {
@@ -3075,6 +3077,14 @@ if CommandLine.arguments.contains("--progress-feel-probe") {
 if let index = CommandLine.arguments.firstIndex(of: "--effort-probe") {
     let next = CommandLine.arguments.dropFirst(index + 1).first
     await effortProbe(tagScript: next.flatMap { $0.hasPrefix("--") ? nil : $0 })
+    print(probeFailures.isEmpty ? "合格" : "不合格: \(probeFailures.count) 件")
+    exit(probeFailures.isEmpty ? 0 : 1)
+}
+
+// --roadmap-probe [roadmap.sh の場所]: 全体の予定からの計画（Roadmap・RoadmapStore・roadmap.sh）の試し（RoadmapProbe.swift）。一覧を出す前に分かれる
+if let index = CommandLine.arguments.firstIndex(of: "--roadmap-probe") {
+    let next = CommandLine.arguments.dropFirst(index + 1).first
+    roadmapProbe(script: next.flatMap { $0.hasPrefix("--") ? nil : $0 })
     print(probeFailures.isEmpty ? "合格" : "不合格: \(probeFailures.count) 件")
     exit(probeFailures.isEmpty ? 0 : 1)
 }

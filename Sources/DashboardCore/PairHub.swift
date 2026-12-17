@@ -187,6 +187,8 @@ public struct PairState: Identifiable, Equatable, Sendable {
     public let capabilities: PairCapabilities
     /// 「このワークスペースでは許可」で覚えた種類（直接の組だけ。#130）。名前の順
     public var workspaceRules: [String] = []
+    /// AI が roadmap.sh で書いた計画（直接の組だけ）。無い・形が違えば nil
+    public var roadmap: Roadmap? = nil
 }
 
 extension PairState {

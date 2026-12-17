@@ -304,11 +304,12 @@ func rolePresetsProbe() {
         let rule = DirectSource.teamInstructions(role: .a, team: [(role: .a, kind: .claude), (role: .b, kind: .codex), (role: .c, kind: .codex)])
         let planRule = DirectSource.planInstructions(environment: env)
         let tagRule = DirectSource.tagInstructions(environment: env)
+        let roadmapRule = DirectSource.roadmapInstructions(environment: env)
         let questionRule = "利用者の判断や入力が必要なときは、通常モードでも必ず AskUserQuestion を使う。決めてほしいこと、選択肢と影響を短く示し、自由入力も受け付ける。文章だけの問いかけや実行許可で代用しない。回答に依存する作業は回答まで止める。取消・中断・無回答を同意とみなさず、決定済みのことは聞き直さない。"
-        let common = [rule, planRule, tagRule, questionRule].joined(separator: "\n\n")
+        let common = [rule, planRule, tagRule, DirectSource.watchInstructions, roadmapRule, questionRule].joined(separator: "\n\n")
         check(DirectSource.launchInstructions(environment: env, kind: .claude)
               == common + "\n\n" + claudeText + "\n\n" + DirectSource.deliverInstructions,
-              "送り方・予定・工数のタグ・質問のあとに担当の決まり、最後に成果物の渡し方")
+              "送り方・予定・工数のタグ・計画・質問のあとに担当の決まり、最後に成果物の渡し方")
         check(tagRule.contains("bash ~/.claude/agent-dashboard/scripts/tag.sh a \"<機能の名前>\"") && tagRule.contains("`tag.sh a`"),
               "工数のタグのつけ方に、自分の役の名前（a）で tag.sh の形がある")
         check(planRule.contains("bash ~/.claude/agent-dashboard/scripts/plan.sh a \"<命令1>\" \"<命令2>\" ...") && planRule.contains("`plan.sh a`"),

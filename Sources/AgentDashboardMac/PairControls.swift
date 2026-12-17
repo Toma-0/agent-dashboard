@@ -46,10 +46,13 @@ struct PairNameSheet: View {
     @State private var accountList: [AgentAccount]? = []
     @State private var showingAccounts = false
 
-    init(pair: PairState? = nil, save: @escaping (String, URL?, PairPlan, Bool) async throws -> Void) {
+    /// initialName・initialFolder は作るときのはじめの値（計画のストーリーから作るとき）
+    init(pair: PairState? = nil, initialName: String = "", initialFolder: URL? = nil,
+         save: @escaping (String, URL?, PairPlan, Bool) async throws -> Void) {
         self.pair = pair
         self.save = save
-        _name = State(initialValue: pair?.name ?? "")
+        _name = State(initialValue: pair?.name ?? initialName)
+        _folder = State(initialValue: pair == nil ? initialFolder : nil)
     }
 
     var body: some View {
@@ -107,6 +110,7 @@ struct PairNameSheet: View {
         .task {
             // 型のフォルダはファイルを読むので、画面の外で読む（作るときだけ）
             guard pair == nil else { return }
+            if let folder, isRepository == nil { checkRepository(folder) }
             // 子の場所を探すので、これも画面の外で。片方しか無ければ、まだ選んでいない既定の種類をそちらにする
             let kinds = await Task.detached(priority: .userInitiated) { Onboarding.installedKinds() }.value
             installed = kinds
