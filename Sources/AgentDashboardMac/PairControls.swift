@@ -148,17 +148,14 @@ struct PairNameSheet: View {
             // 新しいプロジェクトも、プロジェクトの PdM と PJM の2人（ワークスペースは PJM が作る）
             if (startsCoordinator || startsProject) && plan.preset == nil {
                 choosePreset("development")
-                // 新しいプロジェクトは案内役（担当なし）・PdM・PJM、まとめ役は PdM と PJM
+                // 新しいプロジェクトは案内役（担当なし。Codex があれば Codex）・PdM・PJM、まとめ役は PdM と PJM
                 plan.members = startsProject
                     ? ProjectChat.projectDuties.map { duty in
                         PairPlan.Member(kind: plan.members.first { $0.duty == duty && duty != nil }?.kind
-                                        ?? (kinds.contains(.claude) ? .claude : .codex), duty: duty)
+                                        ?? (kinds.contains(.codex) ? .codex : .claude), duty: duty)
                     }
                     : ProjectChat.coordinatorDuties.compactMap { duty in plan.members.first { $0.duty == duty } }
-                // PJM は Claude に（Notion を読む・Slack のリマインドを送るのは Claude の道具。計画の操作のリマインドは Claude にしか頼めない）
-                if kinds.contains(.claude), let index = plan.members.firstIndex(where: { $0.duty == "pjm" }) {
-                    plan.members[index].kind = .claude
-                }
+                // PJM は型のおすすめのまま（Codex）。Slack のリマインドは RoadmapSheet.slackRole が選ぶ（Claude がいなければ PJM の Codex）
             }
             for index in plan.members.indices where !kinds.contains(plan.members[index].kind) {
                 if let other = preferredKind(allowing: { _ in true }), other != plan.members[index].kind { chooseKind(other, at: index) }

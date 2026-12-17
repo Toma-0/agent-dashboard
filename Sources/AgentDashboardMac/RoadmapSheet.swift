@@ -134,6 +134,9 @@ struct RoadmapSheet: View {
                 }
                 HStack(spacing: 10) {
                     Text("担当: \(step.owner ?? "自分")").font(.caption).foregroundStyle(DashboardTheme.muted)
+                    if let preset = step.preset {
+                        Text("型: \(preset)").font(.caption).foregroundStyle(DashboardTheme.muted)
+                    }
                     if !step.depends.isEmpty {
                         Text("依存: " + step.depends.map { "#\($0)" }.joined(separator: ", "))
                             .font(.caption).foregroundStyle(DashboardTheme.muted)
@@ -237,11 +240,11 @@ struct RoadmapSheet: View {
         } else {
             Button("リマインドの下書きを頼む") { requestDraft(pair: pair, step: step, role: role) }
                 .buttonStyle(DashboardButtonStyle(primary: false))
-                .help("Claude が Slack で相手とチャンネルを決めて下書きを作ります。送るのは、ここで OK したあと")
+                .help("AI が Slack で相手とチャンネルを決めて下書きを作ります。送るのは、ここで OK したあと（Codex は Slack の MCP を設定してあるときだけ）")
                 .disabled(role == nil || direct.sending)
         }
         if role == nil {
-            Text("このワークスペースには、Slack を使える Claude がいません").font(.caption).foregroundStyle(DashboardTheme.warning)
+            Text("このワークスペースには、Slack を頼める AI がいません").font(.caption).foregroundStyle(DashboardTheme.warning)
         }
     }
 
@@ -250,10 +253,14 @@ struct RoadmapSheet: View {
         Task { await direct.instruct(RoadmapStore.draftRequestText(step, role: role), to: target) }
     }
 
-    /// Slack の道具を使える人: PJM の Claude、いなければ最初の Claude
+    /// Slack を頼む人: PJM の Claude、いなければ最初の Claude。Claude がいなければ PJM の Codex、いなければ最初の Codex
+    /// （Codex は Slack の MCP を設定してあるときだけ送れる。無ければ AI が「Slack の道具がありません」と返す）
     static func slackRole(_ pair: PairState) -> String? {
-        let claude = pair.members.filter { $0.target.agent == .claude }
-        return (claude.first { $0.duty == "PJM" } ?? claude.first)?.target.role
+        for kind in [AgentKind.claude, .codex] {
+            let members = pair.members.filter { $0.target.agent == kind }
+            if let member = members.first(where: { $0.duty == "PJM" }) ?? members.first { return member.target.role }
+        }
+        return nil
     }
 
     static func symbol(_ state: Roadmap.StepState) -> String {

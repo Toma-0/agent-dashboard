@@ -271,6 +271,7 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
     public static func launchInstructions(environment: [String: String], kind: AgentKind) -> String {
         var base = partnerInstructions(environment: environment, kind: kind) + "\n\n" + planInstructions(environment: environment)
             + "\n\n" + tagInstructions(environment: environment) + "\n\n" + watchInstructions + "\n\n" + roadmapInstructions(environment: environment)
+            + "\n\n" + guidelineInstructions
         let questionTool = kind == .claude ? "AskUserQuestion" : "request_user_input"
         base += "\n\n利用者の判断や入力が必要なときは、通常モードでも必ず \(questionTool) を使う。決めてほしいこと、選択肢と影響を短く示し、自由入力も受け付ける。文章だけの問いかけや実行許可で代用しない。回答に依存する作業は回答まで止める。取消・中断・無回答を同意とみなさず、決定済みのことは聞き直さない。"
         guard let path = environment[roleInstructionsEnvironment], let data = FileManager.default.contents(atPath: path),
@@ -310,15 +311,27 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
     - watch-pr.sh はほかの命令をつなげずに単独で実行し、隔離のままで動かす（上の権限は求めない）。
     """
 
+    /// AI で作業するときの決まり（デジタル庁「AI 駆動開発実践ガイドブック」1.0版 2026-12-17 から、持ち主が選んだもの）。全員に渡す
+    public static let guidelineInstructions = """
+        AI で作業するときの決まり:
+        - 作業は「調査 → 方針の確認 → 実装 → 検証」の順に進める。実装の前に方針（直す場所・やり方・影響）を確かめる。
+        - 同じ直し方で2回失敗したら、3回目は同じ直し方を試さずに止め、何を試してどう失敗したかを伝える。
+        - 完了は、実際に動かして確かめた結果で決める。ビルドが通っただけ・AI がそう言っただけで完了にしない。
+        - テストの期待結果は要求・仕様（受け入れ条件）から決める。実装を動かした結果を期待結果にしない。
+        - 本番環境の操作（公開中のサービス・本番のデータや設定を変えること）はしない。要るときは持ち主に頼む。
+        - AI が作ったものは必ず確かめる。「AI が作ったから」「AI が正しいと言ったから」は、確かめなかった理由にならない。
+        """
+
     /// 全体の予定から計画を作るときの書き方。役の名前は AGENT_DASHBOARD_AGENT（無ければ <役の名前>）
     public static func roadmapInstructions(environment: [String: String]) -> String {
         let role = environment[agentEnvironment].flatMap { $0.isEmpty ? nil : $0 } ?? "<役の名前>"
         return """
         全体の予定からの計画:
         - 持ち主から全体の予定（仕様のページの URL など）を渡されて計画を頼まれたら、中身を読み、ストーリーを着手する順に上から下へ並べる。Notion のページは Notion の道具で読む。
-        - `bash ~/.claude/agent-dashboard/scripts/roadmap.sh \(role) new "<計画の名前>" "<出どころ>"` で始め、ストーリーごとに `roadmap.sh \(role) add "<題>" "<中身（概要・完了条件・注意点）>" "<依存の番号 例: 1,3。無ければ空>" "<担当>"` を順に動かす。担当は、持ち主の分なら空、デザインなどほかの人の分ならその人の名前。依存は、もう足したストーリーの番号だけ書ける。
+        - `bash ~/.claude/agent-dashboard/scripts/roadmap.sh \(role) new "<計画の名前>" "<出どころ>"` で始め、ストーリーごとに `roadmap.sh \(role) add "<題>" "<中身（概要・完了条件・注意点）>" "<依存の番号 例: 1,3。無ければ空>" "<担当>" "<型のID>"` を順に動かす。担当は、持ち主の分なら空、デザインなどほかの人の分ならその人の名前。型のID は、そのストーリーのワークスペースの役の型（調べものは research、実装は development など。省けばプロジェクトの型）。依存は、もう足したストーリーの番号だけ書ける。
         - ストーリーが済んだら `roadmap.sh \(role) done <番号>`。`roadmap.sh \(role)` だけ動かすと、今の計画が出る（変えない）。
-        - 計画を作っただけでは、ワークスペースは作らない。どれを動かすかは持ち主がアプリの「計画」で決める。
+        - 「新しいプロジェクト」（案内役・PdM・PJM のワークスペース）の計画では、担当が空で前のストーリー（依存。無ければ1つ上）が済んだものを、アプリが自動でワークスペースにして頼む。開始の操作は無く、持ち主の OK も要らない。
+        - それ以外の計画では、計画を作っただけではワークスペースは作らない。どれを動かすかは持ち主がアプリの「計画」で決める。
         - ほかの人へのリマインドは、「[計画から]」で頼まれたときだけ下書きにする（`roadmap.sh \(role) remind <番号> "<相手>" "<チャンネル>" "<文>"`）。Slack などの外へは、アプリから「[計画から] 持ち主が…送ってよいと決めました」と届いたときだけ、届いた中身のとおりに送る。
         - roadmap.sh はほかの命令をつなげずに単独で実行し、隔離のままで動かす（上の権限は求めない）。
         """

@@ -50,7 +50,7 @@ func rolePresetsProbe() {
                 let noDuty = try files[.c].map { try String(contentsOf: $0.instructions, encoding: .utf8) } ?? ""
                 let claudeDuty = try files[.a].map { try String(contentsOf: $0.instructions, encoding: .utf8) } ?? ""
                 let text = role.skills.first?.text ?? ""
-                let submits = (preset.id == "development" && role.id == "pdm") || (preset.id == "fix" && role.id == "github")
+                let submits = (preset.id == "development" && role.id == "dev") || (preset.id == "fix" && role.id == "github")
                 check(text.contains("Ready for review") == submits && profile.contains("Ready for review") == submits,
                       "\(name)/\(role.id) の PR 提出権限を手順と役割で区別")
                 if submits {
@@ -306,7 +306,12 @@ func rolePresetsProbe() {
         let tagRule = DirectSource.tagInstructions(environment: env)
         let roadmapRule = DirectSource.roadmapInstructions(environment: env)
         let questionRule = "利用者の判断や入力が必要なときは、通常モードでも必ず AskUserQuestion を使う。決めてほしいこと、選択肢と影響を短く示し、自由入力も受け付ける。文章だけの問いかけや実行許可で代用しない。回答に依存する作業は回答まで止める。取消・中断・無回答を同意とみなさず、決定済みのことは聞き直さない。"
-        let common = [rule, planRule, tagRule, DirectSource.watchInstructions, roadmapRule, questionRule].joined(separator: "\n\n")
+        let common = [rule, planRule, tagRule, DirectSource.watchInstructions, roadmapRule, DirectSource.guidelineInstructions, questionRule]
+            .joined(separator: "\n\n")
+        check(DirectSource.guidelineInstructions.contains("「調査 → 方針の確認 → 実装 → 検証」") && DirectSource.guidelineInstructions.contains("2回失敗したら")
+              && DirectSource.guidelineInstructions.contains("実装を動かした結果を期待結果にしない") && DirectSource.guidelineInstructions.contains("本番環境の操作")
+              && !DirectSource.guidelineInstructions.contains("AskUserQuestion") && !DirectSource.guidelineInstructions.contains("request_user_input"),
+              "全員に AI で作業するときの決まり（調査からの順・2回で止める・動かして完了・期待結果は仕様から・本番は触らない）を渡す")
         check(DirectSource.launchInstructions(environment: env, kind: .claude)
               == common + "\n\n" + claudeText + "\n\n" + DirectSource.deliverInstructions,
               "送り方・予定・工数のタグ・計画・質問のあとに担当の決まり、最後に成果物の渡し方")

@@ -99,6 +99,14 @@ func projectsProbe() {
     check(text.contains("## やりたいこと\n申し込みをフォームにしたい") && text.contains("roadmap.sh <自分の役> preset")
           && text.contains("- development（開発）: PdM・PJM・実装係・レビュー係") && text.contains("notify.sh b"),
           "案内役への文に、やりたいこと・PdM への渡し方・PdM・PJM が選ぶ役の型の一覧と決め方が入る")
+    if let pdm = ProjectChat.hubRule(duty: "pdm"), let pjm = ProjectChat.hubRule(duty: "pjm") {
+        check(pdm.contains("ここでは、調べもの・コードを書く・ファイルを変える・コミットや PR を作るといった作業はしません") && pdm.contains("notify.sh c")
+              && pdm.contains("あなたの作業は終わりです") && pjm.contains("あなたの作業は終わりです") && pjm.contains("型は必ず")
+              && pdm.contains("調べもの: 調査のワークスペース（型 research）がする")
+              && pdm.contains("roadmap.sh b preset") && pjm.contains("roadmap.sh c new") && pjm.contains("開始の操作は無く") && pjm.contains("ワークスペースの使い分け:") && pjm.contains("この決まりが優先です")
+              && ProjectChat.hubRule(duty: "dev") == nil,
+              "プロジェクトの PdM・PJM への決まりに、作業しない・計画の書き方・自動でワークスペースを作ることが入る")
+    } else { check(false, "PdM・PJM への決まりがある") }
     check(ProjectChat.stepRoles(presets[0]).map(\.id) == ["dev", "review"],
           "PJM の計画から作るワークスペースは、型の役からプロジェクトにいる PdM・PJM を除いた上流からの順")
     if let mystery = presets.first(where: { $0.id == "murder-mystery" }) {

@@ -201,6 +201,14 @@ struct DashboardView: View {
     @State private var heldMarkers: Set<String> = []
     /// 今ストーリーを頼んでいる係（計画の鍵｜番号）。同じストーリーを二重に頼まない
     @State private var instructing: Set<String> = []
+    /// プロジェクトの PdM・PJM に「ここでは作業しない」の決まりを送れた（届いたか分からないも含む）もの（hub の ID｜役｜会話の ID）。
+    /// 同じ会話には二度送らない。「履歴を消してやり直す」で会話が変わったら、新しい会話にまた送る
+    @AppStorage("hubRulesSent") private var hubRulesSentText = ""
+    /// 今その決まりを送ろうとしているもの（hub の ID｜役）
+    @State private var sendingHubRules: Set<String> = []
+    /// 送ったときに会話の ID がまだ無かったもの（hub の ID｜役 → 送ったつなぎの世代）。ID が来たら hubRulesSent に移す。
+    /// 世代はこのアプリの中だけの番号なので、控えには書かない（開き直したら、ID が来ていない分は送り直す）
+    @State private var hubRulesAwaitingID: [String: Int] = [:]
     /// ストーリーを頼み終えたが、控えから消せなかったもの（計画の鍵｜番号）。次は送らずに消すだけやり直す
     @State private var deliveredInstructions: Set<String> = []
     /// 新しいプロジェクトの作成画面のフォーム（取消しても次に開いたとき残す）
@@ -320,6 +328,7 @@ struct DashboardView: View {
     private func autoStartSteps() async {
         guard !direct.composing, !direct.sending else { return }
         await reconcileStartingMarkers()
+        sendHubRules()
         resumePendingInstructions()
         for project in grouping.projects where project.isHub {
             guard let roadmap = project.roadmap else { continue }
@@ -338,7 +347,7 @@ struct DashboardView: View {
                     return
                 }
                 do {
-                    let plan = await stepPlan(hub: project.planPairID)
+                    let plan = await stepPlan(hub: project.planPairID, preset: step.preset)
                     let id = try await direct.create(name: step.title, folder: URL(fileURLWithPath: folder),
                                                      plan: plan, worktree: false, select: false)
                     // 作ったワークスペースと「まだ頼んでいない」を控えに書く。書けるまで何度か試し、書けなければ印を残したまま（二度作らない）
@@ -363,6 +372,51 @@ struct DashboardView: View {
                 }
             }
         }
+    }
+
+    /// 新しいプロジェクトの PdM（b）・PJM（c）に、アプリから直接「ここでは作業せず計画だけ書く・ワークスペースの使い分け」を1回だけ送る。
+    /// 作った直後も、前から動いているプロジェクトも同じ（古い決まりを持っている AI に上書きを伝える）。入力欄には入れない（持ち主が話すのは案内役だけ）
+    private func sendHubRules() {
+        let sent = Set(hubRulesSentText.split(separator: "\n").map(String.init))
+        for hub in projectHubs {
+            guard let pair = direct.pairs.first(where: { $0.id == hub }) else { continue }
+            for (duty, role) in [("pdm", ProjectChat.summarizerRole), ("pjm", ProjectChat.plannerRole)] {
+                // 決まりの文を変えたら版を上げる（前の版を受け取った人にも新しい文を送る）
+                let mark = "\(hub)|\(role)|v\(ProjectChat.hubRuleVersion)"
+                guard let member = pair.members.first(where: { $0.target.role == role }), !sendingHubRules.contains(mark) else { continue }
+                if hubRulesAwaitingID[mark] == member.target.generation {
+                    // 送ったつなぎのまま会話の ID が来たら、印を ID で控える
+                    if let conversation = member.target.conversation {
+                        recordHubRule(mark, "\(mark)|\(conversation)")
+                        hubRulesAwaitingID[mark] = nil
+                    }
+                    continue
+                }
+                guard member.target.conversation.map({ !sent.contains("\(mark)|\($0)") }) ?? true,
+                      let rule = ProjectChat.hubRule(duty: duty) else { continue }
+                sendingHubRules.insert(mark)
+                Task { @MainActor in
+                    var receiver: TargetKey?
+                    _ = await instructWhenReady(hub, text: rule, role: role, draftIfUnreachable: false, sent: { receiver = $0 })
+                    // 送った相手（待っている間に変わった今の相手ではなく）の会話の ID を控える。まだ無ければそのつなぎの世代を覚えておき、
+                    // 同じつなぎのまま ID が来たら控える（つなぎ直し・やり直しで世代が変わったら、新しい相手にまた送る）
+                    if let receiver {
+                        if let conversation = receiver.conversation {
+                            recordHubRule(mark, "\(mark)|\(conversation)")
+                        } else {
+                            hubRulesAwaitingID[mark] = receiver.generation
+                        }
+                    }
+                    sendingHubRules.remove(mark)
+                }
+            }
+        }
+    }
+
+    /// その人（hub の ID｜役）の決まりを送った印を1つにする（前の会話・つなぎの印は外す。増え続けないように）
+    private func recordHubRule(_ mark: String, _ entry: String) {
+        let now = Set(hubRulesSentText.split(separator: "\n").map(String.init)).filter { !$0.hasPrefix(mark + "|") }.union([entry])
+        hubRulesSentText = now.sorted().joined(separator: "\n")
     }
 
     /// 控えに「まだ頼んでいない」が残っているストーリー（アプリを開き直したときなど）を頼み直す
@@ -435,7 +489,7 @@ struct DashboardView: View {
     /// PJM が作るストーリーのワークスペースの人（PdM・PJM が決めた型の、プロジェクトにいる PdM・PJM を除いた役。a がいちばん上流の役）。
     /// 型の勧める種類がこの Mac に無ければ、ある種類にする。任せられない種類がいれば、決まりは「聞く」
     @MainActor
-    private func stepPlan(hub: String) async -> PairPlan {
+    private func stepPlan(hub: String, preset stepPreset: String? = nil) async -> PairPlan {
         // プロジェクト（hub）で持ち主が選んだ決まり（任せる・聞く）をそのまま使う。分からなければ「聞く」
         let hubAccess = direct.pairs.first { $0.id == hub }?.members.compactMap(\.defaultAccess).first ?? .ask
         let (installed, delegation) = await Task.detached(priority: .utility) { () -> (Set<AgentKind>, Set<AgentKind>) in
@@ -444,7 +498,8 @@ struct DashboardView: View {
             return (kinds, kinds.filter { supports($0) })
         }.value
         // PdM・PJM が決めた役の型（無い・読めない型なら「開発」）から、プロジェクトにいる PdM・PJM を除いた役を上流から
-        let chosen = direct.pairs.first { $0.id == hub }?.projectPreset
+        // ストーリーに型が書いてあればそれ（調べものは research など）、無ければプロジェクトの型
+        let chosen = stepPreset ?? direct.pairs.first { $0.id == hub }?.projectPreset
         let presets = await Task.detached(priority: .utility) { RolePresets.load().presets }.value
         let preset = presets.first { $0.id == chosen } ?? presets.first { $0.id == "development" }
             ?? RolePresets.builtIn[0]
@@ -462,31 +517,39 @@ struct DashboardView: View {
     }
 
     /// 作ったワークスペースの a（ストーリーのワークスペースはいちばん上流の役、プロジェクトの場所は案内役）がつながったら、文を送る。1分待ってもつながらなければ入力欄に入れておく（送るのは持ち主）。
-    /// reserve: 送る直前に呼ぶ（「送り始めた」を控えに書く）。false なら送らずに入力欄へ。release: 送れていないと分かったときに呼ぶ
+    /// role: 送る相手の役（ふつうは a）。draftIfUnreachable が false なら、1分でつながらなくても入力欄には入れずにやめる（false を返す。次の見回りでまた試す）。
+    /// reserve: 送る直前に呼ぶ（「送り始めた」を控えに書く）。false なら送らずに入力欄へ。release: 送れていないと分かったときに呼ぶ。
+    /// sent: 送れた（届いたか分からないも含む）とき、送った相手（送る前に確かめたつなぎ・会話）で呼ぶ。
+    /// 送れた・届いたか分からない・入力欄に入れたら true
     @MainActor
-    private func instructWhenReady(_ pairId: String, text: String,
-                                   reserve: (() async -> Bool)? = nil, release: (() async -> Void)? = nil) async {
+    @discardableResult
+    private func instructWhenReady(_ pairId: String, text: String, role: String = "a", draftIfUnreachable: Bool = true,
+                                   reserve: (() async -> Bool)? = nil, release: (() async -> Void)? = nil,
+                                   sent: ((TargetKey) -> Void)? = nil) async -> Bool {
         for _ in 0..<30 {
             if let pair = direct.pairs.first(where: { $0.id == pairId }),
-               let member = pair.members.first(where: { $0.target.role == "a" }),
+               let member = pair.members.first(where: { $0.target.role == role }),
                member.connection == .connected, member.pending.isEmpty, !direct.sending {
                 if let reserve, !(await reserve()) { break }
                 // 届いたか分からないときも二度は送らない
-                if await direct.instruct(text, to: member.target) != .notSent { return }
+                if await direct.instruct(text, to: member.target) != .notSent { sent?(member.target); return true }
                 await release?()
             }
             try? await Task.sleep(for: .seconds(2))
         }
-        await draftWhenPossible(pairId, text: text)
+        guard draftIfUnreachable else { return false }
+        return await draftWhenPossible(pairId, text: text)
     }
 
-    /// 送っている・書いている途中は入れられないので、入るまで待って入力欄に入れる（ストーリーの文をなくさない）。ワークスペースが無くなったらやめる
+    /// 送っている・書いている途中は入れられないので、入るまで待って入力欄に入れる（ストーリーの文をなくさない）。ワークスペースが無くなったらやめる（false）
     @MainActor
-    private func draftWhenPossible(_ pairId: String, text: String) async {
+    @discardableResult
+    private func draftWhenPossible(_ pairId: String, text: String) async -> Bool {
         while direct.pairs.contains(where: { $0.id == pairId }) {
-            if direct.appendDraft(text, pairId: pairId) { return }
+            if direct.appendDraft(text, pairId: pairId) { return true }
             try? await Task.sleep(for: .seconds(2))
         }
+        return false
     }
 
     /// 判断のカードから: そのワークスペースの、その人の質問を開く（判断待ちの一覧と同じ）

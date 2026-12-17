@@ -121,13 +121,13 @@ public enum RolePresets {
         // 上流から下流の順（作るときの役 a・b… もこの順）: 何を作るか → 計画・進行 → 実装 → レビュー
         RolePreset(id: "development", name: "開発", roles: [
             RoleDefinition(id: "pdm", name: "PdM",
-                           duty: "何を作るかを決める。要件・仕様・優先度を決め、仕様と一緒に、画像（Codex なら画像の生成）や UI（HTML のモック・SwiftUI のコード）を作る。",
+                           duty: "持ち主のやりたいことを明確にするところまで（受け入れ条件・未決点）。調べもの・実装・PR の作成はしない。調べものは調査のワークスペースに回す。",
                            recommended: AgentKind.codex.rawValue, effort: "high"),
             RoleDefinition(id: "pjm", name: "PJM",
-                           duty: "進行管理をする。作業を分けてメンバーに割り振り、進み具合を見て、止まっている作業を動かす。",
+                           duty: "明確になったやりたいことをスケジュール（計画）にするところまで。調べもの・実装・PR の作成はしない。調べものは調査、実装は実装係に割り振る。",
                            recommended: AgentKind.codex.rawValue, effort: "medium"),
             RoleDefinition(id: "dev", name: "実装係",
-                           duty: "仕様にそって実装する。", effort: "medium"),
+                           duty: "仕様にそって実装し、動作確認とテストのあと PR を作る。", effort: "medium"),
             RoleDefinition(id: "review", name: "レビュー係",
                            duty: "実装をレビューし、直すところを実装係に返す。", recommended: AgentKind.codex.rawValue, effort: "high"),
         ]),

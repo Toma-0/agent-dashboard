@@ -100,7 +100,8 @@ func roadmapProbe(script: String?) {
         let draft = RoadmapStore.draftRequestText(other, role: "a")
         check(draft.hasPrefix("[計画から] ストーリー #4「四」の担当は「デザインの人」さんです。")
               && draft.contains("bash ~/.claude/agent-dashboard/scripts/roadmap.sh a remind 4 \"<相手>\" \"<チャンネル>\" \"<文>\"")
-              && draft.contains("Slack にはまだ送らないでください"), "下書きを頼む文: remind の形と、まだ送らないこと")
+              && draft.contains("Slack にはまだ送らないでください") && draft.contains("「Slack の道具がありません」"),
+              "下書きを頼む文: remind の形と、まだ送らないこと・道具が無いときの返し方")
         let send = RoadmapStore.sendText(other, other.reminder!)
         check(send.hasPrefix("[計画から] 持ち主が、ストーリー #4「四」のリマインドを Slack に送ってよいと決めました。")
               && send.contains("チャンネル「#design」に、相手「@someone」") && send.hasSuffix("---\nお願いします"),
@@ -113,6 +114,9 @@ func roadmapProbe(script: String?) {
     check(rule.contains("bash ~/.claude/agent-dashboard/scripts/roadmap.sh b new \"<計画の名前>\" \"<出どころ>\"")
           && rule.contains("`roadmap.sh b remind <番号> \"<相手>\" \"<チャンネル>\" \"<文>\"`")
           && rule.contains("送ってよいと決めました」と届いたときだけ"), "決まりに、自分の役の名前（b）で roadmap.sh の形と、送る条件がある")
+    check(rule.contains("アプリが自動でワークスペースにして頼む。開始の操作は無く") && rule.contains("\"<担当>\" \"<型のID>\"")
+          && !rule.contains("- 計画を作っただけでは、ワークスペースは作らない。"),
+          "決まりに、新しいプロジェクトはアプリが自動で作ること・ストーリーごとの型の書き方がある")
 
     guard let script else { return }
     print("== roadmap.sh")
@@ -149,12 +153,15 @@ func roadmapProbe(script: String?) {
     check(run(["a", "remind", "1", "相手", "チャンネル", "文"]).code == 2, "持ち主の分のリマインドは断る")
     check(run(["a", "remind", "2", "@someone", "#design", "お願いします"]).code == 0, "ほかの人の分のリマインドの下書きを書く")
     check(run(["a", "done", "1"]).code == 0 && run(["a", "done", "9"]).code == 2, "done は計画にある番号だけ")
+    check(run(["a", "add", "三", "", "", "", "research"]).code == 0 && run(["a", "add", "四", "", "", "", "Bad ID"]).code == 2,
+          "ストーリーごとに型の ID を書ける（形が違えば断る）")
     check(run(["x", "done", "1"]).code == 2 && run([]).code == 2 && run(["a", "nope"]).code == 2, "知らない役・引数なし・知らない操作は断る")
     if let written = read() {
         check(written.title == "全体の 計画" && written.source == "https://example.com/spec", "名前の空白はまとめる")
-        check(written.steps.map(\.title) == ["一", "二"] && written.steps[0].text == "中身\n二行目" && written.steps[1].depends == [1]
+        check(written.steps.map(\.title) == ["一", "二", "三"] && written.steps[0].text == "中身\n二行目" && written.steps[1].depends == [1]
               && written.steps[1].owner == "デザインの人", "ストーリーの中身・依存（読点と # もよい）・担当")
-        check(written.steps.map { written.state(of: $0) } == [.done, .others], "done と担当が状態に出る")
+        check(written.steps.map { written.state(of: $0) } == [.done, .others, .ready], "done と担当が状態に出る")
+        check(written.steps[2].preset == "research" && written.steps[1].preset == nil, "ストーリーの型を読める（書いていなければ nil）")
         check(written.steps[1].reminder?.to == "@someone" && written.steps[1].reminder?.channel == "#design"
               && written.steps[1].reminder?.text == "お願いします", "アプリがリマインドの下書きを読める")
     } else {
@@ -162,7 +169,7 @@ func roadmapProbe(script: String?) {
     }
     let shown = run(["b"])
     check(shown.code == 0 && shown.out == "全体の 計画（https://example.com/spec）\n[済] #1 一（担当: 持ち主）\n"
-          + "[  ] #2 二（担当: デザインの人・依存: 1） ・リマインドの下書きあり\n", "役だけで今の計画を出す")
+          + "[  ] #2 二（担当: デザインの人・依存: 1） ・リマインドの下書きあり\n[  ] #3 三（担当: 持ち主・型: research）\n", "役だけで今の計画を出す")
     let before = read()
     check(run(["a", "new", "次の計画", ""]).code == 0 && read()?.steps.isEmpty == true && read()?.createdAt != before?.createdAt,
           "new は前の計画を消し、始めた時刻が変わる")

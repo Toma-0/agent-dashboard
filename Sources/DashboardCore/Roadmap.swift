@@ -31,9 +31,13 @@ public struct Roadmap: Equatable, Sendable {
         public let owner: String?
         public let done: Bool
         public let reminder: Reminder?
+        /// このストーリーのワークスペースの役の型の ID（例: 調べものは research、実装は development）。nil はプロジェクトの型
+        public let preset: String?
         public var id: Int { number }
 
-        public init(number: Int, title: String, text: String, depends: [Int], owner: String?, done: Bool, reminder: Reminder?) {
+        public init(number: Int, title: String, text: String, depends: [Int], owner: String?, done: Bool, reminder: Reminder?,
+                    preset: String? = nil) {
+            self.preset = preset
             self.number = number
             self.title = title
             self.text = text
@@ -75,7 +79,8 @@ public struct Roadmap: Equatable, Sendable {
                 reminder = Reminder(to: to, channel: channel, text: text, at: Date(timeIntervalSince1970: at))
             }
             steps.append(Step(number: number, title: stepTitle, text: raw["text"] as? String ?? "", depends: depends,
-                              owner: owner, done: raw["done"] as? Bool == true, reminder: reminder))
+                              owner: owner, done: raw["done"] as? Bool == true, reminder: reminder,
+                              preset: (raw["preset"] as? String).flatMap { $0.isEmpty ? nil : $0 }))
         }
         return Roadmap(title: title, source: dict["source"] as? String ?? "",
                        createdAt: Date(timeIntervalSince1970: created), steps: steps)
@@ -253,6 +258,7 @@ public struct RoadmapStore: Sendable {
         Slack の道具で、メンションする相手と送るチャンネルを調べて決め、リマインドの文を作ってください。
         できたら `bash ~/.claude/agent-dashboard/scripts/roadmap.sh \(role) remind \(step.number) "<相手>" "<チャンネル>" "<文>"` で下書きにしてください。
         Slack にはまだ送らないでください（持ち主がアプリの画面で OK したら、アプリから頼みます）。
+        Slack の道具が使えなければ、何もせずに「Slack の道具がありません」とだけ返してください。
         """
     }
 
@@ -261,7 +267,7 @@ public struct RoadmapStore: Sendable {
         """
         [計画から] 持ち主が、ストーリー #\(step.number)「\(step.title)」のリマインドを Slack に送ってよいと決めました。
         Slack の道具で、チャンネル「\(reminder.channel)」に、相手「\(reminder.to)」へのメンションをつけて、次の文を変えずに送ってください。
-        送れたか送れなかったかを、ひとことで返してください。
+        送れたか送れなかったかを、ひとことで返してください。Slack の道具が使えなければ、送らずに「Slack の道具がありません」と返してください。
         ---
         \(reminder.text)
         """

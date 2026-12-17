@@ -2,9 +2,10 @@
 # 全体の予定（仕様のページなど）から作った計画を Agent Dashboard に知らせる。アプリの「計画」に、上から下へ順番に出る。
 # 使い方:
 #   roadmap.sh <役> new "<計画の名前>" "<出どころ（ページの URL など）>"   新しい計画を始める（前の計画は消える）
-#   roadmap.sh <役> add "<題>" "<中身>" "<依存>" "<担当>"                 ストーリーを1つ、計画の最後に足す
+#   roadmap.sh <役> add "<題>" "<中身>" "<依存>" "<担当>" ["<型のID>"]    ストーリーを1つ、計画の最後に足す
 #       依存: 先に済ませるストーリーの番号をカンマで（例: 1,3）。無ければ ""
 #       担当: 持ち主（このアプリを使っている人）なら ""。ほかの人なら、その人の名前（例: デザインの〇〇さん）
+#       型のID: そのストーリーのワークスペースの役の型（調べものは research、実装は development など）。省けばプロジェクトの型
 #   roadmap.sh <役> done <番号>                                          ストーリーを済みにする
 #   roadmap.sh <役> remind <番号> "<相手>" "<チャンネル>" "<文>"           ほかの人へのリマインドの下書きを出す（送らない）
 #   roadmap.sh <役> preset "<型のID>"                                     プロジェクトのワークスペースで使う役の型を決める（例: development）
@@ -15,7 +16,7 @@
 set -euo pipefail
 
 usage() {
-  echo "使い方: roadmap.sh <役> [new \"<計画の名前>\" \"<出どころ>\" | add \"<題>\" \"<中身>\" \"<依存>\" \"<担当>\" | done <番号> | remind <番号> \"<相手>\" \"<チャンネル>\" \"<文>\" | preset \"<型のID>\"]" >&2
+  echo "使い方: roadmap.sh <役> [new \"<計画の名前>\" \"<出どころ>\" | add \"<題>\" \"<中身>\" \"<依存>\" \"<担当>\" [\"<型のID>\"] | done <番号> | remind <番号> \"<相手>\" \"<チャンネル>\" \"<文>\" | preset \"<型のID>\"]" >&2
   exit 2
 }
 
@@ -23,7 +24,7 @@ usage() {
 case "${2:-}" in
   "") [[ $# -eq 1 ]] || usage ;;
   new) [[ $# -eq 4 ]] || usage ;;
-  add) [[ $# -eq 6 ]] || usage ;;
+  add) [[ $# -eq 6 || $# -eq 7 ]] || usage ;;
   done) [[ $# -eq 3 ]] || usage ;;
   remind) [[ $# -eq 6 ]] || usage ;;
   preset) [[ $# -eq 3 ]] || usage ;;
@@ -80,6 +81,8 @@ def show(data):
         deps = ",".join(str(d) for d in s.get("depends", []))
         owner = s.get("owner") or "持ち主"
         line = f"[{mark}] #{s.get('number')} {s.get('title', '')}（担当: {owner}"
+        if s.get("preset"):
+            line += f"・型: {s['preset']}"
         line += f"・依存: {deps}）" if deps else "）"
         if s.get("reminder"):
             line += " ・リマインドの下書きあり"
@@ -125,8 +128,14 @@ elif op == "add":
             fail("依存は、もう足したストーリーの番号だけ（上から下へ並べるため）")
         if int(part) not in depends:
             depends.append(int(part))
-    steps.append({"number": n, "title": one_line(args[1], 120, "題"), "text": body(args[2], 4000, "中身"),
-                  "depends": sorted(depends), "owner": one_line(args[4], 60, "担当", allow_empty=True), "done": False})
+    step = {"number": n, "title": one_line(args[1], 120, "題"), "text": body(args[2], 4000, "中身"),
+            "depends": sorted(depends), "owner": one_line(args[4], 60, "担当", allow_empty=True), "done": False}
+    if len(args) > 5 and args[5].strip():
+        preset = args[5].strip()
+        if len(preset) > 60 or not all(c.islower() or c.isdigit() or c == "-" for c in preset):
+            fail("型の ID は英小文字・数字・ハイフンで（例: research）")
+        step["preset"] = preset
+    steps.append(step)
     print(f"#{n}")
 elif op == "done":
     data["steps"][number(args[1], data["steps"]) - 1]["done"] = True
