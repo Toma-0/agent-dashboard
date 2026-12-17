@@ -898,7 +898,6 @@ struct DashboardView: View {
                 .padding(.horizontal, 8).padding(.vertical, 4)
             Divider()
             HStack {
-                Spacer()
                 Menu {
                     Button("ワークスペースだけ作る…") { directSheet = .create }
                         .disabled(direct.composing || direct.sending)
@@ -921,6 +920,7 @@ struct DashboardView: View {
                 }
                 .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
                 .accessibilityLabel("設定")
+                Spacer()
             }
             .font(.system(size: 13)).padding(.horizontal, 10).frame(height: 32)
         }
