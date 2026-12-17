@@ -21,14 +21,17 @@ public enum CommitGraph {
         public let author: String
         /// このコミットを指すブランチ・タグ（「HEAD -> main」「origin/main」「tag: v1」など、git の %D を , で分けたもの）
         public let refs: [String]
+        /// refs と同じ並びで、ブランチなら名前（リモートの名前を外したもの。「origin/feat」なら「feat」）、ブランチでなければ nil
+        public let branches: [String?]
         public let subject: String
 
-        public init(id: String, parents: [String], date: String, author: String, refs: [String], subject: String) {
+        public init(id: String, parents: [String], date: String, author: String, refs: [String], branches: [String?]? = nil, subject: String) {
             self.id = id
             self.parents = parents
             self.date = date
             self.author = author
             self.refs = refs
+            self.branches = branches ?? refs.map { _ in nil }
             self.subject = subject
         }
     }
@@ -69,6 +72,8 @@ public enum CommitGraph {
         public let inHead: Set<String>
         /// チェリーピック・リバートが途中で止まっているか
         public let stopped: Action?
+        /// 積んだブランチ（stack）。コミット ID ごとに、そのコミットを指すブランチのうち積んであるものの名前
+        public let stacked: [String: Set<String>]
     }
 
     public enum Action: String, Equatable, Sendable {
@@ -109,11 +114,12 @@ public enum CommitGraph {
         let output: String
         do {
             output = try Worktree.runGit(["-C", folder.path, "log"] + revisions + [
-                                         "--date-order", "--no-show-signature", "--no-color", "-z", "-n", String(maxCommits),
+                                         "--date-order", "--decorate=full", "--no-show-signature", "--no-color", "-z", "-n", String(maxCommits),
                                          "--format=%H%x00%P%x00%cs%x00%an%x00%D%x00%s", "--"], timeout: 15)
         } catch { throw Failure.readFailed }
         let commits = try parseLog(output)
-        return Graph(rows: layout(commits), head: head, inHead: head.map { ancestors(of: $0, in: commits) } ?? [], stopped: stopped)
+        return Graph(rows: layout(commits), head: head, inHead: head.map { ancestors(of: $0, in: commits) } ?? [], stopped: stopped,
+                     stacked: stacked(commits))
     }
 
     /// git log の出力（-z と %x00 で区切った 6 つの欄が 1 件）を読む。ID の形が違えば throw
@@ -125,12 +131,73 @@ public enum CommitGraph {
             let id = String(fields[i])
             let parents = fields[i + 1].split(separator: " ").map(String.init)
             guard WorkspaceChanges.isCommitId(id), parents.allSatisfy(WorkspaceChanges.isCommitId) else { throw Failure.readFailed }
-            let refs = fields[i + 4].components(separatedBy: ", ").filter { !$0.isEmpty }.map { String($0.prefix(100)) }
+            let refs = fields[i + 4].components(separatedBy: ", ").filter { !$0.isEmpty }.map(decoration)
             commits.append(Commit(id: id, parents: parents, date: String(fields[i + 2]), author: String(fields[i + 3].prefix(100)),
-                                  refs: refs, subject: String(fields[i + 5].prefix(300))))
+                                  refs: refs.map { String($0.display.prefix(100)) }, branches: refs.map { $0.branch },
+                                  subject: String(fields[i + 5].prefix(300))))
             i += 6
         }
         return commits
+    }
+
+    /// %D の1つ（--decorate=full の形）を、見せる名前（「HEAD -> main」「origin/main」「tag: v1」）と、ブランチの名前に分ける。
+    /// ブランチの名前は、ローカル（refs/heads/）はそのまま、リモート（refs/remotes/<リモート>/）はリモートの名前を外したもの。
+    /// リモートの名前に / が入っていると、最初の / までをリモートの名前とみなす（推測で分ける）。ブランチでなければ nil
+    public static func decoration(_ text: String) -> (display: String, branch: String?) {
+        var name = text
+        var prefix = ""
+        if name.hasPrefix("tag: ") {
+            name.removeFirst(5)
+            if name.hasPrefix("refs/tags/") { name.removeFirst(10) }
+            return ("tag: " + name, nil)
+        }
+        if name.hasPrefix("HEAD -> ") {
+            prefix = "HEAD -> "
+            name.removeFirst(8)
+        }
+        if name.hasPrefix("refs/heads/") {
+            name.removeFirst(11)
+            return (prefix + name, name.isEmpty ? nil : name)
+        }
+        if name.hasPrefix("refs/remotes/") {
+            name.removeFirst(13)
+            let parts = name.split(separator: "/", maxSplits: 1)
+            guard parts.count == 2, parts[1] != "HEAD" else { return (prefix + name, nil) }
+            return (prefix + name, String(parts[1]))
+        }
+        if name.hasPrefix("refs/") { name.removeFirst(5) }
+        return (prefix + name, nil)
+    }
+
+    /// 積む元にならないブランチ（ふつうの土台）
+    public static let baseBranches: Set<String> = ["main", "master"]
+
+    /// 積んだブランチ（stack）を git だけで決める（PR は見ない。ユーザーさんが選んだ形）。
+    /// main・master 以外のほかのブランチの先のコミットが、親をたどって届くところにあれば、そのブランチは積んである。
+    /// ただし main・master から届くコミット（もう土台に入ったもの）の上は積んだとみなさない。
+    /// 同じ名前のローカルとリモート（feat と origin/feat）は同じブランチとみなす。読んだコミット（新しい 300 件）の中だけで決める
+    public static func stacked(_ commits: [Commit]) -> [String: Set<String>] {
+        var tips: [(id: String, branch: String)] = []
+        for commit in commits {
+            for branch in Set(commit.branches.compactMap { $0 }) { tips.append((commit.id, branch)) }
+        }
+        var reach: [String: Set<String>] = [:]
+        func reachable(_ id: String) -> Set<String> {
+            if let known = reach[id] { return known }
+            let found = ancestors(of: id, in: commits)
+            reach[id] = found
+            return found
+        }
+        let base = tips.filter { baseBranches.contains($0.branch) }.reduce(into: Set<String>()) { $0.formUnion(reachable($1.id)) }
+        let under = tips.filter { !baseBranches.contains($0.branch) && !base.contains($0.id) }
+        var result: [String: Set<String>] = [:]
+        for tip in tips where !baseBranches.contains(tip.branch) {
+            let below = reachable(tip.id)
+            if under.contains(where: { $0.branch != tip.branch && $0.id != tip.id && below.contains($0.id) }) {
+                result[tip.id, default: []].insert(tip.branch)
+            }
+        }
+        return result
     }
 
     /// 線の置き方を決める（新しい順・親より子が先の並びで渡す）。

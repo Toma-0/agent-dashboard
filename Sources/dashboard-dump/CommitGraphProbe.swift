@@ -44,6 +44,26 @@ func commitGraphProbe() {
     check(G.ancestors(of: three, in: parsed) == [three, one], "HEAD から届くコミット")
     check(G.ancestors(of: m, in: parsed) == [m, three, two, one], "マージからは両方の親をたどる（ほかのブランチの先は入らない）")
 
+    print("== ブランチの印（--decorate=full）と stack")
+    check(G.decoration("HEAD -> refs/heads/main") == ("HEAD -> main", "main") && G.decoration("refs/heads/a/b") == ("a/b", "a/b"),
+          "ローカルのブランチ（名前に / があってもそのまま）")
+    check(G.decoration("refs/remotes/origin/feat/x") == ("origin/feat/x", "feat/x") && G.decoration("refs/remotes/origin/HEAD") == ("origin/HEAD", nil),
+          "リモートのブランチはリモートの名前を外す・origin/HEAD はブランチにしない")
+    check(G.decoration("tag: refs/tags/v1") == ("tag: v1", nil) && G.decoration("HEAD") == ("HEAD", nil) && G.decoration("feat") == ("feat", nil),
+          "タグ・切り離した HEAD・短い形はブランチにしない")
+    func c(_ id: String, _ parents: [String], _ branches: [String]) -> G.Commit {
+        G.Commit(id: id, parents: parents, date: "", author: "", refs: branches, branches: branches, subject: "")
+    }
+    let (s1, s2, s3, s4, s5) = (id("1"), id("2"), id("3"), id("4"), id("5"))
+    // main(s1) ← a(s2) ← b(s3)。c(s5) は main の上に直接
+    let stackLog = [c(s3, [s2], ["b"]), c(s5, [s1], ["c"]), c(s2, [s1], ["a"]), c(s1, [], ["main"])]
+    check(G.stacked(stackLog) == [s3: ["b"]], "main 以外のブランチ（a）の上に積んだ b だけ stack（\(G.stacked(stackLog))）")
+    check(G.stacked([c(s3, [s2], ["feat"]), c(s2, [s1], ["feat"]), c(s1, [], ["main"])]) == [:],
+          "同じ名前（feat と origin/feat）の先と後は積んだとみなさない")
+    check(G.stacked([c(s4, [s3], ["b"]), c(s3, [s2], ["main"]), c(s2, [s1], ["a"]), c(s1, [], [])]) == [:],
+          "main に入ったブランチ（a）の上は積んだとみなさない")
+    check(G.stacked([c(s2, [s1], ["b"]), c(s1, [], ["a"])]) == [s2: ["b"]], "main が無ければ、ほかのブランチの上は stack")
+
     // 本物の git で
     let fm = FileManager.default
     let base = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("graph-probe-\(UUID().uuidString.prefix(8))")
@@ -90,6 +110,13 @@ func commitGraphProbe() {
     check(feat.map { graph?.inHead.contains($0.id) == false } == true && mainWork.map { graph?.inHead.contains($0.id) == true } == true,
           "HEAD から届くか（feat は届かない・main work は届く）")
     check(graph?.rows.first { $0.commit.subject == "main work" }?.commit.refs.contains("HEAD -> main") == true, "HEAD のブランチの印")
+    check(graph?.stacked == [:], "積んだブランチが無ければ stack は無し")
+    git(["checkout", "-q", "-b", "on-feat", "feat"]); write("h.txt", "on\n"); git(["add", "h.txt"]); git(["commit", "-q", "-m", "on feat"])
+    git(["checkout", "-q", "main"])
+    let stackedGraph = try? G.read(folder: repo)
+    let onFeat = stackedGraph?.rows.first { $0.commit.subject == "on feat" }?.commit
+    check(onFeat.map { stackedGraph?.stacked == [$0.id: ["on-feat"]] } == true && onFeat?.refs == ["on-feat"],
+          "feat の上に積んだ on-feat だけ stack（\(stackedGraph?.stacked ?? [:])）")
 
     print("== 途中で止まっているのを読む")
     // ぶつかるチェリーピックを試しの git で起こす（アプリは git を書き換えない）

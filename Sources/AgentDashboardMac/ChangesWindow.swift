@@ -242,7 +242,8 @@ struct ChangesView: View {
                 // 行の高さは決まった値（線を行の上の端から下の端までつなぐため）
                 LazyVStack(alignment: .leading, spacing: 0) {
                     ForEach(graph?.rows ?? []) { row in
-                        CommitGraphRow(row: row, isHead: row.id == graph?.head, selected: row.id == selectedCommit)
+                        CommitGraphRow(row: row, isHead: row.id == graph?.head, selected: row.id == selectedCommit,
+                                       stacked: graph?.stacked[row.id] ?? [])
                             .contentShape(Rectangle())
                             .onTapGesture { selectedCommit = row.id; pane = .diff }
                             .contextMenu { actionMenu(for: row.commit) }
@@ -574,6 +575,8 @@ private struct CommitGraphRow: View {
     let row: CommitGraph.Row
     let isHead: Bool
     let selected: Bool
+    /// このコミットを指すブランチのうち、ほかのブランチの上に積んであるもの（stack の印を付ける）
+    let stacked: Set<String>
 
     static let height: CGFloat = 40
     static let laneWidth: CGFloat = 12
@@ -581,6 +584,13 @@ private struct CommitGraphRow: View {
     static let maxLanes = 12
     static let palette: [Color] = [DashboardTheme.sky, DashboardTheme.pink, DashboardTheme.mint, DashboardTheme.violet,
                                    DashboardTheme.warning, DashboardTheme.blue]
+
+    /// その印のあとに stack を出すか。同じブランチ（feat と origin/feat）は最初の印のあとだけに出す
+    private func stackMark(at index: Int) -> Bool {
+        let branches = row.commit.branches
+        guard index < branches.count, let branch = branches[index], stacked.contains(branch) else { return false }
+        return branches.firstIndex(of: branch) == index
+    }
 
     private var graphWidth: CGFloat { CGFloat(min(row.width, Self.maxLanes)) * Self.laneWidth + 6 }
 
@@ -624,13 +634,22 @@ private struct CommitGraphRow: View {
             .frame(width: graphWidth, height: Self.height)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 4) {
-                    ForEach(row.commit.refs, id: \.self) { name in
+                    ForEach(Array(row.commit.refs.enumerated()), id: \.offset) { index, name in
                         Text(verbatim: name)
                             .font(.caption2.weight(.semibold))
                             .lineLimit(1)
                             .padding(.horizontal, 4)
                             .padding(.vertical, 1)
                             .background(Capsule().fill(Self.palette[row.color % Self.palette.count].opacity(0.25)))
+                        if stackMark(at: index) {
+                            Label("stack", systemImage: "square.stack.3d.up.fill")
+                                .font(.caption2.weight(.semibold))
+                                .lineLimit(1)
+                                .padding(.horizontal, 4)
+                                .padding(.vertical, 1)
+                                .overlay(Capsule().stroke(DashboardTheme.violet, lineWidth: 1))
+                                .help("ほかのブランチの上に積んであるブランチ（main・master 以外のブランチの先から続いている）")
+                        }
                     }
                     Text(verbatim: row.commit.subject).lineLimit(1)
                 }
