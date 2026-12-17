@@ -8,6 +8,11 @@ final class DashboardQuitDelegate: NSObject, NSApplicationDelegate {
         DraftCloseGuard.hasDraft(in: sender.windows) && !DraftCloseGuard.confirmDiscard()
             ? .terminateCancel : .terminateNow
     }
+
+    /// 本当に終わるときだけ、アップデートの入れ替えを動かす（閉じるのを取りやめたときは動かさない）
+    func applicationWillTerminate(_ notification: Notification) {
+        AppUpdateModel.runPendingSwap()
+    }
 }
 
 struct DraftCloseGuard: NSViewRepresentable {

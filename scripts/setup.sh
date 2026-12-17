@@ -14,6 +14,7 @@
 #      置き先がリンクなら、リンクもリンク先も書き換えない（中身が違えば、案内だけ出す。235番 必須2）
 #   3. アプリを組み立てて（または zip から）、置き先と同じフォルダに新しい一式を用意し、quarantine（ネットから来た印）を外してから入れ替える。
 #      入れ替えに失敗しても、前の版は残す（235番 必須1）
+#   4. アプリを置けたら、このリポジトリの写しの場所を ~/.claude/agent-dashboard/kit-path に書く（アプリの「アップデート」が使う）
 # ログインの確かめはしない（SETUP-FOR-AI.md の2番で、AI が確かめる）。認証情報は読まない。
 #
 # 終了コード: 0 すべて済んだ / 1 足りないものがある（何も変えていない） / 2 引数の誤り（何も変えていない）
@@ -29,6 +30,7 @@ APP_NAME="Agent Dashboard.app"
 DEST_APP="$APPS_DIR/$APP_NAME"
 SCRIPTS_SRC="$KIT_DIR/scripts/agent-scripts"
 SCRIPTS_DEST="$HOME/.claude/agent-dashboard/scripts"
+KIT_PATH_FILE="$HOME/.claude/agent-dashboard/kit-path"   # Sources/DashboardCore/AppUpdate.swift の kitPathFile と同じ
 SCRIPTS="notify.sh set-task.sh board.sh deliver.sh plan.sh tag.sh watch-pr.sh roadmap.sh"
 
 usage() { echo "使い方: scripts/setup.sh [--app-zip <zip の場所>] [--replace-app]" >&2; }
@@ -229,6 +231,14 @@ else
   done_ "$DEST_APP を置いた（$FROM から）"
 fi
 done_ "quarantine を外した（残っていない）"
+
+# ---- 4. リポジトリの写しの場所を書く（アプリの「アップデート」が、ここで git pull と組み立てをする）
+if printf '%s\n' "$KIT_DIR" > "$KIT_PATH_FILE.tmp-$$" && mv "$KIT_PATH_FILE.tmp-$$" "$KIT_PATH_FILE"; then
+  done_ "リポジトリの写しの場所を $KIT_PATH_FILE に書いた"
+else
+  rm -f "$KIT_PATH_FILE.tmp-$$"
+  kept "リポジトリの写しの場所を書けなかった（アプリの「アップデート」で、フォルダを選んでもらう）"
+fi
 if [[ "$LINKS" -gt 0 ]]; then
   echo "リンクの台本を置かなかったので、終了コード 6 にします（ほかは済んだ）。"
   exit 6

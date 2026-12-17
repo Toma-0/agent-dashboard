@@ -110,7 +110,9 @@ ditto -c -k --keepParent "Agent Dashboard.app" AgentDashboard.zip
 
 ## 更新と再開
 
-アプリを終了し、手元の `agent-dashboard` ディレクトリで実行します。
+左下の歯車 →「アップデート」で、下の手順をアプリが行います。手元の `agent-dashboard` ディレクトリで `git pull --ff-only` と組み立てをしてから、入れ替えてよいかを聞き、アプリを閉じて入れ替え、開き直します。新しい変更があると、歯車に印が付きます。ディレクトリの場所は `scripts/setup.sh` が記録します（記録が無いときは、初回に選びます）。組み立てには Xcode のコマンドラインツール（swift）が要ります。
+
+手で行う場合は、アプリを終了し、手元の `agent-dashboard` ディレクトリで実行します。
 
 ```sh
 git pull --ff-only

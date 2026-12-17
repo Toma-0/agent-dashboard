@@ -146,6 +146,8 @@ struct DashboardView: View {
     @State private var showingAccounts = false
     /// プロジェクトの分け方に使う、計画の控え（roadmaps.json）
     @StateObject private var roadmapRecords = RoadmapRecords()
+    /// 歯車メニューの「アップデート」
+    @StateObject private var appUpdate = AppUpdateModel()
     private struct ManagementConfirmation: Identifiable {
         let action: PairManagementAction
         let pair: PairState
@@ -585,6 +587,7 @@ struct DashboardView: View {
             }.value
             if check.state != .ok && check.state != .unknown { showingOnboarding = true }
         }
+        .task { await appUpdate.onLaunch() }
         .overlay {
             if let review = directReview {
                 ZStack {
@@ -684,6 +687,7 @@ struct DashboardView: View {
                 Menu {
                     Button("準備") { showingOnboarding = true }
                     Button("アカウント…") { showingAccounts = true }
+                    Button(appUpdate.menuTitle) { appUpdate.start() }
                     Divider()
                     ForEach(Feedback.Kind.allCases, id: \.self) { kind in
                         Button(kind == .problem ? "問題報告" : "要望") {
@@ -691,7 +695,12 @@ struct DashboardView: View {
                             showingFeedback = true
                         }
                     }
-                } label: { Image(systemName: "gearshape").font(.system(size: 15)) }
+                } label: {
+                    Image(systemName: "gearshape").font(.system(size: 15))
+                        .overlay(alignment: .topTrailing) {
+                            if appUpdate.hasNews { Circle().fill(DashboardTheme.pink).frame(width: 6, height: 6).offset(x: 2, y: -2) }
+                        }
+                }
                 .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
                 .accessibilityLabel("設定")
             }

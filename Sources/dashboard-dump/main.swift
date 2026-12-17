@@ -3066,6 +3066,13 @@ if CommandLine.arguments.contains("--onboarding-probe") {
     exit(probeFailures.isEmpty ? 0 : 1)
 }
 
+// --app-update-probe: 歯車メニューの「アップデート」の確かめ・取り込み・入れ替え（AppUpdateProbe.swift）。一覧を出す前に分かれる
+if CommandLine.arguments.contains("--app-update-probe") {
+    appUpdateProbe()
+    print(probeFailures.isEmpty ? "合格" : "不合格: \(probeFailures.count) 件")
+    exit(probeFailures.isEmpty ? 0 : 1)
+}
+
 // --progress-feel-probe: 許可を押すたびに進んでいる手応えを見せる（#130）の試し（ProgressFeelProbe.swift）。一覧を出す前に分かれる
 if CommandLine.arguments.contains("--progress-feel-probe") {
     progressFeelProbe()

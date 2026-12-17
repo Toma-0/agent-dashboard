@@ -25,6 +25,7 @@ git diff --check
 .build/debug/dashboard-dump --judge-probe "$PWD/scripts/mock-claude.py" "$PWD/scripts/mock-codex.py"
 .build/debug/dashboard-dump --issues-mock-probe "$PWD/scripts/mock-gh.py"
 .build/debug/dashboard-dump --onboarding-probe
+.build/debug/dashboard-dump --app-update-probe
 .build/debug/dashboard-dump --changes-parse-probe --changes-probe
 .build/debug/dashboard-dump --commit-graph-probe
 .build/debug/dashboard-dump --progress-feel-probe
