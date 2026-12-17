@@ -349,9 +349,15 @@ struct FocusedConversation: View {
     let openFile: (PairFile) -> Void
     let reply: (PairMessage) -> Void
     @State private var atEnd = true
+    /// 並べる発言の数（新しい方から）。VStack は全部の行を作るので、長い会話でメモリを使いすぎないよう区切る
+    @State private var shownCount = FocusedConversation.pageSize
+
+    /// 一度に並べる発言の数と、「前の発言を表示」で増やす数
+    static let pageSize = 200
 
     var body: some View {
         let entries = member.map { selected in messages.indices.filter { messages[$0].involves(selected.target) } } ?? conversationOrder
+        let hidden = max(0, entries.count - shownCount)
         let participants = member.map { [$0] } ?? pair.members
         let active = participants.filter { $0.connection == .connected && $0.status == .running }
         let waiting = PendingRequest.waitingLabel(for: participants.flatMap(\.pending))
@@ -360,7 +366,15 @@ struct FocusedConversation: View {
                 // LazyVStack だと、ワークスペースや会話の切り替えで行の高さの見積もりと配置が収束せず、
                 // 画面が固まりメモリが増え続けた（v0.2.3〜v0.2.5）。見積もりを使わない VStack で全部の行を並べる
                 VStack(alignment: .leading, spacing: 28) {
-                    ForEach(entries, id: \.self) { index in
+                    if hidden > 0 {
+                        Button { shownCount += Self.pageSize } label: {
+                            Label("前の発言を表示（あと \(hidden) 件）", systemImage: "arrow.up")
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(DashboardTheme.blue)
+                        .frame(maxWidth: .infinity)
+                    }
+                    ForEach(entries.suffix(shownCount), id: \.self) { index in
                         ConversationEntry(pair: pair, message: messages[index], team: member == nil,
                                           openImage: openImage, openFile: openFile, reply: reply)
                     }

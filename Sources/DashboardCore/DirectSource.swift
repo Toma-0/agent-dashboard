@@ -1319,7 +1319,7 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
             throw (error as? ConnectionError).map(Self.hubError) ?? error
         }
         // 送れてから履歴に入れる（182番 任意2）
-        pairs[id]?.messages.append(PairMessage(source: target.agent, from: .user, to: .agent(target.agent), text: text, date: date,
+        appendMessage(id, PairMessage(source: target.agent, from: .user, to: .agent(target.agent), text: text, date: date,
                                                images: attachments.map { PairImage(path: $0, caption: nil) },
                                                toRole: role.rawValue))
     }
@@ -1539,7 +1539,7 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         }
         // 送っているあいだに開き直した・外したときは、状態と履歴を書かない
         guard pairs[id]?.members[item.to]?.generation == generation else { return }
-        pairs[id]?.messages.append(PairMessage(source: toKind, from: fromKind.map { .agent($0) } ?? .unknown,
+        appendMessage(id, PairMessage(source: toKind, from: fromKind.map { .agent($0) } ?? .unknown,
                                                to: .agent(toKind), text: text, date: date,
                                                fromRole: fromKind == nil ? nil : item.from?.rawValue, toRole: item.to.rawValue))
     }
@@ -1609,7 +1609,7 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
                         pairs[id]?.relayWarning = "ワークスペース「\(pairName)」: 受け取った成果物の知らせ（\(name)）を deliveries/ から消せませんでした（もう一度は出しません）"
                     }
                     let fileName = URL(fileURLWithPath: found.file.path).lastPathComponent
-                    pairs[id]?.messages.append(PairMessage(source: kind, from: .agent(kind), to: .user,
+                    appendMessage(id, PairMessage(source: kind, from: .agent(kind), to: .user,
                                                            text: "成果物: \(fileName)" + (found.file.note.map { "（\($0)）" } ?? ""),
                                                            date: Date(), files: [found.file], fromRole: role.rawValue))
                     addScreen(id, role, mark: kind == .claude ? "⏺" : "•", "成果物を渡した: \(fileName)")
@@ -1769,7 +1769,7 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
             pairs[id]?.relayWarning = "再開用の作業表の受け渡しを確認できませんでした。自動再送はしません。"
             return
         }
-        pairs[id]?.messages.append(PairMessage(source: member.kind, from: .unknown, to: .agent(member.kind),
+        appendMessage(id, PairMessage(source: member.kind, from: .unknown, to: .agent(member.kind),
                                               text: text, date: date, toRole: role.rawValue))
     }
 
@@ -1984,8 +1984,21 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         }
         // 送っているあいだに開き直したときは、履歴を書かない
         guard pairs[id]?.members[role]?.generation == generation else { return }
-        pairs[id]?.messages.append(PairMessage(source: toKind, from: .unknown, to: .agent(toKind), text: text, date: date,
+        appendMessage(id, PairMessage(source: toKind, from: .unknown, to: .agent(toKind), text: text, date: date,
                                                toRole: role.rawValue))
+    }
+
+    // MARK: - 会話の履歴
+
+    /// 組ごとに覚えておく発言の上限。アプリを開いているあいだ増え続けてメモリを使うので、超えた分は古いものから捨てる
+    static let messageLimit = 2000
+
+    /// 会話の履歴に足す。上限を超えたら古い発言から捨てる
+    private func appendMessage(_ id: String, _ message: PairMessage) {
+        pairs[id]?.messages.append(message)
+        if let count = pairs[id]?.messages.count, count > Self.messageLimit {
+            pairs[id]?.messages.removeFirst(count - Self.messageLimit)
+        }
     }
 
     // MARK: - 画面の末尾（284番）
@@ -2290,7 +2303,7 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
             becameIdle = member.status == .running && status == .idle
             member.status = status
         case .message(let message):
-            pairs[id]?.messages.append(PairMessage(source: kind, from: .agent(kind), to: .user, text: message.text,
+            appendMessage(id, PairMessage(source: kind, from: .agent(kind), to: .user, text: message.text,
                                                    date: message.date ?? Date(),
                                                    images: message.images.map { PairImage(path: $0.path, caption: $0.prompt) },
                                                    fromRole: role.rawValue))
