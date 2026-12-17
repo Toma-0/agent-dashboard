@@ -155,6 +155,8 @@ func appUpdateProbe() {
         check(read(result)?.trimmingCharacters(in: .whitespacesAndNewlines) == "0", "アプリが終わったあと、setup.sh の終了コードを書いた")
         check(read(record) == "\(apps.path)\n--app-zip\n\(zip.path)\n--replace-app\n",
               "setup.sh に zip と --replace-app を渡し、置き先は動いていたアプリのフォルダ")
+        waited = 0
+        while fm.fileExists(atPath: zipFolder.path) && waited < 50 { usleep(100_000); waited += 1 }   // 結果を書いたあとに消すので、消し終わるのを待つ
         check(!fm.fileExists(atPath: zipFolder.path), "入れ替えたあと、zip のフォルダを消した")
     } catch { check(false, "入れ替える係: \(error)") }
     do {
