@@ -251,6 +251,7 @@ struct NewsCard: View {
                     Text(verbatim: item.excerpt).font(.system(size: 12)).foregroundStyle(DashboardTheme.muted).lineLimit(3)
                 }
                 HStack(spacing: 18) {
+                    Spacer()
                     Button(action: like) {
                         Label("いいね", systemImage: liked ? "heart.fill" : "heart")
                             .foregroundStyle(liked ? DashboardTheme.pink : DashboardTheme.muted)
