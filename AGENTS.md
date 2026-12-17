@@ -33,6 +33,7 @@ git diff --check
 .build/debug/dashboard-dump --roadmap-probe "$PWD/scripts/agent-scripts/roadmap.sh"
 .build/debug/dashboard-dump --projects-probe
 .build/debug/dashboard-dump --news-probe "$PWD/scripts/mock-claude.py"
+.build/debug/dashboard-dump --mention-tasks-probe "$PWD/scripts/mock-claude.py"
 .build/debug/dashboard-dump --accounts-mock-probe "$PWD/scripts/mock-claude.py" "$PWD/scripts/mock-codex.py"
 ```
 
@@ -57,5 +58,6 @@ git diff --check
 10. **画面の文。** 画面に出す文は、送る本文・gh の出力・エラーの生の文を含まない、決まった文になっているか。
     - 例外: 持ち主が外へ送ることを OK する画面（計画のリマインドの下書きなど）は、OK の前に送る文をそのまま見せてよい（持ち主が 2026-12-17 に決めた）。見せる文は `Text(verbatim:)` で出す。
     - 例外: ニュースの画面（`NewsSheet`）は、記事の題・冒頭・AI の日本語の要約をそのまま見せてよい（持ち主が 2026-12-17 に決めた）。`Text(verbatim:)` で出し、リンクは https だけ開く。
+    - 例外: 自分宛てのタスクの画面（`MentionTasksSheet`）は、AI が Slack・Notion のメンションからまとめた題・中身・メンションした人の名前をそのまま見せてよい（持ち主が 2026-12-17 に決めた）。`Text(verbatim:)` で出し、リンクは https だけ開く。
 
 専用のセキュリティのレビューは、通常の `@codex review` とは別の呼び出し。見方は `SECURITY.md` に書く。

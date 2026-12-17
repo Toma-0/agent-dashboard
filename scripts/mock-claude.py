@@ -70,6 +70,32 @@ elif sc == "news":
     items.append({"id": "unknown", "summary": "知らない id", "score": 3})
     emit({"type": "result", "subtype": "success", "is_error": not ok, "result": "```json\n" + json.dumps({"items": items}, ensure_ascii=False) + "\n```"})
     sys.exit(0)
+elif sc == "mentions":
+    # 自分宛てのタスクの1回だけの呼び出し（MentionReader.live）のふり。旗がそろっていなければ is_error。
+    # 読む道具だけ許し（送る・書く道具が --allowedTools に無く、--disallowedTools にある）、--strict-mcp-config が無いこと。
+    # MOCK_MENTIONS=notion-fail なら Notion を読めなかったと答え、broken なら JSON の無い文を返す。
+    # Slack の1件と、同じ Notion のページの別々のメンション2件を返す（題は範囲の始まりの日付つき）
+    def value(flag): return args[args.index(flag) + 1] if flag in args else None
+    allowed = (value("--allowedTools") or "").split(",")
+    denied = (value("--disallowedTools") or "").split(",")
+    ok = all(any(args[i:i + len(n)] == n for i in range(len(args))) for n in
+             [["-p"], ["--output-format", "json"], ["--tools", ""], ["--permission-mode", "default"], ["--no-session-persistence"],
+              ["--disable-slash-commands"], ["--system-prompt"]])
+    ok = ok and "--strict-mcp-config" not in args and value("--max-turns") is not None
+    ok = ok and "mcp__claude_ai_Slack__slack_search_public_and_private" in allowed and "mcp__claude_ai_Notion__notion-fetch" in allowed
+    ok = ok and not any(w in t for t in allowed for w in ("send", "create", "update", "delete"))
+    ok = ok and "mcp__claude_ai_Slack__slack_send_message" in denied
+    prompt = sys.stdin.read()
+    ok = ok and prompt.startswith("見る範囲: ") and prompt.rstrip().endswith(" まで")
+    since = prompt[len("見る範囲: "):len("見る範囲: ") + 10]
+    mode = os.environ.get("MOCK_MENTIONS", "")
+    tasks = [{"source": "slack", "title": "返事 " + since, "detail": "ふり", "link": "https://example.slack.com/archives/C1/p1", "key": "1.000100", "from": "A", "at": "2026-12-17T01:00:00Z"},
+             {"source": "notion", "title": "確認1", "detail": "", "link": "https://www.notion.so/page", "key": "block-1", "from": "B", "at": "2026-12-17T02:00:00Z"},
+             {"source": "notion", "title": "確認2", "detail": "", "link": "https://www.notion.so/page", "key": "comment-2", "from": "B", "at": "2026-12-17T03:00:00Z"}]
+    answer = {"tasks": tasks, "read": {"slack": True, "notion": mode != "notion-fail"}}
+    body = "読めませんでした" if mode == "broken" else "```json\n" + json.dumps(answer, ensure_ascii=False) + "\n```"
+    emit({"type": "result", "subtype": "success", "is_error": not ok, "result": body})
+    sys.exit(0)
 elif sc == "pair":
     # 直接の組の試し（178番）: 送られるたびに答える。"ask" を含むと選択肢の質問を出し、届いた答えを発言にする。
     n = 0

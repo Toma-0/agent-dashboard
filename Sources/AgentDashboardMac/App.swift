@@ -150,6 +150,8 @@ struct DashboardView: View {
     /// AI・iOS・Kotlin・マダミスのニュース（毎朝集める）
     @State private var showingNews = false
     @StateObject private var news = NewsModel()
+    @State private var showingMentionTasks = false
+    @StateObject private var mentionTasks = MentionTasksModel()
     @State private var showingAccounts = false
     /// プロジェクトの分け方に使う、計画の控え（roadmaps.json）
     @StateObject private var roadmapRecords = RoadmapRecords()
@@ -754,7 +756,11 @@ struct DashboardView: View {
         .sheet(isPresented: $showingNews) {
             NewsSheet(news: news)
         }
+        .sheet(isPresented: $showingMentionTasks) {
+            MentionTasksSheet(tasks: mentionTasks)
+        }
         .task { await news.poll() }
+        .task { await mentionTasks.poll() }
         .task { await roadmapRecords.poll() }
         .task {
             // PJM の計画から、始められるストーリーのワークスペースを作る（新しいプロジェクトだけ。持ち主の決め: OK なしで PJM が作る）
@@ -892,6 +898,7 @@ struct DashboardView: View {
             sidebarButton("工数", "clock") { showingEffort = true }
             sidebarButton("ルール", "book.closed") { showingRules = true }
             NewsSidebarButton(news: news) { showingNews = true }
+            MentionTasksSidebarButton(tasks: mentionTasks) { showingMentionTasks = true }
             Spacer(minLength: 0)
             Divider()
             RemainingLimits(pairs: direct.pairs)
