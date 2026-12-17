@@ -104,6 +104,9 @@ public struct RoadmapStore: Sendable {
         /// PJM の計画から作ったワークスペースで、まだストーリーを頼んでいない（送れていない・入力欄にも入れていない）もの。
         /// ストーリーの番号（文字）→ ワークスペースの ID。アプリを開き直したら頼み直す。前の控えには無い
         public var pendingInstructions: [String: String]? = nil
+        /// pendingInstructions のうち、送ると決めて送り始めた（届いたか分からない）もの。ストーリーの番号（文字）→ ワークスペースの ID。
+        /// 残っていたら送り直さない（アプリが送っている途中で止まった・控えから消せなかった）。前の控えには無い
+        public var sendingInstructions: [String: String]? = nil
 
         public init() {}
 
@@ -204,6 +207,39 @@ public struct RoadmapStore: Sendable {
             guard record.approvedReminders[String(step)] != at else { return false }
             record.approvedReminders[String(step)] = at
             record.uncertainReminders = (record.uncertainReminders ?? [:]).merging([String(step): at]) { $1 }
+            return true
+        }
+    }
+
+    /// ストーリーを頼む文を送る前に、「送り始めた（届いたか分からない）」を控えに書く。
+    /// まだ頼んでいない（pendingInstructions がそのワークスペース）で、送り始めた印が無いときだけ書く。書けなければ nil（送らない）
+    public func reserveInstruction(_ key: String, step: Int, workspace: String) throws -> Record? {
+        try update(key) { record in
+            let number = String(step)
+            guard record.pendingInstructions?[number] == workspace, record.sendingInstructions?[number] == nil else { return false }
+            record.sendingInstructions = (record.sendingInstructions ?? [:]).merging([number: workspace]) { $1 }
+            return true
+        }
+    }
+
+    /// 送れていないと分かったとき（つながっていない・断られた）、送り始めた印だけ外す（まだ頼んでいないのまま。あとで送り直せる）
+    @discardableResult
+    public func releaseInstruction(_ key: String, step: Int) throws -> Record? {
+        try update(key) { record in
+            guard record.sendingInstructions?[String(step)] != nil else { return false }
+            record.sendingInstructions?[String(step)] = nil
+            return true
+        }
+    }
+
+    /// 頼み終えた（送れた・届いたか分からない・入力欄に入れた・ワークスペースが無くなった）。まだ頼んでいないと送り始めたの両方を消す
+    @discardableResult
+    public func finishInstruction(_ key: String, step: Int) throws -> Record? {
+        try update(key) { record in
+            let number = String(step)
+            guard record.pendingInstructions?[number] != nil || record.sendingInstructions?[number] != nil else { return false }
+            record.pendingInstructions?[number] = nil
+            record.sendingInstructions?[number] = nil
             return true
         }
     }

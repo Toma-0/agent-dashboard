@@ -63,6 +63,23 @@ func roadmapProbe(script: String?) {
             let marked = try store.load()[key]
             check(marked?.uncertain(step) == true && marked?.uncertain(redrafted) == false, "届いたか分からない印を読み直せる（作り直した下書きには効かない）")
         }
+        // ストーリーを頼む文: 送る前に「送り始めた」を書き、残っていたら送り直さない
+        try store.update("ask") { $0.pendingInstructions = ["1": "direct:w1", "2": "direct:w2"]; return true }
+        check(try store.reserveInstruction("ask", step: 1, workspace: "direct:w1")?.sendingInstructions?["1"] == "direct:w1",
+              "送る前に、送り始めた印を書ける")
+        check(try store.reserveInstruction("ask", step: 1, workspace: "direct:w1") == nil, "送り始めた印があれば、もう一度は書かない（送り直さない）")
+        check(try store.reserveInstruction("ask", step: 2, workspace: "direct:other") == nil, "まだ頼んでいないのワークスペースと違えば書かない")
+        check(try store.reserveInstruction("ask", step: 3, workspace: "direct:w3") == nil, "まだ頼んでいないに無いストーリーは書かない")
+        try store.releaseInstruction("ask", step: 1)
+        let released = try store.load()["ask"]
+        check(released?.sendingInstructions?["1"] == nil && released?.pendingInstructions?["1"] == "direct:w1",
+              "送れていないと分かれば、送り始めた印だけ外す（まだ頼んでいないのまま）")
+        _ = try store.reserveInstruction("ask", step: 1, workspace: "direct:w1")
+        try store.finishInstruction("ask", step: 1)
+        let finished = try store.load()["ask"]
+        check(finished?.pendingInstructions?["1"] == nil && finished?.sendingInstructions?["1"] == nil
+              && finished?.pendingInstructions?["2"] == "direct:w2", "頼み終えたら、そのストーリーの両方の印を消す（ほかは残す）")
+        check(try store.finishInstruction("ask", step: 1) == nil, "もう消えていれば書かない")
         check(try store.update("other") { _ in false } == nil && (try store.load())["other"] == nil, "change が false なら書かない")
         // 別々の手順から同時に書いても、ほかの下書きの印を消さない（読んでから置き換えるまでを鍵で1つにする）
         DispatchQueue.concurrentPerform(iterations: 20) { index in

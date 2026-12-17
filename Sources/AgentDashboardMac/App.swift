@@ -201,6 +201,8 @@ struct DashboardView: View {
     @State private var heldMarkers: Set<String> = []
     /// 今ストーリーを頼んでいる係（計画の鍵｜番号）。同じストーリーを二重に頼まない
     @State private var instructing: Set<String> = []
+    /// ストーリーを頼み終えたが、控えから消せなかったもの（計画の鍵｜番号）。次は送らずに消すだけやり直す
+    @State private var deliveredInstructions: Set<String> = []
     /// 新しいプロジェクトの作成画面のフォーム（取消しても次に開いたとき残す）
     @State private var projectKickoff = ProjectChat.Kickoff()
     /// プロジェクトなしのまとめ役のワークスペース（ProjectOverview と同じ控え）
@@ -375,20 +377,36 @@ struct DashboardView: View {
         }
     }
 
-    /// そのストーリーを頼む係を1つだけ動かす。頼めた（届いたか分からないときも）・入力欄に入れた・ワークスペースが無くなったら控えから消す
+    /// そのストーリーを頼む係を1つだけ動かす。頼めた（届いたか分からないときも）・入力欄に入れた・ワークスペースが無くなったら控えから消す。
+    /// 送る前に「送り始めた」を控えに書く。それが残っていた（前に送っている途中で止まった）ときは送り直さず、入力欄に入れる（送るかは持ち主）。
+    /// 頼み終えたのに控えから消せなかったときは、次は送らずに消すだけやり直す
     private func resumeInstruction(key: String, step: Roadmap.Step, workspace id: String, roadmap: Roadmap) {
         let mark = "\(key)|\(step.number)"
         guard !instructing.contains(mark) else { return }
         instructing.insert(mark)
+        let number = step.number
+        let delivered = deliveredInstructions.contains(mark)
+        let uncertain = roadmapRecords.records[key]?.sendingInstructions?[String(number)] != nil
         Task { @MainActor in
-            await instructWhenReady(id, text: RoadmapStore.workspaceDraft(roadmap, step))
-            _ = try? await Task.detached(priority: .utility) {
-                try RoadmapStore().update(key) { record in
-                    guard record.pendingInstructions?[String(step.number)] != nil else { return false }
-                    record.pendingInstructions?[String(step.number)] = nil
-                    return true
+            if !delivered {
+                let text = RoadmapStore.workspaceDraft(roadmap, step)
+                if uncertain {
+                    await draftWhenPossible(id, text: text)
+                } else {
+                    await instructWhenReady(id, text: text, reserve: {
+                        (try? await Task.detached(priority: .utility) {
+                            try RoadmapStore().reserveInstruction(key, step: number, workspace: id)
+                        }.value) != nil
+                    }, release: {
+                        _ = try? await Task.detached(priority: .utility) { try RoadmapStore().releaseInstruction(key, step: number) }.value
+                    })
                 }
-            }.value
+                deliveredInstructions.insert(mark)
+            }
+            do {
+                _ = try await Task.detached(priority: .utility) { try RoadmapStore().finishInstruction(key, step: number) }.value
+                deliveredInstructions.remove(mark)
+            } catch {}
             instructing.remove(mark)
             await roadmapRecords.reload()
         }
@@ -443,19 +461,28 @@ struct DashboardView: View {
         return plan
     }
 
-    /// 作ったワークスペースの a（ストーリーのワークスペースはいちばん上流の役、プロジェクトの場所は案内役）がつながったら、文を送る。1分待ってもつながらなければ入力欄に入れておく（送るのは持ち主）
+    /// 作ったワークスペースの a（ストーリーのワークスペースはいちばん上流の役、プロジェクトの場所は案内役）がつながったら、文を送る。1分待ってもつながらなければ入力欄に入れておく（送るのは持ち主）。
+    /// reserve: 送る直前に呼ぶ（「送り始めた」を控えに書く）。false なら送らずに入力欄へ。release: 送れていないと分かったときに呼ぶ
     @MainActor
-    private func instructWhenReady(_ pairId: String, text: String) async {
+    private func instructWhenReady(_ pairId: String, text: String,
+                                   reserve: (() async -> Bool)? = nil, release: (() async -> Void)? = nil) async {
         for _ in 0..<30 {
             if let pair = direct.pairs.first(where: { $0.id == pairId }),
                let member = pair.members.first(where: { $0.target.role == "a" }),
                member.connection == .connected, member.pending.isEmpty, !direct.sending {
+                if let reserve, !(await reserve()) { break }
                 // 届いたか分からないときも二度は送らない
                 if await direct.instruct(text, to: member.target) != .notSent { return }
+                await release?()
             }
             try? await Task.sleep(for: .seconds(2))
         }
-        // 送っている・書いている途中は入れられないので、入るまで待つ（ストーリーの文をなくさない）
+        await draftWhenPossible(pairId, text: text)
+    }
+
+    /// 送っている・書いている途中は入れられないので、入るまで待って入力欄に入れる（ストーリーの文をなくさない）。ワークスペースが無くなったらやめる
+    @MainActor
+    private func draftWhenPossible(_ pairId: String, text: String) async {
         while direct.pairs.contains(where: { $0.id == pairId }) {
             if direct.appendDraft(text, pairId: pairId) { return }
             try? await Task.sleep(for: .seconds(2))
