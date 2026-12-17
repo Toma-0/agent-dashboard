@@ -202,7 +202,7 @@ public struct RoadmapStore: Sendable {
     public static func workspaceDraft(_ roadmap: Roadmap, _ step: Roadmap.Step) -> String {
         var lines = ["計画「\(roadmap.title)」のストーリー #\(step.number)「\(step.title)」を進めてください。"]
         if !roadmap.source.isEmpty { lines.append("出どころ: \(roadmap.source)") }
-        if !step.text.isEmpty { lines.append("", step.text) }
+        if !step.text.isEmpty { lines.append(contentsOf: ["", step.text]) }
         return lines.joined(separator: "\n")
     }
 }
