@@ -48,6 +48,7 @@ final class DirectModel: ObservableObject {
             return (try? await context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason)) == true
         }
         factory.openPullWatchPairs = { [weak watches] in watches?.openPairIDs ?? [] }
+        factory.pullWatchRequested = { [weak watches] in watches?.receive($0) }
         let effort = EffortModel()
         self.effort = effort
         self.hub = hub ?? PairHub(sources: [DirectSource(factory: factory, effortLog: effort.log)])

@@ -169,6 +169,7 @@ struct DashboardView: View {
                 workspaceHeader
                 Divider().overlay(DashboardTheme.sky.opacity(0.35))
                 if let closeError { Text(closeError).foregroundStyle(DashboardTheme.warning).padding(8) }
+                PullWatchHandoffs(direct: direct, watches: direct.watches)
                 if let pair = direct.selectedPair {
                     directPairView(pair).id(pair.id)
                 } else {

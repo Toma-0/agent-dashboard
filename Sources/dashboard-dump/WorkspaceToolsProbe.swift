@@ -56,4 +56,48 @@ func workspaceToolsProbe(gh: String) {
         check(watch.isOpen == true, "再オープンを反映")
         check(watch.uncertain && watch.takeMessage() == nil && watch.pending.isEmpty, "送達不明の通知を再送しない")
     } catch { check(false, "端末・PR監視の確認に失敗") }
+    pullWatchRequestProbe(script: URL(fileURLWithPath: gh).deletingLastPathComponent().appendingPathComponent("agent-scripts/watch-pr.sh").path)
+}
+
+/// AI が watch-pr.sh で頼む PR の監視（渡し先の決め方・頼みの形・決まりの文）
+func pullWatchRequestProbe(script: String) {
+    print("== PR の監視の頼み（watch-pr.sh）")
+    check(PullWatchRequest.parse(Data(#"{"from":"a","number":171}"#.utf8)).map { "\($0.from)#\($0.number)" } == "a#171", "頼みの形を読む")
+    for bad in [#"{"from":"a","number":0}"#, #"{"from":"a","number":"171"}"#, #"{"from":"a","number":true}"#,
+                #"{"from":"a","number":1.5}"#, #"{"from":"","number":171}"#, #"{"number":171}"#, "not json"] {
+        check(PullWatchRequest.parse(Data(bad.utf8)) == nil, "形が違う頼みは読まない: \(bad)")
+    }
+    let candidates: [(id: String, repo: String?)] = [("fix-1", "o/app"), ("fix-2", "o/other"), ("fix-3", nil), ("fix-4", "O/App")]
+    check(PullWatchRequest.targets(repo: "o/app", candidates: candidates) == ["fix-1", "fix-4"], "同じリポジトリの修正ワークスペースだけ（大文字小文字は同じ扱い）")
+    check(PullWatchRequest.targets(repo: "o/none", candidates: candidates).isEmpty, "同じリポジトリが無ければ候補なし")
+    for kind in [AgentKind.claude, .codex] {
+        check(DirectSource.launchInstructions(environment: [:], kind: kind).contains("bash ~/.claude/agent-dashboard/scripts/watch-pr.sh <PR番号>"),
+              "\(kind) に watch-pr.sh の使い方を案内")
+    }
+    check(Onboarding.scriptNames.contains("watch-pr.sh"), "watch-pr.sh を台本として置く")
+
+    let dir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("watch-pr-probe-\(UUID().uuidString.prefix(8))")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    func run(_ args: [String], env: [String: String]) -> Int32 {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/bash")
+        process.arguments = [script] + args
+        var environment = ProcessInfo.processInfo.environment
+        environment.removeValue(forKey: "AGENT_DASHBOARD_DIR")
+        environment.merge(env) { $1 }
+        process.environment = environment
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        do { try process.run() } catch { return -1 }
+        process.waitUntilExit()
+        return process.terminationStatus
+    }
+    let inside = ["AGENT_DASHBOARD_DIR": dir.path, "AGENT_DASHBOARD_AGENT": "b"]
+    check(run(["171"], env: [:]) != 0, "ワークスペースの外では動かない")
+    check(run(["abc"], env: inside) != 0 && run(["0"], env: inside) != 0, "数字でない番号は置かない")
+    check(run(["#171"], env: inside) == 0, "#171 の形でも置く")
+    let files = (try? FileManager.default.contentsOfDirectory(at: dir.appendingPathComponent("watch-requests"), includingPropertiesForKeys: nil)) ?? []
+    check(files.count == 1 && files.allSatisfy { $0.pathExtension == "json" }, "1件1ファイルで置く（\(files.count) 件）")
+    let parsed = files.first.flatMap { FileManager.default.contents(atPath: $0.path) }.flatMap(PullWatchRequest.parse)
+    check(parsed?.from == "b" && parsed?.number == 171, "置いた頼みをアプリが読める（送り主は役の名前）")
 }

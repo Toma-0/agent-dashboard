@@ -29,6 +29,8 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         /// 使っていない組を自動で閉じるまでの長さ（子のメモリを空けるため）。nil なら閉じない
         public var idleClose: Duration? = .seconds(5 * 60)
         public var openPullWatchPairs: (@MainActor @Sendable () -> Set<String>)?
+        /// AI が watch-pr.sh で頼んだ PR の監視を受け取る（渡し先を決めるのはアプリ）。nil なら watch-requests/ を拾わない
+        public var pullWatchRequested: (@MainActor @Sendable ([PullWatchRequest]) -> Void)?
 
         /// 本物の Claude・Codex。開発用に、アプリを起動するときの環境変数 AGENT_DASHBOARD_MOCK_CLAUDE・AGENT_DASHBOARD_MOCK_CODEX に
         /// scripts/mock-*.py の場所があれば、ふりに差し替える（利用枠を使わずに画面を試すため。保存した設定からは読まない）。
@@ -52,12 +54,14 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
                                                                      "Bash(bash ~/.claude/agent-dashboard/scripts/deliver.sh:*)",
                                                                      "Bash(bash ~/.claude/agent-dashboard/scripts/plan.sh:*)",
                                                                      "Bash(bash ~/.claude/agent-dashboard/scripts/tag.sh:*)",
+                                                                     "Bash(bash ~/.claude/agent-dashboard/scripts/watch-pr.sh:*)",
                                                                      "Bash(bash \(NSHomeDirectory())/.claude/agent-dashboard/scripts/notify.sh:*)",
                                                                      "Bash(bash \(NSHomeDirectory())/.claude/agent-dashboard/scripts/set-task.sh:*)",
                                                                      "Bash(bash \(NSHomeDirectory())/.claude/agent-dashboard/scripts/board.sh:*)",
                                                                      "Bash(bash \(NSHomeDirectory())/.claude/agent-dashboard/scripts/deliver.sh:*)",
                                                                      "Bash(bash \(NSHomeDirectory())/.claude/agent-dashboard/scripts/plan.sh:*)",
                                                                      "Bash(bash \(NSHomeDirectory())/.claude/agent-dashboard/scripts/tag.sh:*)",
+                                                                     "Bash(bash \(NSHomeDirectory())/.claude/agent-dashboard/scripts/watch-pr.sh:*)",
                                                                      "--append-system-prompt",
                                                                      DirectSource.launchInstructions(environment: childEnv, kind: .claude)]
                                                                     + DirectSource.pluginArgs(environment: childEnv)
@@ -262,7 +266,7 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
     /// 起動時に渡す決まり: 送り方の決まり（partnerInstructions）に、担当の決まり（AGENT_DASHBOARD_ROLE_INSTRUCTIONS のファイル）を足す
     public static func launchInstructions(environment: [String: String], kind: AgentKind) -> String {
         var base = partnerInstructions(environment: environment, kind: kind) + "\n\n" + planInstructions(environment: environment)
-            + "\n\n" + tagInstructions(environment: environment)
+            + "\n\n" + tagInstructions(environment: environment) + "\n\n" + watchInstructions
         let questionTool = kind == .claude ? "AskUserQuestion" : "request_user_input"
         base += "\n\n利用者の判断や入力が必要なときは、通常モードでも必ず \(questionTool) を使う。決めてほしいこと、選択肢と影響を短く示し、自由入力も受け付ける。文章だけの問いかけや実行許可で代用しない。回答に依存する作業は回答まで止める。取消・中断・無回答を同意とみなさず、決定済みのことは聞き直さない。"
         guard let path = environment[roleInstructionsEnvironment], let data = FileManager.default.contents(atPath: path),
@@ -292,6 +296,14 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         - tag.sh はほかの命令をつなげずに単独で実行し、隔離のままで動かす（上の権限は求めない）。
         """
     }
+
+    /// 作った PR の監視の頼み方（watch-pr.sh）
+    public static let watchInstructions = """
+    PR の監視の頼み方:
+    - 自分が作った PR のうち、レビューの指摘を見張って直してほしいものは、`bash ~/.claude/agent-dashboard/scripts/watch-pr.sh <PR番号>` を実行する。アプリが、同じリポジトリの修正ワークスペースの監視担当に渡す。渡し先が決まらないときは、人が選ぶ。
+    - 監視が要らない PR には動かさない。同じ PR は1回だけ頼む。
+    - watch-pr.sh はほかの命令をつなげずに単独で実行し、隔離のままで動かす（上の権限は求めない）。
+    """
 
     /// 担当がある組の人にだけ渡す、成果物の渡し方（役の作り替えの段階4の2）
     public static let deliverInstructions = """
@@ -486,6 +498,7 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
                 guard let source = self else { return }
                 await source.relaySweep()
                 await source.deliverySweep()
+                await source.watchRequestSweep()
                 await source.boardSweep()
                 let watching = await source.factory.openPullWatchPairs?() ?? []
                 await source.idleSweep(watching: watching)
@@ -945,7 +958,7 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
             }
             guard now - runtime.lastBusy >= limit else { continue }
             // 取り次ぎの見回り後に届いたものや、まだ送れていない依頼を残して閉じない。
-            if let dir, ["outbox", "board", "deliveries"].contains(where: { name in
+            if let dir, ["outbox", "board", "deliveries", "watch-requests"].contains(where: { name in
                 let folder = URL(fileURLWithPath: dir).appendingPathComponent(name)
                 guard let files = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil) else {
                     return FileManager.default.fileExists(atPath: folder.path)
@@ -1601,6 +1614,57 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         } else {
             deliveryIgnored.insert(url.path)
             pairs[id]?.relayWarning = "ワークスペース「\(pairName)」: 受け取れない成果物（\(name)・\(reason)）を deliveries/failed/ に移せませんでした。出さずに残しています"
+        }
+    }
+
+    // MARK: - PR の監視の頼み（watch-pr.sh）
+
+    /// 見回り1回。開いている組ごとに watch-requests/ を古い順に読み、頼みをアプリに渡す。
+    /// だめなものは watch-requests/failed/ に移して警告する（何度も試さない）。受け取り先が無ければ拾わない
+    func watchRequestSweep() async {
+        guard let deliver = factory.pullWatchRequested else { return }
+        var found: [PullWatchRequest] = []
+        for id in order {
+            guard let runtime = pairs[id], !runtime.closed,
+                  let inbox = (try? workDir(id))?.appendingPathComponent("watch-requests"),
+                  let urls = try? FileManager.default.contentsOfDirectory(at: inbox, includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey])
+            else { continue }
+            let pairName = runtime.stored.name
+            for url in urls.sorted(by: { $0.lastPathComponent < $1.lastPathComponent })
+            where url.pathExtension == "json" && !deliveryIgnored.contains(url.path) {
+                let name = url.lastPathComponent
+                let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+                guard values?.isRegularFile == true, (values?.fileSize ?? Int.max) <= Self.relayMaxBytes,
+                      let data = try? Data(contentsOf: url), let parsed = PullWatchRequest.parse(data) else {
+                    watchRequestReject(id, url, "形が違う"); continue
+                }
+                guard let role = roleNamed(parsed.from, in: id) else {
+                    watchRequestReject(id, url, "送り主が組の役の名前でない"); continue
+                }
+                if (try? FileManager.default.removeItem(at: url)) == nil {
+                    deliveryIgnored.insert(url.path)
+                    pairs[id]?.relayWarning = "ワークスペース「\(pairName)」: PR の監視の頼み（\(name)）を watch-requests/ から消せませんでした（もう一度は渡しません）"
+                }
+                found.append(PullWatchRequest(pairID: PairOrigin.direct.prefix + id, pairName: pairName, role: role.rawValue,
+                                              number: parsed.number))
+                let mark = pairs[id]?.members[role]?.kind == .codex ? "•" : "⏺"
+                addScreen(id, role, mark: mark, "PR #\(parsed.number) の監視を頼んだ")
+            }
+        }
+        if !found.isEmpty { await deliver(found) }
+    }
+
+    /// 受け取れない監視の頼みを watch-requests/failed/ に移し、警告する。移せなければ、アプリを閉じるまで見ない
+    private func watchRequestReject(_ id: String, _ url: URL, _ reason: String) {
+        let name = url.lastPathComponent
+        let pairName = pairs[id]?.stored.name ?? ""
+        let failed = url.deletingLastPathComponent().appendingPathComponent("failed")
+        try? FileManager.default.createDirectory(at: failed, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        if (try? FileManager.default.moveItem(at: url, to: failed.appendingPathComponent(name))) != nil {
+            pairs[id]?.relayWarning = "ワークスペース「\(pairName)」: 受け取れない PR の監視の頼み（\(name)・\(reason)）を watch-requests/failed/ に移しました"
+        } else {
+            deliveryIgnored.insert(url.path)
+            pairs[id]?.relayWarning = "ワークスペース「\(pairName)」: 受け取れない PR の監視の頼み（\(name)・\(reason)）を watch-requests/failed/ に移せませんでした。渡さずに残しています"
         }
     }
 

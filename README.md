@@ -105,7 +105,7 @@ ditto -c -k --keepParent "Agent Dashboard.app" AgentDashboard.zip
 | --- | --- |
 | ソースを確認・編集する | 作成時に有効にした「コードエディタ」を右上から開きます。別ウィンドウで未コミットの変更や履歴を確認できます。編集中に外部から変更されると、上書きせずに知らせます |
 | 別の担当に引き継ぐ | 「作業表」→「ダウンロード」で、未完了の項目を先頭に全件を Markdown 形式で保存します |
-| PR の指摘を追う | 「修正」の組で「…」→「PR 監視」から登録します。5分ごとに確認し、新着を監視担当に渡します。GitHub への書き込みは人が判断します |
+| PR の指摘を追う | 「修正」の組で「…」→「PR 監視」から登録します。5分ごとに確認し、新着を監視担当に渡します。GitHub への書き込みは人が判断します。PR を作った AI が `watch-pr.sh` で頼むと、同じリポジトリの修正の組が1つならアプリが登録し、無い・2つ以上なら画面の上で渡し先を選べます |
 | 仮想端末を確認する | 「…」→「仮想端末」から Android Emulator や iOS Simulator を選び、起動や画面取得を行います |
 
 ## 更新と再開
@@ -128,7 +128,7 @@ open "/Applications/Agent Dashboard.app"
 - ワークスペースの設定と会話 ID は `~/Library/Application Support/AgentDashboard/direct-pairs.json`、作業表は同じ場所の `work-board.json` に保存します。
 - 会話の記録は各 CLI が管理します。ワークスペースを一覧から外しても、各 CLI の履歴は削除しません。
 - 連絡用のスクリプトは `~/.claude/agent-dashboard/scripts/` に置きます。既存の内容と異なる場合は、置き換え前に日時付きの控えを作ります。
-- アプリは Claude Code の起動時に、同梱の `notify.sh`、`set-task.sh`、`board.sh`、`deliver.sh`、`plan.sh`、`tag.sh` を実行許可の対象として指定します。
+- アプリは Claude Code の起動時に、同梱の `notify.sh`、`set-task.sh`、`board.sh`、`deliver.sh`、`plan.sh`、`tag.sh`、`watch-pr.sh` を実行許可の対象として指定します。
 - 担当は `notify.sh` に宛先の役（`a`〜`e`）と本文を渡します。アプリは組ごとの一時領域にある `outbox/` を約0.7秒ごとに確認し、受け取れる担当へ古い順に送ります。
 - 送信中の伝言は `outbox/sending/` に移します。届いたか分からない伝言は自動で再送せず、`outbox/failed/` に退避します。形式が不正なものや64 KiBを超えるものも退避対象です。
 - アプリから起動する Codex ではプラグインを無効にし、設定に `node_repl` があるときはそれも無効にします。通常の Codex で使えるプラグインの機能が、アプリ内では使えない場合があります。

@@ -79,3 +79,38 @@ public struct PullWatch: Codable, Identifiable, Sendable {
         return (result, state == "open")
     }
 }
+
+/// AI が watch-pr.sh で頼んだ PR の監視。渡し先（修正ワークスペース）は、アプリが決めるか人が選ぶ
+public struct PullWatchRequest: Codable, Identifiable, Sendable, Equatable {
+    public let id: UUID
+    /// 頼んだワークスペース（direct-<UUID>）と、その名前・役の名前
+    public let pairID: String
+    public let pairName: String
+    public let role: String
+    public let number: Int
+    public let date: Date
+
+    public init(pairID: String, pairName: String, role: String, number: Int, date: Date = Date()) {
+        id = UUID()
+        self.pairID = pairID
+        self.pairName = pairName
+        self.role = role
+        self.number = number
+        self.date = date
+    }
+
+    /// watch-requests/ の1件（{"from": "<役の名前>", "number": <PR番号>}）を読む。形が違えば nil
+    public static func parse(_ data: Data) -> (from: String, number: Int)? {
+        guard let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let from = dict["from"] as? String, !from.isEmpty,
+              let value = dict["number"] as? NSNumber, CFGetTypeID(value) != CFBooleanGetTypeID(),
+              let number = Int(exactly: value.doubleValue), number > 0, number < 1_000_000_000 else { return nil }
+        return (from, number)
+    }
+
+    /// 渡し先の候補。candidates は監視担当がいる修正ワークスペースと、その origin のリポジトリ（読めなければ nil）。
+    /// 同じリポジトリのものだけを、並び順のまま返す
+    public static func targets(repo: String, candidates: [(id: String, repo: String?)]) -> [String] {
+        candidates.filter { $0.repo?.lowercased() == repo.lowercased() }.map(\.id)
+    }
+}
