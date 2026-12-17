@@ -5,40 +5,66 @@ import Foundation
 /// - どの計画にも入らないワークスペースは「プロジェクトなし」
 /// - ここは様子から組み立てるだけで、ファイルは読み書きしない
 public struct WorkspaceProject: Identifiable, Equatable, Sendable {
-    /// RoadmapStore の鍵（計画を作ったワークスペースの ID｜始めた時刻）
+    /// 計画だけのプロジェクトは RoadmapStore の鍵（計画を作ったワークスペースの ID｜始めた時刻）。
+    /// 「新しいプロジェクト」で作ったもの（PdM・PJM のいるプロジェクトの場所 = hub）は、その場所の ID（計画ができても変わらない）
     public let id: String
+    /// 計画を持つ（持つことになる）ワークスペース。hub のときは hub
     public let planPairID: String
-    public let roadmap: Roadmap
+    /// 計画。hub で PJM がまだ書いていなければ nil
+    public let roadmap: Roadmap?
+    /// 一覧に出す名前（計画の名前。計画が無ければ hub の名前）
+    public let title: String
+    /// 「新しいプロジェクト」で作った（PdM・PJM はワークスペースの一覧に出さず、計画のワークスペースは PJM が作る）
+    public let isHub: Bool
     /// ストーリーの番号 → そのストーリーから作ったワークスペースの ID（一覧にあるものだけ）
     public let stepWorkspaces: [Int: String]
     /// 入るワークスペースの ID。計画を作ったワークスペースが先、あとはストーリーの番号の順。重ならない
     public let workspaceIDs: [String]
 
-    public init(id: String, planPairID: String, roadmap: Roadmap, stepWorkspaces: [Int: String], workspaceIDs: [String]) {
+    public init(id: String, planPairID: String, roadmap: Roadmap?, title: String? = nil, isHub: Bool = false,
+                stepWorkspaces: [Int: String], workspaceIDs: [String]) {
         self.id = id
         self.planPairID = planPairID
         self.roadmap = roadmap
+        self.title = title ?? roadmap?.title ?? ""
+        self.isHub = isHub
         self.stepWorkspaces = stepWorkspaces
         self.workspaceIDs = workspaceIDs
     }
+
+    public var doneCount: Int { roadmap?.doneCount ?? 0 }
+    public var stepCount: Int { roadmap?.steps.count ?? 0 }
 }
 
 public enum WorkspaceProjects {
     /// ワークスペースをプロジェクトに分ける。プロジェクトは一覧の順（計画を作ったワークスペースの並び）。
-    /// 1つのワークスペースは、先に出てきたプロジェクトにだけ入る。unassigned は「プロジェクトなし」の ID（一覧の順）
-    public static func group(_ pairs: [PairState], records: [String: RoadmapStore.Record])
+    /// 1つのワークスペースは、先に出てきたプロジェクトにだけ入る。unassigned は「プロジェクトなし」の ID（一覧の順）。
+    /// hubs は「新しいプロジェクト」で作った場所の ID。計画がまだ無くてもプロジェクトになる
+    public static func group(_ pairs: [PairState], records: [String: RoadmapStore.Record], hubs: Set<String> = [])
         -> (projects: [WorkspaceProject], unassigned: [String]) {
-        group(workspaces: pairs.map { ($0.id, $0.roadmap) }, records: records)
+        group(workspaces: pairs.map { ($0.id, $0.roadmap) }, records: records, hubs: hubs,
+              names: Dictionary(pairs.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first }))
     }
 
     /// group の中身（試しから呼べるよう、ID と計画だけを受ける）
-    public static func group(workspaces: [(id: String, roadmap: Roadmap?)], records: [String: RoadmapStore.Record])
+    public static func group(workspaces: [(id: String, roadmap: Roadmap?)], records: [String: RoadmapStore.Record],
+                             hubs: Set<String> = [], names: [String: String] = [:])
         -> (projects: [WorkspaceProject], unassigned: [String]) {
         let existing = Set(workspaces.map(\.id))
         var taken = Set<String>()
         var projects: [WorkspaceProject] = []
         for workspace in workspaces {
-            guard let roadmap = workspace.roadmap, !taken.contains(workspace.id) else { continue }
+            guard !taken.contains(workspace.id) else { continue }
+            let isHub = hubs.contains(workspace.id)
+            guard let roadmap = workspace.roadmap else {
+                if isHub {
+                    taken.insert(workspace.id)
+                    projects.append(WorkspaceProject(id: workspace.id, planPairID: workspace.id, roadmap: nil,
+                                                     title: names[workspace.id] ?? "", isHub: true,
+                                                     stepWorkspaces: [:], workspaceIDs: [workspace.id]))
+                }
+                continue
+            }
             let key = RoadmapStore.key(pairId: workspace.id, roadmap: roadmap)
             let record = records[key] ?? RoadmapStore.Record()
             var stepWorkspaces: [Int: String] = [:]
@@ -52,10 +78,20 @@ public enum WorkspaceProjects {
                 ids.append(id)
                 taken.insert(id)
             }
-            projects.append(WorkspaceProject(id: key, planPairID: workspace.id, roadmap: roadmap,
-                                             stepWorkspaces: stepWorkspaces, workspaceIDs: ids))
+            projects.append(WorkspaceProject(id: isHub ? workspace.id : key, planPairID: workspace.id, roadmap: roadmap,
+                                             isHub: isHub, stepWorkspaces: stepWorkspaces, workspaceIDs: ids))
         }
         return (projects, workspaces.map(\.id).filter { !taken.contains($0) })
+    }
+
+    /// PJM が自分で作るワークスペース（hub のプロジェクトだけ）: 前のストーリー（路線図と同じ。依存が無ければ1つ上）が済んだ・
+    /// 持ち主の担当・済んでいない・まだ作っていない（作っている途中の印も含む）ストーリー
+    public static func startable(_ roadmap: Roadmap, record: RoadmapStore.Record) -> [Roadmap.Step] {
+        let done = Set(roadmap.steps.filter(\.done).map(\.number))
+        return roadmap.steps.filter { step in
+            step.owner == nil && !step.done && record.workspace(for: step.number) == nil
+                && predecessors(of: step).allSatisfy { done.contains($0) }
+        }
     }
 
     /// 路線図で、そのストーリーが前のどれから続くか。依存が書いてあればそれ、無ければ1つ上のストーリー（計画は上から順に進むので）
@@ -99,16 +135,51 @@ public enum ProjectChat {
         return MemberRole.allCases[index].rawValue
     }
 
-    /// 新しいプロジェクトで作ったワークスペースの、PdM の役
-    public static func kickoffRole(duties: [String?]) -> String? { role("pdm", in: duties) }
+    /// プロジェクトなしのまとめ役として作るワークスペースの担当（PJM ＋ ワークスペースは2人からなので PdM。上流からの順）
+    public static let coordinatorDuties = ["pdm", "pjm"]
 
-    /// プロジェクトなしのまとめ役として作るワークスペースの担当（PJM ＋ ワークスペースは2人からなので PdM）
-    public static let coordinatorDuties = ["pjm", "pdm"]
+    /// 新しいプロジェクトの場所（hub）の担当（上流からの順）: a = 案内役（型の担当なし。持ち主と1対1で話し、PdM に渡す）、
+    /// b = PdM（案内役から受けてやりたいことをまとめる）、c = PJM（計画を書く）。持ち主が話すのは案内役だけ
+    public static let projectDuties: [String?] = [nil, "pdm", "pjm"]
+    public static let guideRole = "a"
+    public static let summarizerRole = "b"
+    public static let plannerRole = "c"
 
-    /// PdM と始めるときに入力欄へ入れる文（送るのは持ち主）
-    public static let kickoffDraft = """
-    これからやりたいことを話すので、聞いてまとめてください。まとまったら PJM に渡して、PJM に計画（ストーリーの一覧）に落としてもらってください。
+    /// PJM の計画から作るワークスペースの人: PdM・PJM が決めた型の役から、プロジェクトにいる PdM・PJM を除いた上流からの順。
+    /// 2人に足りなければ PJM だけ除く、それでも足りなければ型の役をそのまま。5人まで
+    public static func stepRoles(_ preset: RolePreset) -> [RoleDefinition] {
+        let withoutBoth = preset.roles.filter { $0.id != "pjm" && $0.id != "pdm" }
+        let withoutPJM = preset.roles.filter { $0.id != "pjm" }
+        let roles = withoutBoth.count >= 2 ? withoutBoth : withoutPJM.count >= 2 ? withoutPJM : preset.roles
+        return Array(roles.prefix(RolePresets.maxMembers))
+    }
 
-    やりたいこと:
-    """
+    /// 新しいプロジェクトの作成画面のフォーム（やりたいことだけ）。作ったら案内役に送る文にする
+    public struct Kickoff: Equatable, Sendable {
+        public var want = ""
+
+        public init(want: String = "") { self.want = want }
+
+        public var isReady: Bool { !want.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+
+        /// 案内役への最初の文。案内役は聞いて PdM に渡す。役の型は PdM・PJM が選ぶので、選べる型（ID・名前・役）と決め方も PdM へ渡してもらう
+        public func text(presets: [RolePreset]) -> String {
+            var lines = [
+                "あなたはこのプロジェクトの案内役です。持ち主と1対1で話し、やりたいことを聞いてまとめてください。",
+                "",
+                "1. まとまったら、PdM（\(ProjectChat.summarizerRole)）に `bash ~/.claude/agent-dashboard/scripts/notify.sh \(ProjectChat.summarizerRole) \"<まとめ>\"` で渡してください。PdM が要件にまとめ、PJM（\(ProjectChat.plannerRole)）が計画（roadmap.sh）を書きます。ワークスペースは PJM の計画からアプリが作ります。",
+                "2. ワークスペースの役の型は PdM と PJM が決めます。PdM に渡すとき、次の型の一覧と「PdM・PJM で相談して `bash ~/.claude/agent-dashboard/scripts/roadmap.sh <自分の役> preset \"<型のID>\"` で1つ決める」ことも一緒に伝えてください。",
+            ]
+            for preset in presets {
+                lines.append("   - \(preset.id)（\(preset.name)）: " + preset.roles.map(\.name).joined(separator: "・"))
+            }
+            lines += [
+                "3. 持ち主が話すのはあなただけです。PdM・PJM から持ち主への質問があれば、あなたが受けて持ち主に聞き、答えを返してください。",
+                "",
+                "## やりたいこと",
+                want.trimmingCharacters(in: .whitespacesAndNewlines),
+            ]
+            return lines.joined(separator: "\n")
+        }
+    }
 }

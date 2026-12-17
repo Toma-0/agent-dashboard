@@ -189,6 +189,8 @@ public struct PairState: Identifiable, Equatable, Sendable {
     public var workspaceRules: [String] = []
     /// AI が roadmap.sh で書いた計画（直接の組だけ）。無い・形が違えば nil
     public var roadmap: Roadmap? = nil
+    /// PdM・PJM が roadmap.sh preset で決めた、プロジェクトのワークスペースの役の型の ID（直接の組だけ）。無ければ nil
+    public var projectPreset: String? = nil
 }
 
 extension PairState {

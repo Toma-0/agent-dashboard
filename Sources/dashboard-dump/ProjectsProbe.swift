@@ -59,14 +59,54 @@ func projectsProbe() {
     check(empty.projects.map(\.workspaceIDs) == [["direct:q"]] && empty.projects.first?.stepWorkspaces == [:],
           "控えが無い計画は、計画を作ったワークスペースだけ")
 
+    print("== 新しいプロジェクト（PdM・PJM の場所 = hub）")
+    let hubs = WorkspaceProjects.group(workspaces: [("direct:h", nil), ("direct:z", nil), ("direct:p", planA)], records: [:],
+                                       hubs: ["direct:h", "direct:p"], names: ["direct:h": "申し込みフォーム"])
+    check(hubs.projects.map(\.id) == ["direct:h", "direct:p"] && hubs.projects.allSatisfy(\.isHub),
+          "hub は計画が無くてもプロジェクトになり、鍵は hub の ID（計画ができても変わらない）")
+    check(hubs.projects.first?.title == "申し込みフォーム" && hubs.projects.first?.roadmap == nil && hubs.projects.first?.stepCount == 0,
+          "計画の無い hub は hub の名前で出す")
+    check(hubs.projects.last?.title == "計画" && hubs.unassigned == ["direct:z"], "計画のある hub は計画の名前。hub でないものはプロジェクトなし")
+    func doneStep(_ number: Int) -> [String: Any] {
+        ["number": number, "title": "S\(number)", "text": "", "depends": [Int](), "owner": "", "done": true]
+    }
+    if let fresh = roadmap(5, [step(1), step(2), step(3, depends: [1]), step(4, owner: "デザイン")]),
+       let started = roadmap(6, [doneStep(1), step(2), step(3, depends: [1]), step(4, depends: [1], owner: "デザイン")]) {
+        var record = RoadmapStore.Record()
+        check(WorkspaceProjects.startable(fresh, record: record).map(\.number) == [1],
+              "PJM が作るのは前のストーリーが済んだものだけ（依存が無ければ1つ上を待つ。路線図と同じ）")
+        check(WorkspaceProjects.startable(started, record: record).map(\.number) == [2, 3],
+              "1が済めば、1の次（2）と1に依存する3を作る。ほかの人の担当（4）は作らない")
+        record.workspaces = ["2": "\(RoadmapStore.startingMarker):100"]
+        check(WorkspaceProjects.startable(started, record: record).map(\.number) == [3], "作っている途中の印があれば二度作らない")
+        check(RoadmapStore.isStarting(record.workspace(for: 2)) && RoadmapStore.startedAt(record.workspace(for: 2)) == Date(timeIntervalSince1970: 100)
+              && !RoadmapStore.isStarting("direct:x"), "印から書いた時刻を読める（止まって残った印を消すため）")
+    } else { check(false, "PJM が作る試しの計画を読めない") }
+
     print("== まとめ役")
     let team: [(role: String, duty: String?)] = [("a", "実装係"), ("b", "PdM"), ("c", "PJM"), ("d", nil)]
     check(ProjectChat.partnerRole(team, hasPlan: false) == "b", "計画ができるまでの話し相手は PdM")
     check(ProjectChat.partnerRole(team, hasPlan: true) == "c", "計画ができたら話し相手は PJM")
     check(ProjectChat.partnerRole([("a", nil)], hasPlan: true) == nil, "PJM がいなければ相手なし")
-    check(ProjectChat.kickoffRole(duties: ["pjm", "pdm", "dev", "review"]) == "b", "新しいプロジェクトは、並びの2人目の PdM（b）と始める")
-    check(ProjectChat.kickoffRole(duties: ["pjm", nil]) == nil, "PdM がいなければ始める相手なし")
-    check(ProjectChat.role("pjm", in: ProjectChat.coordinatorDuties) == "a", "プロジェクトなしのまとめ役は、並びの1人目の PJM（a）")
+    check(ProjectChat.guideRole == "a" && ProjectChat.projectDuties.first == .some(nil)
+          && ProjectChat.role("pdm", in: ProjectChat.projectDuties) == ProjectChat.summarizerRole
+          && ProjectChat.role("pjm", in: ProjectChat.projectDuties) == ProjectChat.plannerRole,
+          "新しいプロジェクトの場所は a = 案内役（担当なし）、b = PdM、c = PJM")
+    let kickoff = ProjectChat.Kickoff(want: " 申し込みをフォームにしたい \n")
+    let presets = RolePresets.builtIn
+    let text = kickoff.text(presets: presets)
+    check(kickoff.isReady && !ProjectChat.Kickoff(want: " \n").isReady, "やりたいことが空ならまだ作れない")
+    check(text.contains("## やりたいこと\n申し込みをフォームにしたい") && text.contains("roadmap.sh <自分の役> preset")
+          && text.contains("- development（開発）: PdM・PJM・実装係・レビュー係") && text.contains("notify.sh b"),
+          "案内役への文に、やりたいこと・PdM への渡し方・PdM・PJM が選ぶ役の型の一覧と決め方が入る")
+    check(ProjectChat.stepRoles(presets[0]).map(\.id) == ["dev", "review"],
+          "PJM の計画から作るワークスペースは、型の役からプロジェクトにいる PdM・PJM を除いた上流からの順")
+    if let mystery = presets.first(where: { $0.id == "murder-mystery" }) {
+        check(!ProjectChat.stepRoles(mystery).contains { $0.id == "pjm" || $0.id == "pdm" }
+              && ProjectChat.stepRoles(mystery).count == min(mystery.roles.filter { $0.id != "pjm" && $0.id != "pdm" }.count, RolePresets.maxMembers),
+              "ほかの型でも PdM・PJM を除く（5人まで）")
+    }
+    check(ProjectChat.role("pjm", in: ProjectChat.coordinatorDuties) == "b", "プロジェクトなしのまとめ役は、PdM の次の PJM（b）")
 
     print("== ルールのファイル")
     let base = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("projects-probe-\(UUID().uuidString.prefix(8))")

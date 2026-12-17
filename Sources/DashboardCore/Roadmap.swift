@@ -101,6 +101,9 @@ public struct RoadmapStore: Sendable {
         public var approvedReminders: [String: Double] = [:]
         /// ストーリーの番号（文字）→ OK したが、届いたか分からなかった下書きの時刻（送り直さない）。前の控えには無い
         public var uncertainReminders: [String: Double]? = nil
+        /// PJM の計画から作ったワークスペースで、まだストーリーを頼んでいない（送れていない・入力欄にも入れていない）もの。
+        /// ストーリーの番号（文字）→ ワークスペースの ID。アプリを開き直したら頼み直す。前の控えには無い
+        public var pendingInstructions: [String: String]? = nil
 
         public init() {}
 
@@ -163,6 +166,36 @@ public struct RoadmapStore: Sendable {
         encoder.outputFormatting = [.sortedKeys]
         do { try encoder.encode(records).write(to: url, options: .atomic) } catch { throw Unwritable() }
         return record
+    }
+
+    /// PJM が自分で作るワークスペースの、作っている途中の印（Record.workspaces に「starting:<書いた時刻の秒>」で入れる。二度作らない）
+    public static let startingMarker = "starting"
+
+    public static func isStarting(_ value: String?) -> Bool { value?.hasPrefix(startingMarker) == true }
+
+    /// 印を書いた時刻。読めなければ nil
+    public static func startedAt(_ value: String?) -> Date? {
+        guard let value, isStarting(value), let seconds = Double(value.dropFirst(startingMarker.count + 1)) else { return nil }
+        return Date(timeIntervalSince1970: seconds)
+    }
+
+    /// ストーリーのワークスペースを作る前に印を書く。もうワークスペース（か印）があれば書かずに nil
+    public func claim(_ key: String, step: Int, at now: Date = Date()) throws -> Record? {
+        try update(key) { record in
+            guard record.workspaces[String(step)] == nil else { return false }
+            record.workspaces[String(step)] = "\(Self.startingMarker):\(Int(now.timeIntervalSince1970))"
+            return true
+        }
+    }
+
+    /// 作れなかったとき・途中で止まった印を消す（印のままのときだけ）
+    @discardableResult
+    public func unclaim(_ key: String, step: Int) throws -> Record? {
+        try update(key) { record in
+            guard Self.isStarting(record.workspaces[String(step)]) else { return false }
+            record.workspaces[String(step)] = nil
+            return true
+        }
     }
 
     /// リマインドの下書きを送る前に、「OK した・届いたか分からない」を控えに書く。もう OK した下書きなら書かずに nil（二度送らない）

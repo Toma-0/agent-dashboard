@@ -7,14 +7,15 @@
 #       担当: 持ち主（このアプリを使っている人）なら ""。ほかの人なら、その人の名前（例: デザインの〇〇さん）
 #   roadmap.sh <役> done <番号>                                          ストーリーを済みにする
 #   roadmap.sh <役> remind <番号> "<相手>" "<チャンネル>" "<文>"           ほかの人へのリマインドの下書きを出す（送らない）
+#   roadmap.sh <役> preset "<型のID>"                                     プロジェクトのワークスペースで使う役の型を決める（例: development）
 #   roadmap.sh <役>                                                      今の計画を出す（変えない）
 #   役: claude|codex|a|b|c|d|e
-# 書く先: $AGENT_DASHBOARD_DIR/roadmap.json
+# 書く先: $AGENT_DASHBOARD_DIR/roadmap.json（役の型は $AGENT_DASHBOARD_DIR/project.json）
 # AGENT_DASHBOARD_DIR が無い（Agent Dashboard のワークスペースの外）ときは、何もせずに終わる。
 set -euo pipefail
 
 usage() {
-  echo "使い方: roadmap.sh <役> [new \"<計画の名前>\" \"<出どころ>\" | add \"<題>\" \"<中身>\" \"<依存>\" \"<担当>\" | done <番号> | remind <番号> \"<相手>\" \"<チャンネル>\" \"<文>\"]" >&2
+  echo "使い方: roadmap.sh <役> [new \"<計画の名前>\" \"<出どころ>\" | add \"<題>\" \"<中身>\" \"<依存>\" \"<担当>\" | done <番号> | remind <番号> \"<相手>\" \"<チャンネル>\" \"<文>\" | preset \"<型のID>\"]" >&2
   exit 2
 }
 
@@ -25,6 +26,7 @@ case "${2:-}" in
   add) [[ $# -eq 6 ]] || usage ;;
   done) [[ $# -eq 3 ]] || usage ;;
   remind) [[ $# -eq 6 ]] || usage ;;
+  preset) [[ $# -eq 3 ]] || usage ;;
   *) usage ;;
 esac
 [[ -n "${AGENT_DASHBOARD_DIR:-}" ]] || exit 0
@@ -85,6 +87,19 @@ def show(data):
 
 if not op:
     show(read())
+    sys.exit(0)
+
+if op == "preset":
+    # 役の型の ID（英小文字・数字・ハイフン）。どの型があるかはアプリが確かめ、無い型なら「開発」で作る
+    preset = args[1].strip()
+    if not preset or len(preset) > 60 or not all(c.islower() or c.isdigit() or c == "-" for c in preset):
+        fail("型の ID は英小文字・数字・ハイフンで（例: development）")
+    target = os.path.join(os.path.dirname(path), "project.json")
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".project-", suffix=".tmp")
+    with os.fdopen(fd, "w") as f:
+        json.dump({"preset": preset, "by": by, "updated_at": time.time()}, f, ensure_ascii=False)
+    os.replace(tmp, target)
+    print(f"役の型: {preset}")
     sys.exit(0)
 
 lock = open(path + ".lock", "a")

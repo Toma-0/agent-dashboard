@@ -576,12 +576,15 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
             return memberState
         }
         let roadmap = Roadmap.parse((try? workDir(id)).flatMap { Collector.readJSON($0.appendingPathComponent("roadmap.json")) })
-        return PairState(id: pairId, name: runtime.stored.name, origin: .direct, folder: runtime.stored.folder,
+        let projectPreset = (try? workDir(id)).flatMap { Collector.readJSON($0.appendingPathComponent("project.json")) }?["preset"] as? String
+        var state = PairState(id: pairId, name: runtime.stored.name, origin: .direct, folder: runtime.stored.folder,
                          baseCommit: runtime.stored.baseCommit, preset: runtime.stored.preset,
                          monitorRole: runtime.stored.resolvedMembers.first { $0.duty == "monitor" }?.role,
                          useEditor: runtime.stored.useEditor == true,
                          recentFiles: runtime.recentFiles, members: members, capabilities: .manage,
                          workspaceRules: runtime.workspaceRules.sorted(), roadmap: roadmap)
+        state.projectPreset = projectPreset
+        return state
     }
 
     /// つなぎの要求を PendingRequest に移しかえる。質問の ID は並び順の番号

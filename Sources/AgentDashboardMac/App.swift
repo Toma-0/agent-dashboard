@@ -189,6 +189,18 @@ struct DashboardView: View {
     @State private var teamConversation = true
     /// まとめ役のカードから開いたとき、選び直しのあとも担当の会話のままにする
     @State private var keepMemberFor: String?
+    /// 「新しいプロジェクト」で作ったプロジェクトの場所（PdM・PJM のいるワークスペース）の ID。1行に1つ
+    @AppStorage("projectHubs") private var projectHubsText = ""
+    /// PJM の計画から作ろうとして作れなかったストーリー（計画の鍵｜番号）。アプリを開き直すまで作り直さない
+    @State private var autoStartFailed: Set<String> = []
+    /// 今このアプリが作っているストーリー（計画の鍵｜番号）。残った印を消すときに外す
+    @State private var startingSteps: Set<String> = []
+    /// 作れたが控えに書けなかったストーリー。印を消さない（二度作らない）
+    @State private var heldMarkers: Set<String> = []
+    /// 今ストーリーを頼んでいる係（計画の鍵｜番号）。同じストーリーを二重に頼まない
+    @State private var instructing: Set<String> = []
+    /// 新しいプロジェクトの作成画面のフォーム（取消しても次に開いたとき残す）
+    @State private var projectKickoff = ProjectChat.Kickoff()
     /// プロジェクトなしのまとめ役のワークスペース（ProjectOverview と同じ控え）
     @AppStorage("unassignedCoordinatorWorkspace") private var unassignedCoordinator = ""
 
@@ -244,7 +256,7 @@ struct DashboardView: View {
     // MARK: - プロジェクト（計画1つ）→ ワークスペース → AI
 
     private var grouping: (projects: [WorkspaceProject], unassigned: [String]) {
-        WorkspaceProjects.group(direct.pairs, records: roadmapRecords.records)
+        WorkspaceProjects.group(direct.pairs, records: roadmapRecords.records, hubs: projectHubs)
     }
 
     /// 選んでいるワークスペースが入るまとまり
@@ -274,6 +286,8 @@ struct DashboardView: View {
         return grouping.projects.first { $0.id == id }
     }
 
+    private var projectHubs: Set<String> { Set(projectHubsText.split(separator: "\n").map(String.init)) }
+
     private var currentWorkspaceIDs: [String] {
         currentProject?.workspaceIDs ?? grouping.unassigned
     }
@@ -296,6 +310,156 @@ struct DashboardView: View {
         focusRequest += 1
     }
 
+    /// 新しいプロジェクトの計画で、始められるストーリーのワークスペースを作り、実装係に頼む。
+    /// 作る前に計画の控えへ印を書くので、同じストーリーを二度作らない
+    @MainActor
+    private func autoStartSteps() async {
+        guard !direct.composing, !direct.sending else { return }
+        await reconcileStartingMarkers()
+        resumePendingInstructions()
+        for project in grouping.projects where project.isHub {
+            guard let roadmap = project.roadmap else { continue }
+            let key = RoadmapStore.key(pairId: project.planPairID, roadmap: roadmap)
+            for step in WorkspaceProjects.startable(roadmap, record: roadmapRecords.records[key] ?? RoadmapStore.Record())
+            where !autoStartFailed.contains("\(key)|\(step.number)") {
+                guard !direct.composing, !direct.sending, currentFolder(hub: project.planPairID, key: key) != nil else { return }
+                let claimed = try? await Task.detached(priority: .utility) { try RoadmapStore().claim(key, step: step.number) }.value
+                guard claimed != nil else { await roadmapRecords.reload(); continue }
+                startingSteps.insert("\(key)|\(step.number)")
+                defer { startingSteps.remove("\(key)|\(step.number)") }
+                // 待っている間に、プロジェクトが外された・PJM が計画を書き直したら作らない
+                guard let folder = currentFolder(hub: project.planPairID, key: key), !direct.composing, !direct.sending else {
+                    _ = try? await Task.detached(priority: .utility) { try RoadmapStore().unclaim(key, step: step.number) }.value
+                    await roadmapRecords.reload()
+                    return
+                }
+                do {
+                    let plan = await stepPlan(hub: project.planPairID)
+                    let id = try await direct.create(name: step.title, folder: URL(fileURLWithPath: folder),
+                                                     plan: plan, worktree: false, select: false)
+                    // 作ったワークスペースと「まだ頼んでいない」を控えに書く。書けるまで何度か試し、書けなければ印を残したまま（二度作らない）
+                    var recorded = false
+                    for _ in 0..<5 where !recorded {
+                        recorded = (try? await Task.detached(priority: .utility) {
+                            try RoadmapStore().update(key) { record in
+                                record.workspaces[String(step.number)] = id
+                                record.pendingInstructions = (record.pendingInstructions ?? [:]).merging([String(step.number): id]) { $1 }
+                                return true
+                            }
+                        }.value) != nil
+                        if !recorded { try? await Task.sleep(for: .seconds(1)) }
+                    }
+                    if !recorded { heldMarkers.insert("\(key)|\(step.number)") }
+                    await roadmapRecords.reload()
+                    resumeInstruction(key: key, step: step, workspace: id, roadmap: roadmap)
+                } catch {
+                    autoStartFailed.insert("\(key)|\(step.number)")
+                    _ = try? await Task.detached(priority: .utility) { try RoadmapStore().unclaim(key, step: step.number) }.value
+                    await roadmapRecords.reload()
+                }
+            }
+        }
+    }
+
+    /// 控えに「まだ頼んでいない」が残っているストーリー（アプリを開き直したときなど）を頼み直す
+    private func resumePendingInstructions() {
+        for project in grouping.projects where project.isHub {
+            guard let roadmap = project.roadmap else { continue }
+            let key = RoadmapStore.key(pairId: project.planPairID, roadmap: roadmap)
+            for (number, id) in roadmapRecords.records[key]?.pendingInstructions ?? [:] {
+                guard let step = roadmap.steps.first(where: { String($0.number) == number }) else { continue }
+                resumeInstruction(key: key, step: step, workspace: id, roadmap: roadmap)
+            }
+        }
+    }
+
+    /// そのストーリーを頼む係を1つだけ動かす。頼めた（届いたか分からないときも）・入力欄に入れた・ワークスペースが無くなったら控えから消す
+    private func resumeInstruction(key: String, step: Roadmap.Step, workspace id: String, roadmap: Roadmap) {
+        let mark = "\(key)|\(step.number)"
+        guard !instructing.contains(mark) else { return }
+        instructing.insert(mark)
+        Task { @MainActor in
+            await instructWhenReady(id, text: RoadmapStore.workspaceDraft(roadmap, step))
+            _ = try? await Task.detached(priority: .utility) {
+                try RoadmapStore().update(key) { record in
+                    guard record.pendingInstructions?[String(step.number)] != nil else { return false }
+                    record.pendingInstructions?[String(step.number)] = nil
+                    return true
+                }
+            }.value
+            instructing.remove(mark)
+            await roadmapRecords.reload()
+        }
+    }
+
+    /// まだ hub で、計画がその鍵のままなら hub のフォルダ
+    private func currentFolder(hub: String, key: String) -> String? {
+        guard projectHubs.contains(hub), let pair = direct.pairs.first(where: { $0.id == hub }), let roadmap = pair.roadmap,
+              RoadmapStore.key(pairId: hub, roadmap: roadmap) == key else { return nil }
+        return pair.folder
+    }
+
+    /// アプリが途中で止まって残った「作っている途中」の印（このアプリで作っていない・10分より前）を消す
+    @MainActor
+    private func reconcileStartingMarkers() async {
+        let now = Date()
+        for (key, record) in roadmapRecords.records {
+            for (step, value) in record.workspaces where RoadmapStore.isStarting(value) && !startingSteps.contains("\(key)|\(step)")
+                && !heldMarkers.contains("\(key)|\(step)") {
+                guard let number = Int(step), now.timeIntervalSince(RoadmapStore.startedAt(value) ?? .distantPast) > 600 else { continue }
+                _ = try? await Task.detached(priority: .utility) { try RoadmapStore().unclaim(key, step: number) }.value
+            }
+        }
+    }
+
+    /// PJM が作るストーリーのワークスペースの人（PdM・PJM が決めた型の、プロジェクトにいる PdM・PJM を除いた役。a がいちばん上流の役）。
+    /// 型の勧める種類がこの Mac に無ければ、ある種類にする。任せられない種類がいれば、決まりは「聞く」
+    @MainActor
+    private func stepPlan(hub: String) async -> PairPlan {
+        // プロジェクト（hub）で持ち主が選んだ決まり（任せる・聞く）をそのまま使う。分からなければ「聞く」
+        let hubAccess = direct.pairs.first { $0.id == hub }?.members.compactMap(\.defaultAccess).first ?? .ask
+        let (installed, delegation) = await Task.detached(priority: .utility) { () -> (Set<AgentKind>, Set<AgentKind>) in
+            let kinds = Onboarding.installedKinds()
+            let supports = DirectSource.Factory.live.supportsDelegation
+            return (kinds, kinds.filter { supports($0) })
+        }.value
+        // PdM・PJM が決めた役の型（無い・読めない型なら「開発」）から、プロジェクトにいる PdM・PJM を除いた役を上流から
+        let chosen = direct.pairs.first { $0.id == hub }?.projectPreset
+        let presets = await Task.detached(priority: .utility) { RolePresets.load().presets }.value
+        let preset = presets.first { $0.id == chosen } ?? presets.first { $0.id == "development" }
+            ?? RolePresets.builtIn[0]
+        var plan = PairPlan()
+        plan.preset = preset.id
+        plan.members = ProjectChat.stepRoles(preset).map { role in
+            let recommended = role.recommendedKind
+            let kind = installed.contains(recommended) ? recommended
+                : [AgentKind.claude, .codex].first { installed.contains($0) && role.allows($0) } ?? recommended
+            return PairPlan.Member(kind: kind, duty: role.id)
+        }
+        plan.defaultAccess = hubAccess
+        if hubAccess == .delegated && !plan.members.allSatisfy({ delegation.contains($0.kind) }) { plan.defaultAccess = .ask }
+        return plan
+    }
+
+    /// 作ったワークスペースの a（ストーリーのワークスペースはいちばん上流の役、プロジェクトの場所は案内役）がつながったら、文を送る。1分待ってもつながらなければ入力欄に入れておく（送るのは持ち主）
+    @MainActor
+    private func instructWhenReady(_ pairId: String, text: String) async {
+        for _ in 0..<30 {
+            if let pair = direct.pairs.first(where: { $0.id == pairId }),
+               let member = pair.members.first(where: { $0.target.role == "a" }),
+               member.connection == .connected, member.pending.isEmpty, !direct.sending {
+                // 届いたか分からないときも二度は送らない
+                if await direct.instruct(text, to: member.target) != .notSent { return }
+            }
+            try? await Task.sleep(for: .seconds(2))
+        }
+        // 送っている・書いている途中は入れられないので、入るまで待つ（ストーリーの文をなくさない）
+        while direct.pairs.contains(where: { $0.id == pairId }) {
+            if direct.appendDraft(text, pairId: pairId) { return }
+            try? await Task.sleep(for: .seconds(2))
+        }
+    }
+
     /// 判断のカードから: そのワークスペースの、その人の質問を開く（判断待ちの一覧と同じ）
     private func answer(_ pair: PairState, _ request: PendingRequest) {
         showingOverview = false
@@ -311,7 +475,8 @@ struct DashboardView: View {
 
     /// 右の列: 見ているまとまりのワークスペースを「対応待ち・作業中・待機」に分ける。選んでいるワークスペースは AI メンバーまで出す
     private var workspaceColumn: some View {
-        let pairs = currentWorkspaceIDs.compactMap { id in direct.pairs.first { $0.id == id } }
+        // プロジェクトの PdM・PJM の場所（hub）はワークスペースの一覧に出さない（まとめ役のカードから話す）
+        let pairs = currentWorkspaceIDs.filter { !projectHubs.contains($0) }.compactMap { id in direct.pairs.first { $0.id == id } }
         let waiting = pairs.filter { $0.members.contains { !$0.pending.isEmpty } }
         let running = pairs.filter { pair in !waiting.contains { $0.id == pair.id }
             && pair.members.contains { $0.connection == .connected && $0.status == .running } }
@@ -383,7 +548,7 @@ struct DashboardView: View {
             if let pair = direct.selectedPair {
                 if let project = currentProject {
                     Button { showingOverview = true } label: {
-                        Label(project.roadmap.title, systemImage: "chevron.left").lineLimit(1)
+                        Label(project.title, systemImage: "chevron.left").lineLimit(1)
                     }
                     .help("プロジェクトの路線図と判断に戻る")
                     .frame(maxWidth: 180)
@@ -512,14 +677,19 @@ struct DashboardView: View {
                     selectDirect(direct.selectedPairID)
                 }
             case .createProject:
-                PairNameSheet(startsProject: true) { name, folder, plan, worktree in
+                PairNameSheet(startsProject: true, kickoff: $projectKickoff) { name, folder, plan, worktree in
                     guard let folder else { throw PairHubError.failed("フォルダを選んでください") }
                     let id = try await direct.create(name: name, folder: folder, plan: plan, worktree: worktree)
-                    if plan.preset != nil, let role = ProjectChat.kickoffRole(duties: plan.members.map(\.duty)) {
-                        openMember(id, role: role, draft: ProjectChat.kickoffDraft, justCreated: true)
-                    } else {
-                        openWorkspace(id)
-                    }
+                    // PJM がいるときだけプロジェクトの場所にする（いなければふつうのワークスペースとして一覧に出す）
+                    let duties = plan.preset == nil ? [] : plan.members.map(\.duty)
+                    guard ProjectChat.role("pjm", in: duties) != nil else { openWorkspace(id); return }
+                    projectHubsText = (projectHubs.union([id])).sorted().joined(separator: "\n")
+                    // 案内役（a）との1対1を開き、やりたいことを案内役に送る（書いたのは持ち主。つながるまで待ち、だめなら入力欄に）
+                    let presets = await Task.detached(priority: .userInitiated) { RolePresets.load().presets }.value
+                    let text = projectKickoff.text(presets: presets)
+                    projectKickoff = ProjectChat.Kickoff()
+                    openMember(id, role: ProjectChat.guideRole, draft: nil, justCreated: true)
+                    Task { await instructWhenReady(id, text: text) }
                 }
             case .createCoordinator:
                 PairNameSheet(initialName: "まとめ役", startsCoordinator: true) { name, folder, plan, worktree in
@@ -586,6 +756,13 @@ struct DashboardView: View {
         }
         .task { await news.poll() }
         .task { await roadmapRecords.poll() }
+        .task {
+            // PJM の計画から、始められるストーリーのワークスペースを作る（新しいプロジェクトだけ。持ち主の決め: OK なしで PJM が作る）
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(5))
+                await autoStartSteps()
+            }
+        }
         .alert("「\(managementConfirmation?.pair.name ?? "")」\(managementConfirmation?.action == .remove ? "を一覧から外しますか？" : "をつなぎ直しますか？")",
                isPresented: Binding(get: { managementConfirmation != nil }, set: { if !$0 { managementConfirmation = nil } }),
                presenting: managementConfirmation) { confirmation in
@@ -681,8 +858,8 @@ struct DashboardView: View {
             ScrollView {
                 LazyVStack(spacing: 3) {
                     ForEach(grouping.projects) { project in
-                        projectRow(title: project.roadmap.title, count: pendingCount(in: project.workspaceIDs),
-                                   progress: (project.roadmap.doneCount, project.roadmap.steps.count),
+                        projectRow(title: project.title, count: pendingCount(in: project.workspaceIDs),
+                                   progress: (project.doneCount, project.stepCount),
                                    selected: active == .project(project.id)) {
                             chosenProject = .project(project.id)
                             showingOverview = true

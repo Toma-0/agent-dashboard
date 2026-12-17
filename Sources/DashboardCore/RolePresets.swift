@@ -118,13 +118,14 @@ public enum RolePresets {
 
     /// アプリに入っている型
     public static let builtIn: [RolePreset] = [
+        // 上流から下流の順（作るときの役 a・b… もこの順）: 何を作るか → 計画・進行 → 実装 → レビュー
         RolePreset(id: "development", name: "開発", roles: [
-            RoleDefinition(id: "pjm", name: "PJM",
-                           duty: "進行管理をする。作業を分けてメンバーに割り振り、進み具合を見て、止まっている作業を動かす。",
-                           recommended: AgentKind.codex.rawValue, effort: "medium"),
             RoleDefinition(id: "pdm", name: "PdM",
                            duty: "何を作るかを決める。要件・仕様・優先度を決め、仕様と一緒に、画像（Codex なら画像の生成）や UI（HTML のモック・SwiftUI のコード）を作る。",
                            recommended: AgentKind.codex.rawValue, effort: "high"),
+            RoleDefinition(id: "pjm", name: "PJM",
+                           duty: "進行管理をする。作業を分けてメンバーに割り振り、進み具合を見て、止まっている作業を動かす。",
+                           recommended: AgentKind.codex.rawValue, effort: "medium"),
             RoleDefinition(id: "dev", name: "実装係",
                            duty: "仕様にそって実装する。", effort: "medium"),
             RoleDefinition(id: "review", name: "レビュー係",

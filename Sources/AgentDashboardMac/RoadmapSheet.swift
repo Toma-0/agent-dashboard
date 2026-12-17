@@ -13,6 +13,8 @@ struct RoadmapSheet: View {
     @State private var records: [String: RoadmapStore.Record] = [:]
     @State private var error: String?
     @State private var creating: CreateRequest?
+    /// 新しいプロジェクトの場所（App と同じ控え）。その計画のワークスペースは PJM が作る
+    @AppStorage("projectHubs") private var projectHubsText = ""
     /// 送るよう頼んでいる途中の下書き（計画の鍵＋番号）。押してすぐ（待つ前に）入れ、同じ下書きを二つの手順で送らない
     @State private var reserving: Set<String> = []
     /// 控えを読めたか。読めるまでは、送るよう頼むボタンを押せない（OK 済みの下書きが押せるように見えないように）
@@ -155,7 +157,9 @@ struct RoadmapSheet: View {
     private func actions(pair: PairState, roadmap: Roadmap, step: Roadmap.Step, state: Roadmap.StepState,
                          record: RoadmapStore.Record) -> some View {
         if step.owner == nil {
-            if let id = record.workspace(for: step.number) {
+            if RoadmapStore.isStarting(record.workspace(for: step.number)) {
+                Text("PJM がワークスペースを作っています").font(.caption).foregroundStyle(DashboardTheme.sky)
+            } else if let id = record.workspace(for: step.number) {
                 let name = direct.pairs.first(where: { $0.id == id })?.name ?? "外したワークスペース"
                 HStack {
                     Text("ワークスペース「\(name)」で進めています")
@@ -164,6 +168,9 @@ struct RoadmapSheet: View {
                         Button("開く") { open(id); dismiss() }.buttonStyle(DashboardButtonStyle(primary: false))
                     }
                 }
+            } else if state == .ready && projectHubsText.split(separator: "\n").contains(Substring(pair.id)) {
+                // 新しいプロジェクトの計画は、PJM が作る（持ち主の決め）
+                Text("PJM がワークスペースを作ります").font(.caption).foregroundStyle(DashboardTheme.muted)
             } else if state == .ready {
                 Button("OK してワークスペースを作る") {
                     creating = CreateRequest(pairId: pair.id, roadmap: roadmap, step: step,

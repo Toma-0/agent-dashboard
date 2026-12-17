@@ -149,13 +149,14 @@ final class DirectModel: ObservableObject {
 
     /// 作る。作った組を選ぶ。plan は人数・種類・役の型・担当（PairNameSheet で選ぶ）。作った組の ID を返す
     @discardableResult
-    func create(name: String, folder: URL, plan: PairPlan, worktree: Bool) async throws -> String {
+    /// select: 作ったワークスペースを選ぶか（PJM の計画から裏で作るときは選ばない）
+    func create(name: String, folder: URL, plan: PairPlan, worktree: Bool, select: Bool = true) async throws -> String {
         let id = try await hub.createDirectPair(name: name, folder: folder, members: plan.members.map(\.kind), preset: plan.preset,
                                                 duties: plan.preset == nil ? [] : plan.members.map(\.duty),
                                                 accounts: plan.accounts, worktree: worktree, useEditor: plan.useEditor,
                                                 defaultAccess: plan.defaultAccess)
         await refresh()
-        select(id)
+        if select { self.select(id) }
         return id
     }
 

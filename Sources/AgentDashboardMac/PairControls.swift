@@ -49,14 +49,17 @@ struct PairNameSheet: View {
     private let startsProject: Bool
     /// プロジェクトなしのまとめ役（PJM と PdM の2人）として作る
     private let startsCoordinator: Bool
+    /// 新しいプロジェクトのとき、PdM に渡すフォームの中身（作ったあと入力欄に入れる）
+    private let kickoff: Binding<ProjectChat.Kickoff>?
 
     /// initialName・initialFolder は作るときのはじめの値（計画のストーリーから作るとき）
     init(pair: PairState? = nil, initialName: String = "", initialFolder: URL? = nil, startsProject: Bool = false,
-         startsCoordinator: Bool = false,
+         startsCoordinator: Bool = false, kickoff: Binding<ProjectChat.Kickoff>? = nil,
          save: @escaping (String, URL?, PairPlan, Bool) async throws -> Void) {
         self.pair = pair
         self.startsProject = startsProject
         self.startsCoordinator = startsCoordinator
+        self.kickoff = kickoff
         self.save = save
         _name = State(initialValue: pair?.name ?? initialName)
         _folder = State(initialValue: pair == nil ? initialFolder : nil)
@@ -71,10 +74,14 @@ struct PairNameSheet: View {
                     .font(.caption).foregroundStyle(DashboardTheme.muted)
             }
             if startsProject {
-                Text("作ったら PdM にやりたいことを話します。PdM がまとめ、PJM が計画に落とすとプロジェクトになります。")
+                Text("やりたいことを書くだけで始まります。話すのは案内役だけ。PdM がまとめ、PdM・PJM が役の型を決め、PJM が計画を書いてワークスペースを作ります。")
                     .font(.caption).foregroundStyle(DashboardTheme.muted)
             }
-            TextField("ワークスペースの名前", text: $name)
+            if let kickoff, pair == nil {
+                TextField("やりたいこと", text: kickoff.want, axis: .vertical).lineLimit(3...8)
+            } else {
+                TextField("ワークスペースの名前", text: $name)
+            }
             if pair == nil {
                 HStack {
                     Button("フォルダを選ぶ") {
@@ -89,16 +96,21 @@ struct PairNameSheet: View {
                     }
                     Text(folder?.path ?? "未選択").lineLimit(2).truncationMode(.middle)
                 }
-                memberPicker
-                accountPicker
+                // 新しいプロジェクトは、やりたいこととフォルダだけ（人・アカウント・エディタ・worktree は決まりのまま）。決まり（任せる・聞く）は選べる
+                if !startsProject {
+                    memberPicker
+                    accountPicker
+                }
                 accessPicker
-                Toggle("コードエディタを使用する", isOn: $plan.useEditor)
-                // リポジトリの隣に、このワークスペース用の worktree を作る（#67）
-                Toggle("worktree を作る（リポジトリの隣に、このワークスペース用のフォルダとブランチを作る）", isOn: $worktree)
-                    .disabled(isRepository != true)
-                if folder != nil && isRepository == false {
-                    Text("選んだフォルダは git のリポジトリではないので、worktree は作れません")
-                        .font(.caption).foregroundStyle(DashboardTheme.muted)
+                if !startsProject {
+                    Toggle("コードエディタを使用する", isOn: $plan.useEditor)
+                    // リポジトリの隣に、このワークスペース用の worktree を作る（#67）
+                    Toggle("worktree を作る（リポジトリの隣に、このワークスペース用のフォルダとブランチを作る）", isOn: $worktree)
+                        .disabled(isRepository != true)
+                    if folder != nil && isRepository == false {
+                        Text("選んだフォルダは git のリポジトリではないので、worktree は作れません")
+                            .font(.caption).foregroundStyle(DashboardTheme.muted)
+                    }
                 }
             }
             if let error { Text(error).foregroundStyle(DashboardTheme.pink) }
@@ -110,7 +122,7 @@ struct PairNameSheet: View {
                     Task {
                         defer { busy = false }
                         do {
-                            try await save(name.trimmingCharacters(in: .whitespacesAndNewlines), folder, plan,
+                            try await save(resolvedName, folder, plan,
                                            worktree && isRepository == true)
                             dismiss()
                         }
@@ -118,7 +130,8 @@ struct PairNameSheet: View {
                     }
                 }
                 .keyboardShortcut(.defaultAction)
-                .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || (pair == nil && folder == nil)
+                .disabled(resolvedName.isEmpty || (pair == nil && folder == nil)
+                          || (pair == nil && kickoff?.wrappedValue.isReady == false)
                           || (pair == nil && (!missingKinds.isEmpty || (plan.defaultAccess == .delegated && canDelegate != true))))
             }
         }
@@ -131,11 +144,21 @@ struct PairNameSheet: View {
             let kinds = await Task.detached(priority: .userInitiated) { Onboarding.installedKinds() }.value
             installed = kinds
             // 新しいプロジェクトは PdM と PJM のいる「開発」の型から始める（あとで変えられる）
-            if startsProject && plan.preset == nil { choosePreset("development") }
             // まとめ役は「開発」の型の PJM と PdM だけ（あとで変えられる）
-            if startsCoordinator && plan.preset == nil {
+            // 新しいプロジェクトも、プロジェクトの PdM と PJM の2人（ワークスペースは PJM が作る）
+            if (startsCoordinator || startsProject) && plan.preset == nil {
                 choosePreset("development")
-                plan.members = ProjectChat.coordinatorDuties.compactMap { duty in plan.members.first { $0.duty == duty } }
+                // 新しいプロジェクトは案内役（担当なし）・PdM・PJM、まとめ役は PdM と PJM
+                plan.members = startsProject
+                    ? ProjectChat.projectDuties.map { duty in
+                        PairPlan.Member(kind: plan.members.first { $0.duty == duty && duty != nil }?.kind
+                                        ?? (kinds.contains(.claude) ? .claude : .codex), duty: duty)
+                    }
+                    : ProjectChat.coordinatorDuties.compactMap { duty in plan.members.first { $0.duty == duty } }
+                // PJM は Claude に（Notion を読む・Slack のリマインドを送るのは Claude の道具。計画の操作のリマインドは Claude にしか頼めない）
+                if kinds.contains(.claude), let index = plan.members.firstIndex(where: { $0.duty == "pjm" }) {
+                    plan.members[index].kind = .claude
+                }
             }
             for index in plan.members.indices where !kinds.contains(plan.members[index].kind) {
                 if let other = preferredKind(allowing: { _ in true }), other != plan.members[index].kind { chooseKind(other, at: index) }
@@ -152,6 +175,15 @@ struct PairNameSheet: View {
         .sheet(isPresented: $showingAccounts) {
             AccountsSheet { Task { await reloadAccounts() } }
         }
+    }
+
+    /// 名前。新しいプロジェクトは、やりたいことの1行目（30文字まで）
+    private var resolvedName: String {
+        if let kickoff, pair == nil {
+            let first = kickoff.wrappedValue.want.split(whereSeparator: \.isNewline).first.map(String.init) ?? ""
+            return String(first.trimmingCharacters(in: .whitespacesAndNewlines).prefix(30))
+        }
+        return name.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private var canDelegate: Bool? {

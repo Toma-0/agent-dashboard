@@ -19,7 +19,7 @@ func rolePresetsProbe() {
     print("== アプリに入っている型")
     let builtIn = RolePresets.builtIn
     check(builtIn.map(\.id) == ["development", "murder-mystery", "research", "fix", "review"], "型は 開発・マダミス制作・調査・修正・レビュー の順（\(builtIn.map(\.id))）")
-    check(builtIn[0].roles.map(\.name) == ["PJM", "PdM", "実装係", "レビュー係"], "開発の役は PJM・PdM・実装係・レビュー係")
+    check(builtIn[0].roles.map(\.name) == ["PdM", "PJM", "実装係", "レビュー係"], "開発の役は上流から PdM・PJM・実装係・レビュー係")
     check(builtIn[1].roles.map(\.name) == ["PJM", "シナリオライター", "グラフィック", "ギミッカー", "デバッカー"],
           "マダミス制作の役は PJM・シナリオライター・グラフィック・ギミッカー・デバッカー")
     check(builtIn.allSatisfy(RolePresets.isValid), "アプリに入っている型は、どれも形の決まりに合う")
@@ -111,7 +111,7 @@ func rolePresetsProbe() {
         [.codex, .codex, .claude, .codex],
     ], "5つの型の担当")
     check(builtIn.map { $0.roles.map(\.effort) } == [
-        ["medium", "high", "medium", "high"],
+        ["high", "medium", "medium", "high"],
         ["medium", "medium", "medium", "high", "high"],
         ["medium", "high", "high", "medium", "high"],
         ["medium", "medium", "high", "medium"],

@@ -30,6 +30,7 @@ final class RoadmapRecords: ObservableObject {
 
 struct ProjectRouteMap: View {
     let project: WorkspaceProject
+    let roadmap: Roadmap
     let pairs: [PairState]
     let openWorkspace: (String) -> Void
 
@@ -37,13 +38,16 @@ struct ProjectRouteMap: View {
     private static let laneWidth: CGFloat = 28
     private static let laneColors = [DashboardTheme.sky, DashboardTheme.pink, DashboardTheme.violet, DashboardTheme.mint]
 
-    private var lanes: [Int: Int] { WorkspaceProjects.lanes(project.roadmap) }
+    /// タップしたストーリー（ワークスペースがまだ無いもの）。駅と、そこへ出入りする線と、行を光らせる。もう一度タップで消す
+    @State private var lit: Int?
+
+    private var lanes: [Int: Int] { WorkspaceProjects.lanes(roadmap) }
     private var mapWidth: CGFloat { CGFloat((lanes.values.max() ?? 0) + 1) * Self.laneWidth + 24 }
 
     var body: some View {
-        let roadmap = project.roadmap
         let lanes = self.lanes
         let mapWidth = self.mapWidth
+        let lit = self.lit
         ZStack(alignment: .topLeading) {
             Canvas { context, size in
                 let row = Self.rowHeight
@@ -65,6 +69,10 @@ struct ProjectRouteMap: View {
                             path.addCurve(to: to, control1: CGPoint(x: from.x, y: middle), control2: CGPoint(x: to.x, y: middle))
                         }
                         let dash: [CGFloat] = step.owner == nil ? [] : [2, 7]
+                        if lit != nil && (lit == step.number || lit == number) {
+                            context.stroke(path, with: .color(color.opacity(0.35)),
+                                           style: StrokeStyle(lineWidth: 22, lineCap: .round, dash: dash))
+                        }
                         context.stroke(path, with: .color(color.opacity(0.25)),
                                        style: StrokeStyle(lineWidth: 10, lineCap: .round, dash: dash))
                         context.stroke(path, with: .color(color), style: StrokeStyle(lineWidth: 4, lineCap: .round, dash: dash))
@@ -75,6 +83,10 @@ struct ProjectRouteMap: View {
                     let center = point(step.number)
                     let color = Self.laneColors[(lanes[step.number] ?? 0) % Self.laneColors.count]
                     let ring = Path(ellipseIn: CGRect(x: center.x - 8, y: center.y - 8, width: 16, height: 16))
+                    if lit == step.number {
+                        context.fill(Path(ellipseIn: CGRect(x: center.x - 22, y: center.y - 22, width: 44, height: 44)),
+                                     with: .color(color.opacity(0.35)))
+                    }
                     context.fill(Path(ellipseIn: CGRect(x: center.x - 13, y: center.y - 13, width: 26, height: 26)),
                                  with: .color(color.opacity(0.18)))
                     context.fill(ring, with: .color(DashboardTheme.terminal))
@@ -94,18 +106,34 @@ struct ProjectRouteMap: View {
             }
             .frame(width: mapWidth, height: CGFloat(roadmap.steps.count) * Self.rowHeight)
             .accessibilityHidden(true)
+            // 行（駅と名前）のどこをタップしても: ワークスペースがあればその会話を開く、無ければ光らせる
             VStack(alignment: .leading, spacing: 0) {
                 ForEach(roadmap.steps) { step in
-                    label(step).frame(height: Self.rowHeight)
+                    label(step)
+                        .padding(.horizontal, 6)
+                        .background(lit == step.number ? DashboardTheme.sky.opacity(0.14) : .clear, in: RoundedRectangle(cornerRadius: 8))
+                        .overlay(RoundedRectangle(cornerRadius: 8)
+                            .strokeBorder(lit == step.number ? DashboardTheme.sky.opacity(0.7) : .clear))
+                        .padding(.leading, mapWidth)
+                        .frame(height: Self.rowHeight)
+                        .contentShape(Rectangle())
+                        .onTapGesture { open(step) }
                 }
             }
-            .padding(.leading, mapWidth + 6)
         }
         .padding(.vertical, 4)
     }
 
+    private func open(_ step: Roadmap.Step) {
+        if let id = project.stepWorkspaces[step.number], pairs.contains(where: { $0.id == id }) {
+            openWorkspace(id)
+        } else {
+            lit = lit == step.number ? nil : step.number
+        }
+    }
+
     private func label(_ step: Roadmap.Step) -> some View {
-        let state = project.roadmap.state(of: step)
+        let state = roadmap.state(of: step)
         let workspace = project.stepWorkspaces[step.number].flatMap { id in pairs.first { $0.id == id } }
         return HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 3) {
@@ -126,6 +154,8 @@ struct ProjectRouteMap: View {
         }
         .accessibilityElement(children: .combine)
         .accessibilityLabel("\(step.number) \(step.title)、\(RoadmapSheet.label(state))")
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction { open(step) }
     }
 
     /// 決まった文（ワークスペースの名前と担当の名前は持ち主・AI が付けたもの）
@@ -220,10 +250,17 @@ struct ProjectOverview: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     chatCard
-                    if let project {
+                    if let project, let roadmap = project.roadmap {
                         RouteMapCard(title: "計画（上から下へ・分かれた線は同時に進む）") {
-                            ProjectRouteMap(project: project, pairs: direct.pairs, openWorkspace: openWorkspace)
+                            ProjectRouteMap(project: project, roadmap: roadmap, pairs: direct.pairs, openWorkspace: openWorkspace)
                         }
+                        if project.isHub {
+                            Text("始められるストーリーのワークスペースは、PJM の計画にそってアプリが作り、実装係に頼みます。")
+                                .font(.caption).foregroundStyle(DashboardTheme.muted)
+                        }
+                    } else if project != nil {
+                        Text("案内役が話をまとめ、PJM が計画を書くと、ここに路線図が出ます。")
+                            .font(.callout).foregroundStyle(DashboardTheme.muted)
                     }
                     if decisions.isEmpty {
                         Text(project == nil ? "このまとまりのワークスペースに、判断待ちはありません。"
@@ -247,7 +284,23 @@ struct ProjectOverview: View {
     @ViewBuilder private var chatCard: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("// まとめ役").font(.system(size: 12, weight: .bold, design: .monospaced)).foregroundStyle(DashboardTheme.sky)
-            if let project {
+            if let project, project.isHub, let pair = direct.pairs.first(where: { $0.id == project.planPairID }) {
+                // 新しいプロジェクト: 持ち主は案内役と1対1で話す。案内役が PdM に渡し、PdM・PJM が役の型を決めて計画を書く（PdM・PJM は裏で）
+                let members = Self.members(pair)
+                let presetName = pair.projectPreset.flatMap { id in RolePresets.builtIn.first { $0.id == id }?.name ?? id }
+                Text(presetName.map { "役の型: \($0)" } ?? "役の型は、PdM・PJM が決めます")
+                    .font(.system(size: 14, weight: .semibold))
+                HStack(spacing: 10) {
+                    if members.contains(where: { $0.role == ProjectChat.guideRole }) {
+                        Button("案内役と話す") { openMember(pair.id, ProjectChat.guideRole, nil) }
+                            .buttonStyle(DashboardButtonStyle(primary: true))
+                    } else {
+                        Button("プロジェクトの会話を開く") { openWorkspace(pair.id) }
+                            .buttonStyle(DashboardButtonStyle(primary: true))
+                    }
+                }
+                Text("PdM・PJM は案内役から受けて裏で動きます").font(.caption).foregroundStyle(DashboardTheme.muted)
+            } else if let project {
                 if let pair = direct.pairs.first(where: { $0.id == project.planPairID }),
                    let role = ProjectChat.partnerRole(Self.members(pair), hasPlan: true) {
                     Text("計画は PJM が持っています · \(pair.name)").font(.system(size: 14, weight: .semibold))
@@ -286,15 +339,15 @@ struct ProjectOverview: View {
             .buttonStyle(.plain).help("一覧の表示を切り替える")
             .accessibilityLabel("一覧の表示を切り替える")
             if let project {
-                Text(verbatim: project.roadmap.title).font(.system(size: 17, weight: .semibold)).lineLimit(1)
-                WorkspaceProgressBar(done: project.roadmap.doneCount, total: project.roadmap.steps.count, compact: true)
+                Text(verbatim: project.title).font(.system(size: 17, weight: .semibold)).lineLimit(1)
+                WorkspaceProgressBar(done: project.doneCount, total: project.stepCount, compact: true)
                     .frame(width: 140)
             } else {
                 Text("プロジェクトなし").font(.system(size: 17, weight: .semibold))
             }
             Spacer(minLength: 4)
             watchButton
-            if let project {
+            if let project, project.roadmap != nil {
                 Button { openRoadmap(project.planPairID) } label: {
                     Label("計画の操作", systemImage: "point.topleft.down.to.point.bottomright.curvepath")
                 }
