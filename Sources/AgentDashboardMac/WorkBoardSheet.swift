@@ -41,10 +41,13 @@ struct WorkBoardSheet: View {
                     Text("作業表は空です。").foregroundStyle(DashboardTheme.muted)
                 }
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 6) {
-                        ForEach(rows) { row in WorkBoardRowView(row: row) }
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        ForEach(rows) { row in
+                            WorkBoardRowView(row: row)
+                            if row.id != rows.last?.id { Divider().opacity(0.4) }
+                        }
                     }
-                    .padding(.vertical, 6)
+                    .padding(.vertical, 4)
                 }
                 .padding(.horizontal, 10)
                 .dashboardSurface()
@@ -182,25 +185,65 @@ struct WorkBoardRow: Identifiable, Equatable {
     }
 }
 
+/// Linear 風の1行: 状態の丸・番号・題を1行に。押すと中身・置いた人が下に開く
 struct WorkBoardRowView: View {
     let row: WorkBoardRow
+    @State private var expanded = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text(verbatim: "#\(row.number)").font(.body.monospacedDigit()).foregroundStyle(DashboardTheme.muted)
-                Text(verbatim: row.title).font(.body.weight(.semibold))
-                    .strikethrough(row.state == .done)
-                Spacer()
-                Text(verbatim: row.status).font(.caption)
-                    .foregroundStyle(row.state == .taken ? DashboardTheme.warning : DashboardTheme.muted)
+        VStack(alignment: .leading, spacing: 4) {
+            Button { withAnimation(.easeOut(duration: 0.15)) { expanded.toggle() } } label: {
+                HStack(alignment: .center, spacing: 8) {
+                    Image(systemName: "chevron.right")
+                        .font(.caption2.weight(.semibold))
+                        .rotationEffect(.degrees(expanded ? 90 : 0))
+                        .foregroundStyle(DashboardTheme.muted)
+                        .frame(width: 10)
+                    stateIcon
+                    Text(verbatim: "#\(row.number)").font(.callout.monospacedDigit()).foregroundStyle(DashboardTheme.muted)
+                    Text(verbatim: row.title).font(.callout.weight(.medium))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .strikethrough(row.state == .done)
+                    Spacer(minLength: 8)
+                    Text(verbatim: row.status).font(.caption)
+                        .lineLimit(1)
+                        .foregroundStyle(row.state == .taken ? DashboardTheme.warning : DashboardTheme.muted)
+                }
+                .contentShape(Rectangle())
             }
-            if !row.text.isEmpty {
-                Text(verbatim: row.text).font(.caption).lineLimit(3).foregroundStyle(DashboardTheme.muted)
+            .buttonStyle(.plain)
+            .accessibilityLabel("#\(row.number) \(row.title)、\(row.status)")
+            .accessibilityHint(expanded ? "中身を閉じる" : "中身を開く")
+            if expanded {
+                VStack(alignment: .leading, spacing: 4) {
+                    if !row.text.isEmpty {
+                        Text(verbatim: row.text).font(.caption).foregroundStyle(DashboardTheme.ink)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Text(verbatim: row.addedBy).font(.caption2).foregroundStyle(DashboardTheme.muted)
+                }
+                .padding(.leading, 36)
+                .padding(.bottom, 4)
             }
-            Text(verbatim: row.addedBy).font(.caption2).foregroundStyle(DashboardTheme.muted)
         }
         .opacity(row.state == .done ? 0.6 : 1)
-        .padding(.vertical, 2)
+        .padding(.vertical, 6)
+    }
+
+    /// 待ち = 空の丸、取った = 半分の丸、終わり = 塗った丸にチェック
+    @ViewBuilder private var stateIcon: some View {
+        switch row.state {
+        case .waiting:
+            Image(systemName: "circle").foregroundStyle(DashboardTheme.muted)
+                .accessibilityHidden(true)
+        case .taken:
+            Image(systemName: "circle.lefthalf.filled").foregroundStyle(DashboardTheme.warning)
+                .accessibilityHidden(true)
+        case .done:
+            Image(systemName: "checkmark.circle.fill").foregroundStyle(DashboardTheme.mint)
+                .accessibilityHidden(true)
+        }
     }
 }
