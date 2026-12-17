@@ -26,8 +26,12 @@ struct RoadmapSheet: View {
         var id: String { "\(pairId)#\(step.number)" }
     }
 
-    init(direct: DirectModel, pairID: String?) {
+    /// 「開く」: 見ている画面をそのワークスペースの会話に切り替える（同じワークスペースを選び直すときも）
+    private let open: (String) -> Void
+
+    init(direct: DirectModel, pairID: String?, open: @escaping (String) -> Void) {
         self.direct = direct
+        self.open = open
         _pairID = State(initialValue: pairID)
     }
 
@@ -157,7 +161,7 @@ struct RoadmapSheet: View {
                     Text("ワークスペース「\(name)」で進めています")
                         .font(.caption).foregroundStyle(DashboardTheme.sky)
                     if direct.pairs.contains(where: { $0.id == id }) {
-                        Button("開く") { direct.select(id); dismiss() }.buttonStyle(DashboardButtonStyle(primary: false))
+                        Button("開く") { open(id); dismiss() }.buttonStyle(DashboardButtonStyle(primary: false))
                     }
                 }
             } else if state == .ready {

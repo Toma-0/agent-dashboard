@@ -3089,6 +3089,13 @@ if let index = CommandLine.arguments.firstIndex(of: "--roadmap-probe") {
     exit(probeFailures.isEmpty ? 0 : 1)
 }
 
+// --projects-probe: プロジェクト（計画1つ）への分け方・路線図の列・ルールのファイルの試し（ProjectsProbe.swift）。一覧を出す前に分かれる
+if CommandLine.arguments.contains("--projects-probe") {
+    projectsProbe()
+    print(probeFailures.isEmpty ? "合格" : "不合格: \(probeFailures.count) 件")
+    exit(probeFailures.isEmpty ? 0 : 1)
+}
+
 // --pane-order-probe: 会話のペインの並び（PaneOrder、#117）の試し（PaneOrderProbe.swift）。一覧を出す前に分かれる
 if CommandLine.arguments.contains("--pane-order-probe") {
     paneOrderProbe()

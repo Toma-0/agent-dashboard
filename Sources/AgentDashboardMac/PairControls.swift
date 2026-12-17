@@ -317,35 +317,6 @@ struct PairNameSheet: View {
 
 enum PairManagementAction { case open, remove, rename }
 
-struct PairManagementMenu: View {
-    let pair: PairState
-    let perform: (PairManagementAction) -> Void
-    @State private var confirmation: PairManagementAction?
-
-    var body: some View {
-        if pair.capabilities.contains(.manage) {
-            Menu("ワークスペース設定") {
-                Button("名前を変更") { perform(.rename) }
-                let active = pair.members.contains { $0.connection == .connected || $0.connection == .connecting }
-                if active {
-                    Button("つなぎ直す…") { confirmation = .open }
-                } else {
-                    Button("開く") { perform(.open) }
-                }
-                Button("一覧から外す…") { confirmation = .remove }
-            }
-            .alert("「\(pair.name)」\(prompt)", isPresented: Binding(get: { confirmation != nil }, set: { if !$0 { confirmation = nil } }), presenting: confirmation) { action in
-                Button("取消", role: .cancel) {}
-                Button(action == .remove ? "一覧から外す" : "つなぎ直す", role: .destructive) { perform(action) }
-            } message: { _ in Text("ワークスペースの接続を終了します。会話の記録は残ります。") }
-        }
-    }
-
-    private var prompt: String {
-        confirmation == .remove ? "を一覧から外しますか？" : "をつなぎ直しますか？"
-    }
-}
-
 struct MemberActivity: View {
     let member: MemberState
     let reconnect: () -> Void

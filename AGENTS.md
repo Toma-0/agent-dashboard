@@ -30,6 +30,7 @@ git diff --check
 .build/debug/dashboard-dump --progress-feel-probe
 .build/debug/dashboard-dump --effort-probe "$PWD/scripts/agent-scripts/tag.sh"
 .build/debug/dashboard-dump --roadmap-probe "$PWD/scripts/agent-scripts/roadmap.sh"
+.build/debug/dashboard-dump --projects-probe
 .build/debug/dashboard-dump --accounts-mock-probe "$PWD/scripts/mock-claude.py" "$PWD/scripts/mock-codex.py"
 ```
 

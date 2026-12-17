@@ -145,7 +145,7 @@ final class DirectModel: ObservableObject {
         failed = false
     }
 
-    // MARK: - 組の管理（PairNameSheet・PairManagementMenu から呼ぶ）
+    // MARK: - 組の管理（PairNameSheet・ワークスペースの操作のメニューから呼ぶ）
 
     /// 作る。作った組を選ぶ。plan は人数・種類・役の型・担当（PairNameSheet で選ぶ）。作った組の ID を返す
     @discardableResult

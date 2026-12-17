@@ -135,6 +135,24 @@ struct DashboardView: View {
     @State private var showingEffort = false
     /// 全体の予定から AI が作った計画
     @State private var showingRoadmap = false
+    /// 計画の画面で開く計画（計画を作ったワークスペースの ID）。nil は選んでいるワークスペース
+    @State private var roadmapPairID: String?
+    /// 左の一覧で選んだプロジェクト。nil は、選んでいるワークスペースが入るもの
+    @State private var chosenProject: ProjectSelection?
+    /// プロジェクトの画面（路線図と判断）を出しているか。ワークスペースを選ぶと外す
+    @State private var showingOverview = false
+    /// 今あるルールのファイル
+    @State private var showingRules = false
+    @State private var showingAccounts = false
+    /// プロジェクトの分け方に使う、計画の控え（roadmaps.json）
+    @StateObject private var roadmapRecords = RoadmapRecords()
+    private struct ManagementConfirmation: Identifiable {
+        let action: PairManagementAction
+        let pair: PairState
+        var id: String { pair.id }
+    }
+    /// 「つなぎ直す…」「一覧から外す…」の確かめ
+    @State private var managementConfirmation: ManagementConfirmation?
     /// 持ち主の判断が要るものの一覧（直接のワークスペースをまたぐ）
     @State private var showingInbox = false
     @State private var dashboardBurstID: UUID?
@@ -160,36 +178,185 @@ struct DashboardView: View {
 
     @State private var sidebarVisible = true
     @State private var teamConversation = true
+    /// まとめ役のカードから開いたとき、選び直しのあとも担当の会話のままにする
+    @State private var keepMemberOnSelect = false
 
     private var conversationContent: some View {
         HStack(spacing: 0) {
             if sidebarVisible {
-                pairList.frame(width: 238)
+                pairList.frame(width: 230)
                 Divider().overlay(DashboardTheme.line)
             }
             VStack(spacing: 0) {
-                workspaceHeader
-                Divider().overlay(DashboardTheme.sky.opacity(0.35))
-                if let closeError { Text(closeError).foregroundStyle(DashboardTheme.warning).padding(8) }
-                PullWatchHandoffs(direct: direct, watches: direct.watches)
-                if let pair = direct.selectedPair {
-                    directPairView(pair).id(pair.id)
+                if showingOverview {
+                    ProjectOverview(direct: direct, watches: direct.watches, project: currentProject,
+                                    workspaceIDs: currentWorkspaceIDs,
+                                    toggleSidebar: { sidebarVisible.toggle() },
+                                    openWorkspace: { openWorkspace($0) },
+                                    openQuestion: { pair, request in answer(pair, request) },
+                                    openRoadmap: { id in roadmapPairID = id; showingRoadmap = true },
+                                    openWatch: { watchPair = $0 },
+                                    openMember: { id, role, draft in openMember(id, role: role, draft: draft) })
+                    if let closeError { Text(closeError).foregroundStyle(DashboardTheme.warning).padding(8) }
+                    PullWatchHandoffs(direct: direct, watches: direct.watches)
                 } else {
-                    VStack(spacing: 16) {
-                        Image(systemName: "bubble.left.and.text.bubble.right")
-                            .font(.system(size: 38, weight: .light)).foregroundStyle(DashboardTheme.blue)
-                        Text("どの作業を始めますか？").font(.system(size: 24, weight: .semibold))
-                        Text("左の一覧から選ぶか、ワークスペースを作成してください。")
-                            .font(.system(size: 15)).foregroundStyle(DashboardTheme.muted)
-                        Button { directSheet = .create } label: { Label("新しいワークスペース", systemImage: "plus") }
-                            .buttonStyle(DashboardButtonStyle(primary: true)).padding(.top, 6)
-                    }.frame(maxWidth: .infinity, maxHeight: .infinity)
+                    workspaceHeader
+                    Divider().overlay(DashboardTheme.sky.opacity(0.35))
+                    if let closeError { Text(closeError).foregroundStyle(DashboardTheme.warning).padding(8) }
+                    PullWatchHandoffs(direct: direct, watches: direct.watches)
+                    if let pair = direct.selectedPair {
+                        directPairView(pair).id(pair.id)
+                    } else {
+                        VStack(spacing: 16) {
+                            Image(systemName: "bubble.left.and.text.bubble.right")
+                                .font(.system(size: 38, weight: .light)).foregroundStyle(DashboardTheme.blue)
+                            Text("どの作業を始めますか？").font(.system(size: 24, weight: .semibold))
+                            Text("右の一覧から選ぶか、ワークスペースを作成してください。")
+                                .font(.system(size: 15)).foregroundStyle(DashboardTheme.muted)
+                            Button { directSheet = .create } label: { Label("新しいワークスペース", systemImage: "plus") }
+                                .buttonStyle(DashboardButtonStyle(primary: true)).padding(.top, 6)
+                        }.frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            if sidebarVisible {
+                Divider().overlay(DashboardTheme.line)
+                workspaceColumn.frame(width: 250)
+            }
         }
         .foregroundStyle(DashboardTheme.ink)
         .background(DashboardTheme.terminal)
+    }
+
+    // MARK: - プロジェクト（計画1つ）→ ワークスペース → AI
+
+    private var grouping: (projects: [WorkspaceProject], unassigned: [String]) {
+        WorkspaceProjects.group(direct.pairs, records: roadmapRecords.records)
+    }
+
+    /// 選んでいるワークスペースが入るまとまり
+    private func selection(containing pairID: String?, in grouping: (projects: [WorkspaceProject], unassigned: [String])) -> ProjectSelection {
+        guard let pairID, let project = grouping.projects.first(where: { $0.workspaceIDs.contains(pairID) }) else {
+            return grouping.projects.isEmpty || grouping.unassigned.contains(pairID ?? "") ? .unassigned
+                : .project(grouping.projects[0].id)
+        }
+        return .project(project.id)
+    }
+
+    /// 今見ているまとまり。選んだプロジェクトが消えていたら、選んでいるワークスペースが入るものにする
+    private var activeSelection: ProjectSelection {
+        let grouping = self.grouping
+        if let chosenProject {
+            switch chosenProject {
+            case .unassigned: return .unassigned
+            case .project(let id) where grouping.projects.contains(where: { $0.id == id }): return .project(id)
+            case .project: break
+            }
+        }
+        return selection(containing: direct.selectedPairID, in: grouping)
+    }
+
+    private var currentProject: WorkspaceProject? {
+        guard case .project(let id) = activeSelection else { return nil }
+        return grouping.projects.first { $0.id == id }
+    }
+
+    private var currentWorkspaceIDs: [String] {
+        currentProject?.workspaceIDs ?? grouping.unassigned
+    }
+
+    private func openWorkspace(_ id: String) {
+        showingOverview = false
+        selectDirect(id)
+    }
+
+    /// まとめ役のカードから: そのワークスペースの、その担当の会話を開く。draft は入力欄の終わりに足す
+    private func openMember(_ id: String, role: String, draft: String?) {
+        guard !direct.composing, !direct.sending else { return }
+        keepMemberOnSelect = direct.selectedPairID != id
+        openWorkspace(id)
+        teamConversation = false
+        direct.selectedRole = role
+        if let draft { direct.appendDraft(draft, pairId: id) }
+        focusRequest += 1
+    }
+
+    /// 判断のカードから: そのワークスペースの、その人の質問を開く（判断待ちの一覧と同じ）
+    private func answer(_ pair: PairState, _ request: PendingRequest) {
+        showingOverview = false
+        selectDirect(pair.id)
+        if let role = request.key.target.role { direct.selectedRole = role }
+        dismissedDirectQuestions.remove(request.key)
+        openDirectQuestion = request.key
+    }
+
+    private func pendingCount(in ids: [String]) -> Int {
+        direct.pairs.filter { ids.contains($0.id) }.reduce(0) { sum, pair in sum + pair.members.reduce(0) { $0 + $1.pending.count } }
+    }
+
+    /// 右の列: 見ているまとまりのワークスペースを「対応待ち・作業中・待機」に分ける。選んでいるワークスペースは AI メンバーまで出す
+    private var workspaceColumn: some View {
+        let pairs = currentWorkspaceIDs.compactMap { id in direct.pairs.first { $0.id == id } }
+        let waiting = pairs.filter { $0.members.contains { !$0.pending.isEmpty } }
+        let running = pairs.filter { pair in !waiting.contains { $0.id == pair.id }
+            && pair.members.contains { $0.connection == .connected && $0.status == .running } }
+        let rest = pairs.filter { pair in !waiting.contains { $0.id == pair.id } && !running.contains { $0.id == pair.id } }
+        return VStack(alignment: .leading, spacing: 6) {
+            Text("ワークスペース").font(.system(size: 13, weight: .semibold)).padding(.horizontal, 6)
+            if let error = direct.sourceErrors[.direct] {
+                Text(error).font(.caption).foregroundStyle(DashboardTheme.warning)
+            }
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 5) {
+                    workspaceGroup("対応待ち", waiting)
+                    workspaceGroup("作業中", running)
+                    workspaceGroup("待機", rest)
+                    if pairs.isEmpty {
+                        Text("ワークスペースはまだありません。").font(.caption).foregroundStyle(DashboardTheme.muted).padding(6)
+                    }
+                }
+            }
+        }
+        .font(.system(size: 14))
+        .buttonStyle(.plain)
+        .padding(.horizontal, 8).padding(.vertical, 12)
+        .background(DashboardTheme.canvas)
+    }
+
+    @ViewBuilder
+    private func workspaceGroup(_ title: String, _ pairs: [PairState]) -> some View {
+        if !pairs.isEmpty {
+            Text("\(title) · \(pairs.count)").font(.system(size: 12)).foregroundStyle(DashboardTheme.muted)
+                .padding(.horizontal, 6).padding(.top, 6)
+            ForEach(pairs) { pair in
+                workspaceRow(pair)
+                if pair.id == direct.selectedPairID && !showingOverview {
+                    memberLines(pair)
+                }
+            }
+        }
+    }
+
+    /// 選んでいるワークスペースの AI メンバー。押すとその人の会話へ
+    private func memberLines(_ pair: PairState) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            ForEach(orderedMembers(pair), id: \.target) { member in
+                Button { selectMember(member.target.role ?? "") } label: {
+                    HStack(spacing: 6) {
+                        Text(pair.displayName(member.target)).lineLimit(1)
+                        Spacer(minLength: 4)
+                        Text(PendingRequest.waitingLabel(for: member.pending)
+                             ?? (member.connection == .connected ? (member.status == .running ? "作業中" : "待機") : "未接続"))
+                            .foregroundStyle(member.pending.isEmpty ? DashboardTheme.muted : DashboardTheme.pink)
+                    }
+                    .font(.system(size: 12))
+                    .padding(.horizontal, 10).frame(height: 24).contentShape(Rectangle())
+                }
+                .disabled(direct.composing || direct.sending)
+            }
+        }
+        .padding(.leading, 14)
     }
 
     private var workspaceHeader: some View {
@@ -200,6 +367,13 @@ struct DashboardView: View {
             .buttonStyle(.plain).help("一覧の表示を切り替える")
             .accessibilityLabel("ワークスペース一覧の表示を切り替える")
             if let pair = direct.selectedPair {
+                if let project = currentProject {
+                    Button { showingOverview = true } label: {
+                        Label(project.roadmap.title, systemImage: "chevron.left").lineLimit(1)
+                    }
+                    .help("プロジェクトの路線図と判断に戻る")
+                    .frame(maxWidth: 180)
+                }
                 Text(pair.name).font(.system(size: 17, weight: .semibold)).lineLimit(1)
                     .help(pair.folder ?? pair.name)
                 Spacer(minLength: 4)
@@ -219,28 +393,8 @@ struct DashboardView: View {
                 DeliverablesButton(pair: pair, messages: direct.messages,
                                    open: { openedImage = ConversationImageSelection(image: $0, pairID: pair.id) },
                                    openFile: { openedFile = DeliverableFileSelection(file: $0, folder: pair.folder) })
-                PairManagementMenu(pair: pair) { action in manage(action, pair) }.id(pair.id)
                 Menu {
-                    if pair.capabilities.contains(.manage) {
-                        if pair.preset == "fix" { Button("PR 監視") { watchPair = pair } }
-                        Button("仮想端末") { devicePair = pair }
-                    }
-                    Button("残りの作業") { showingIssues = true }
-                    if !pair.workspaceRules.isEmpty {
-                        Menu("許可した種類 \(pair.workspaceRules.count)") {
-                            ForEach(pair.workspaceRules, id: \.self) { rule in
-                                Button(rule + " を外す") { direct.removeWorkspaceRule(pair.id, rule: rule) }
-                            }
-                        }
-                    }
-                    if pair.capabilities.contains(.manage),
-                       pair.members.contains(where: { $0.connection == .connected || $0.connection == .connecting }) {
-                        Divider()
-                        Button("ワークスペースを閉じる…") {
-                            closeError = nil
-                            workspaceToClose = .direct(pair)
-                        }.disabled(closingWorkspace || direct.sending || direct.composing)
-                    }
+                    workspaceMenuItems(pair)
                 } label: { Image(systemName: "ellipsis.circle").font(.system(size: 17)) }
                 .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().accessibilityLabel("ワークスペースの操作")
             } else {
@@ -313,10 +467,18 @@ struct DashboardView: View {
         }
         .tint(accent)
         .environmentObject(direct)
-        .onChange(of: direct.selectedPairID) { _, _ in
+        .onChange(of: direct.selectedPairID) { _, id in
+            // ほかの所（判断待ちの一覧・計画の「開く」など）から選んだら、そのワークスペースが入るまとまりを見せる
+            // 「プロジェクトなし」は控えに残さない。計画の控えが後から読めたら、そのプロジェクトに入る
+            if let id, !currentWorkspaceIDs.contains(id) {
+                let found = selection(containing: id, in: grouping)
+                chosenProject = found == .unassigned ? nil : found
+            }
+            if id != nil { showingOverview = false }
             openedImage = nil
             openedFile = nil
-            teamConversation = true
+            teamConversation = keepMemberOnSelect ? false : true
+            keepMemberOnSelect = false
             if direct.member(direct.selectedRole) == nil {
                 direct.selectedRole = direct.selectedPair?.members.first?.target.role ?? "a"
             }
@@ -377,8 +539,27 @@ struct DashboardView: View {
         .sheet(isPresented: $showingEffort) {
             EffortSheet(effort: direct.effort)
         }
-        .sheet(isPresented: $showingRoadmap) {
-            RoadmapSheet(direct: direct, pairID: direct.selectedPairID)
+        .sheet(isPresented: $showingRules) {
+            RulesSheet(folders: Array(NSOrderedSet(array: currentWorkspaceIDs.compactMap { id in
+                direct.pairs.first { $0.id == id }?.folder })).compactMap { $0 as? String })
+        }
+        .sheet(isPresented: $showingAccounts) {
+            AccountsSheet(changed: {})
+        }
+        .task { await roadmapRecords.poll() }
+        .alert("「\(managementConfirmation?.pair.name ?? "")」\(managementConfirmation?.action == .remove ? "を一覧から外しますか？" : "をつなぎ直しますか？")",
+               isPresented: Binding(get: { managementConfirmation != nil }, set: { if !$0 { managementConfirmation = nil } }),
+               presenting: managementConfirmation) { confirmation in
+            Button("取消", role: .cancel) {}
+            Button(confirmation.action == .remove ? "一覧から外す" : "つなぎ直す", role: .destructive) {
+                manage(confirmation.action, confirmation.pair)
+            }
+        } message: { _ in Text("ワークスペースの接続を終了します。会話の記録は残ります。") }
+        .sheet(isPresented: $showingRoadmap, onDismiss: {
+            roadmapPairID = nil
+            Task { await roadmapRecords.reload() }
+        }) {
+            RoadmapSheet(direct: direct, pairID: roadmapPairID ?? direct.selectedPairID, open: { openWorkspace($0) })
         }
         .task { await direct.effort.poll() }
         .sheet(isPresented: $showingInbox, onDismiss: { showNextQuestion() }) {
@@ -442,8 +623,11 @@ struct DashboardView: View {
         direct.pairs.reduce(0) { sum, pair in sum + pair.members.reduce(0) { $0 + $1.pending.count } }
     }
 
+    /// 左の一覧: プロジェクト（計画1つ）と「プロジェクトなし」、ぜんぶのプロジェクトにまたがるもの、残りの利用枠、設定
     private var pairList: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let grouping = self.grouping
+        let active = activeSelection
+        return VStack(alignment: .leading, spacing: 6) {
             Button { directSheet = .create } label: {
                 Label("新しいワークスペース", systemImage: "square.and.pencil")
                     .font(.system(size: 14, weight: .medium))
@@ -453,6 +637,29 @@ struct DashboardView: View {
                     .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(DashboardTheme.sky.opacity(0.4)))
             }
             .disabled(direct.composing || direct.sending)
+            sectionTitle("プロジェクト")
+            ScrollView {
+                LazyVStack(spacing: 3) {
+                    ForEach(grouping.projects) { project in
+                        projectRow(title: project.roadmap.title, count: pendingCount(in: project.workspaceIDs),
+                                   progress: (project.roadmap.doneCount, project.roadmap.steps.count),
+                                   selected: active == .project(project.id)) {
+                            chosenProject = .project(project.id)
+                            showingOverview = true
+                        }
+                    }
+                    if !grouping.unassigned.isEmpty || grouping.projects.isEmpty {
+                        projectRow(title: "プロジェクトなし", count: pendingCount(in: grouping.unassigned), progress: nil,
+                                   selected: active == .unassigned) {
+                            chosenProject = .unassigned
+                            showingOverview = true
+                        }
+                    }
+                }
+            }
+            .frame(maxHeight: 260)
+            Divider().padding(.vertical, 4)
+            sectionTitle("ぜんぶのプロジェクト")
             Button { showingInbox = true } label: {
                 HStack {
                     Label("判断待ち", systemImage: "tray")
@@ -464,46 +671,29 @@ struct DashboardView: View {
                     }
                 }.padding(.horizontal, 12).frame(height: 32).contentShape(Rectangle())
             }
-            Button { showingWorkBoard = true } label: {
-                Label("作業表", systemImage: "checklist").padding(.horizontal, 12)
-                    .frame(maxWidth: .infinity, minHeight: 32, alignment: .leading).contentShape(Rectangle())
-            }
-            Button { showingEffort = true } label: {
-                Label("工数", systemImage: "clock").padding(.horizontal, 12)
-                    .frame(maxWidth: .infinity, minHeight: 32, alignment: .leading).contentShape(Rectangle())
-            }
-            Button { showingRoadmap = true } label: {
-                Label("計画", systemImage: "point.topleft.down.to.point.bottomright.curvepath").padding(.horizontal, 12)
-                    .frame(maxWidth: .infinity, minHeight: 32, alignment: .leading).contentShape(Rectangle())
-            }
-            Divider().padding(.vertical, 6)
-            Text("ワークスペース").font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(DashboardTheme.muted).padding(.horizontal, 12)
-            if let error = direct.sourceErrors[.direct] {
-                Text(error).font(.caption).foregroundStyle(DashboardTheme.warning)
-            }
-            ScrollView {
-                LazyVStack(spacing: 5) {
-                    ForEach(direct.pairs) { pair in
-                        workspaceRow(pair)
-                    }
-                }
-            }
+            sidebarButton("作業表", "checklist") { showingWorkBoard = true }
+            sidebarButton("工数", "clock") { showingEffort = true }
+            sidebarButton("ルール", "book.closed") { showingRules = true }
+            Spacer(minLength: 0)
             Divider()
             RemainingLimits(pairs: direct.pairs)
                 .padding(.horizontal, 8).padding(.vertical, 4)
             Divider()
             HStack {
-                Button { showingOnboarding = true } label: { Label("準備", systemImage: "gearshape") }
                 Spacer()
-                Menu("フィードバック") {
+                Menu {
+                    Button("準備") { showingOnboarding = true }
+                    Button("アカウント…") { showingAccounts = true }
+                    Divider()
                     ForEach(Feedback.Kind.allCases, id: \.self) { kind in
                         Button(kind == .problem ? "問題報告" : "要望") {
                             feedbackKind = kind
                             showingFeedback = true
                         }
                     }
-                }.menuStyle(.borderlessButton).fixedSize()
+                } label: { Image(systemName: "gearshape").font(.system(size: 15)) }
+                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                .accessibilityLabel("設定")
             }
             .font(.system(size: 13)).padding(.horizontal, 10).frame(height: 32)
         }
@@ -513,13 +703,92 @@ struct DashboardView: View {
         .background(DashboardTheme.canvas)
     }
 
+    private func sectionTitle(_ title: String) -> some View {
+        Text(title).font(.system(size: 12, weight: .semibold))
+            .foregroundStyle(DashboardTheme.muted).padding(.horizontal, 12).padding(.top, 6)
+    }
+
+    private func sidebarButton(_ title: String, _ symbol: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Label(title, systemImage: symbol).padding(.horizontal, 12)
+                .frame(maxWidth: .infinity, minHeight: 32, alignment: .leading).contentShape(Rectangle())
+        }
+    }
+
+    /// プロジェクトの行。名前（計画の名前）・判断待ちの数・計画の進み具合
+    private func projectRow(title: String, count: Int, progress: (done: Int, total: Int)?, selected: Bool,
+                            action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 8) {
+                    Text(verbatim: title).lineLimit(1).font(.system(size: 14, weight: selected ? .semibold : .regular))
+                    Spacer(minLength: 0)
+                    if count > 0 { Text("\(count)").monospacedDigit().foregroundStyle(DashboardTheme.pink) }
+                }
+                if let progress {
+                    WorkspaceProgressBar(done: progress.done, total: progress.total, compact: true)
+                }
+            }
+            .padding(.horizontal, 12).padding(.vertical, 7)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(DashboardTheme.blueTint.opacity(selected ? 0.8 : 0), in: RoundedRectangle(cornerRadius: 10))
+            .overlay(alignment: .leading) {
+                if selected {
+                    Capsule().fill(DashboardTheme.sky).frame(width: 3)
+                        .padding(.vertical, 10).shadow(color: DashboardTheme.sky.opacity(0.8), radius: 4)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .disabled(direct.sending || direct.composing)
+    }
+
+    /// ワークスペースの操作（ヘッダーの「⋯」と、右の一覧の右クリックで同じ中身）
+    @ViewBuilder
+    private func workspaceMenuItems(_ pair: PairState) -> some View {
+        let active = pair.members.contains { $0.connection == .connected || $0.connection == .connecting }
+        if pair.capabilities.contains(.manage) {
+            Button("名前を変更") { manage(.rename, pair) }
+            if active {
+                Button("つなぎ直す…") { managementConfirmation = ManagementConfirmation(action: .open, pair: pair) }
+            } else {
+                Button("開く") { manage(.open, pair) }
+            }
+            if pair.preset == "fix" { Button("PR 監視") { watchPair = pair } }
+            Button("仮想端末") { devicePair = pair }
+        }
+        Button("残りの作業") {
+            openWorkspace(pair.id)
+            showingIssues = true
+        }
+        .disabled(direct.sending || direct.composing)
+        if !pair.workspaceRules.isEmpty {
+            Menu("許可した種類 \(pair.workspaceRules.count)") {
+                ForEach(pair.workspaceRules, id: \.self) { rule in
+                    Button(rule + " を外す") { direct.removeWorkspaceRule(pair.id, rule: rule) }
+                }
+            }
+        }
+        if pair.capabilities.contains(.manage) {
+            Divider()
+            Button("一覧から外す…") { managementConfirmation = ManagementConfirmation(action: .remove, pair: pair) }
+            if active {
+                Button("ワークスペースを閉じる…") {
+                    closeError = nil
+                    workspaceToClose = .direct(pair)
+                }.disabled(closingWorkspace || direct.sending || direct.composing)
+            }
+        }
+    }
+
     private func workspaceRow(_ pair: PairState) -> some View {
         let pending = pair.members.flatMap(\.pending)
         let waiting = PendingRequest.waitingLabel(for: pending)
         let running = pair.members.filter { $0.connection == .connected && $0.status == .running }.count
         let active = pair.members.contains { $0.connection == .connected || $0.connection == .connecting }
         let selected = pair.id == direct.selectedPairID
-        return Button { selectDirect(pair.id) } label: {
+        return Button { openWorkspace(pair.id) } label: {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 8) {
                     Text(pair.name).lineLimit(1).font(.system(size: 14, weight: selected ? .semibold : .regular))
@@ -574,12 +843,7 @@ struct DashboardView: View {
         }
         .accessibilityAddTraits(selected ? .isSelected : [])
         .disabled(direct.sending || direct.composing)
-        .contextMenu {
-            if pair.capabilities.contains(.manage) {
-                Button("名前を変更") { manage(.rename, pair) }
-            }
-            Button("工数を見る") { showingEffort = true }
-        }
+        .contextMenu { workspaceMenuItems(pair) }
     }
 
     private func selectMember(_ role: String) {
