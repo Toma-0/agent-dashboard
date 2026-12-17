@@ -302,6 +302,8 @@ public protocol ManagedPairSource: PairSource {
     func renamePair(_ pairId: String, name: String) async throws
     /// 人のモデルを変える（#135。nil は決まりに戻す）。開いていれば、その人だけ会話の続きからつなぎ直す
     func setModel(_ target: TargetKey, model: String?) async throws
+    /// 人の会話をやり直す。保存した会話の ID とアプリの会話欄・履歴を消し、開いていればその人だけ新しい会話でつなぎ直す。AI 側の記録は消さない
+    func resetConversation(_ target: TargetKey) async throws
     func setAccess(_ target: TargetKey, access: MemberAccess?) async throws
     /// 予定の命令のうち、持ち主がチェックしたものをまとめて承認する（#132）。前の承認は置き換える。
     /// commands は今の予定にある・先に承認してよい形のものだけ（違えば断る）。空なら承認を消す。
@@ -435,6 +437,11 @@ public actor PairHub {
     /// 人のモデルを変える（#135。保存も変える）
     public func setDirectModel(_ target: TargetKey, model: String?) async throws {
         try await managed(target.pairId).setModel(target, model: model)
+    }
+
+    /// 人の会話をやり直す（保存も変える。AI 側の会話の記録は消さない）
+    public func resetDirectConversation(_ target: TargetKey) async throws {
+        try await managed(target.pairId).resetConversation(target)
     }
 
     public func setDirectAccess(_ target: TargetKey, access: MemberAccess?) async throws {

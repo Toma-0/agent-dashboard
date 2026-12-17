@@ -550,6 +550,37 @@ struct MemberModelMenu: View {
     }
 }
 
+/// 人の会話をやり直すボタン。押すと確かめてから、その人の会話の ID と会話欄・履歴を消し、新しい会話で始める。
+/// 作業中・答え待ち・起動中は押せない（モデルを選ぶボタンと同じ）。AI 側の会話の記録は消さない
+struct MemberResetButton: View {
+    let member: MemberState
+    /// 画面に出す人の名前
+    let name: String
+    let reset: () -> Void
+    @State private var confirming = false
+
+    private var busy: Bool {
+        member.connection == .connecting || !member.pending.isEmpty
+            || (member.connection == .connected && (member.status == .running || member.status == .waiting))
+    }
+
+    var body: some View {
+        Button("やり直す…") { confirming = true }
+            .buttonStyle(.borderless)
+            .disabled(busy)
+            .foregroundStyle(DashboardTheme.sky)
+            .help(busy ? "作業中・答え待ちのあいだは、会話をやり直せません" : "履歴を消して、この人だけ新しい会話で始めます")
+            .accessibilityLabel("\(name) の会話をやり直す")
+            .onChange(of: member.target) { _, _ in confirming = false }
+            .alert("\(name) の会話をやり直しますか？", isPresented: $confirming) {
+                Button("取消", role: .cancel) {}
+                Button("履歴を消してやり直す", role: .destructive, action: reset)
+            } message: {
+                Text("この人の会話欄と履歴を消して、新しい会話で始めます。AI はこれまでのやりとりを覚えていない状態になり、アプリからは元の会話に戻れません。Claude・Codex 側の会話の記録ファイルは消しません。")
+            }
+    }
+}
+
 /// ワークスペース全体の進み具合のバー（#133）。AI が書いた「済んだ数/全体」の合計を出す。
 /// 数が増えると、のびる動きで見せる（自分の判断で前に進んだのが見えるように）
 struct WorkspaceProgressBar: View {

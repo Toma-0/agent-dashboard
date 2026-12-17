@@ -417,6 +417,19 @@ final class DirectModel: ObservableObject {
         }
     }
 
+    /// 会話をやり直す（会話の ID と会話欄・履歴を消して、新しい会話で始める）。宛先は押した時点の相手に固定し、最新でも同じつなぎのときだけ行う
+    func resetConversation(_ role: String) {
+        guard let pairId = selectedPairID, let seen = member(role)?.target else { return }
+        run { [self] in
+            await refresh()
+            guard let latest = member(role, in: pairs.first { $0.id == pairId }), latest.target == seen else {
+                throw PairHubError.staleTarget
+            }
+            try await hub.resetDirectConversation(seen)
+            await refresh()
+        }
+    }
+
     /// つなぎ直す（切れた・起動に失敗した人がいるとき。組ごと開き直す）
     func reconnect() {
         guard let pairId = selectedPairID else { return }

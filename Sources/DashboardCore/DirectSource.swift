@@ -1143,6 +1143,47 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         addScreen(id, role, mark: "↻", "モデルを「\(model ?? "決まりのまま")」に変えて、つなぎ直しました（会話は続きから）")
     }
 
+    /// 人の会話をやり直す。保存した会話の ID を捨て、アプリが出しているその人の会話欄・やりとりの履歴を消す。
+    /// 開いていてつながっていれば、その人だけ新しい会話でつなぎ直す。閉じている・切れているときは保存だけ（次に開いたときから新しい会話）。
+    /// AI 側の会話の記録（Claude の projects・Codex の sessions の中のファイル）は消さない。作業中・答え待ち・起動中は断る（setModel と同じ）
+    public func resetConversation(_ target: TargetKey) async throws {
+        guard let id = Self.rawId(target.pairId), let role = targetRole(target, in: id), let runtime = pairs[id],
+              let member = runtime.members[role], member.kind == target.agent, member.generation == target.generation,
+              member.conversation == target.conversation else { throw PairHubError.staleTarget }
+        let live = member.connection != nil
+        guard member.state != .connecting, !(live && (member.status == .running || member.status == .waiting)),
+              member.pending.isEmpty else {
+            throw PairHubError.failed("作業中・答え待ちのあいだは、会話をやり直せません")
+        }
+        let legacy = uniqueRole(of: member.kind, in: id) == role
+        var stored = runtime.stored
+        let version = stored.resolvedMembers.first { $0.role == role.rawValue }?.version
+        stored.record(role: role, conversation: nil, version: version, legacy: legacy)
+        // つなぎ直しの用意（作業用の場所・担当の決まり・アカウント）は、消す前に済ませる。
+        // 用意できなければ、保存も会話欄も変えずに断る（消したのに前の会話が動き続ける形にしない）
+        let restart = !runtime.closed && member.connection != nil && member.state == .connected
+        var prepared: (dir: URL, team: [(role: MemberRole, kind: AgentKind)], roleFiles: [MemberRole: RoleLaunch.Files],
+                       accounts: [AgentKind: [String: String]])?
+        if restart {
+            let dir = try prepareWorkDir(id)
+            let team: [(role: MemberRole, kind: AgentKind)] = MemberRole.allCases.compactMap { r in
+                runtime.members[r].map { (role: r, kind: $0.kind) }
+            }
+            prepared = (dir, team, try prepareRoles(id, dir: dir, stored: stored, team: team), try accountEnvironment(stored))
+        }
+        try persist(storedList().map { $0.id == id ? stored : $0 })
+        pairs[id]?.stored = stored
+        let key = TargetKey(pairId: target.pairId, agent: member.kind, generation: member.generation,
+                            conversation: member.conversation, role: role.rawValue)
+        pairs[id]?.messages.removeAll { $0.involves(key) }
+        pairs[id]?.screens[role] = []
+        guard let prepared else { return }
+        pairs[id]?.lastBusy = .now
+        startMember(id: id, role: role, folder: URL(fileURLWithPath: stored.folder), dir: prepared.dir, team: prepared.team,
+                    roleFiles: prepared.roleFiles, accounts: prepared.accounts, access: nil)
+        addScreen(id, role, mark: "↻", "会話の履歴を消して、新しい会話でつなぎ直しました")
+    }
+
     public func setAccess(_ target: TargetKey, access: MemberAccess?) async throws {
         let (id, role, _) = try current(target)
         func validate() throws {

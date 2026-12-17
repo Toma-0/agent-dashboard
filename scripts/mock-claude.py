@@ -91,6 +91,9 @@ elif sc == "pair":
             request("perm-access", "Bash", {"command": "ls"})
             readline()
             emit(text("answered")); result()
+        elif content == "resume-settings":
+            # 会話をやり直したか（続きから開くときだけ --resume が付く）
+            emit(text("resume=" + (args[args.index("--resume") + 1] if "--resume" in args else "none"))); result()
         elif content == "role-settings":
             model = args[args.index("--model") + 1] if "--model" in args else "default"
             effort = args[args.index("--effort") + 1] if "--effort" in args else "default"

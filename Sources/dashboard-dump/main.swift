@@ -1002,6 +1002,25 @@ if CommandLine.arguments.contains("--hub-mock-probe"), let index = CommandLine.a
               "戻したときも、つなぎ直す")
         check(await member(hub2, .codex)?.model == nil, "決まりのままと出る")
 
+        print("== 直接の組: 会話をやり直す")
+        check(await until(10) { let c = await idle(.claude), x = await idle(.codex); return c && x }, "2人とも待機中")
+        let rc0 = await member(hub2, .claude)!.target
+        let rx0 = await member(hub2, .codex)!.target
+        func involvesCount(_ target: TargetKey) async -> Int { await hub2.history(pairId: pairId).filter { $0.involves(target) }.count }
+        try await hub2.send("hello", to: rc0)
+        check(await until(10) { let c = await idle(.claude), n = await involvesCount(rc0); return c && n > 0 }, "やり直す前は Claude の履歴がある")
+        try await hub2.resetDirectConversation(rc0)
+        check(await involvesCount(rc0) == 0, "Claude の会話欄・履歴を消した")
+        check(await until(15) { await member(hub2, .claude).map { $0.target.generation != rc0.generation && $0.connection == .connected } == true },
+              "Claude だけつなぎ直した")
+        check(await member(hub2, .codex)?.target == rx0, "Codex はつなぎ直さない")
+        await expectHub("やり直す前の宛先", .staleTarget) { try await hub2.resetDirectConversation(rc0) }
+        check(await until(10) { await idle(.claude) }, "やり直したあと Claude が待機中")
+        try await hub2.send("resume-settings", to: await member(hub2, .claude)!.target)
+        check(await until(10) { await texts(hub2, pairId).contains("resume=none") }, "やり直したあとは --resume を渡さず、新しい会話で起動した")
+        check(await until(10) { ((try? PairStore(url: storeURL).load()) ?? []).first?.members?.first { $0.role == "a" }?.conversation == "mock-session" },
+              "新しい会話の ID（mock-session）が保存し直された")
+
         print("== 直接の組: 名前の変更・作業内容・組の ID")
         try await hub2.renameDirectPair(pairId, name: "新しい名前")
         let renamed = await pairState(hub2)?.name

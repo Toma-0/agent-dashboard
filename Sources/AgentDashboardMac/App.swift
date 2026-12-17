@@ -1283,6 +1283,7 @@ struct DashboardView: View {
         MemberModelMenu(member: member, name: name) { direct.setModel(role, model: $0) }
         MemberHistoryButton(kind: member.target.agent, messages: direct.messages, target: member.target,
                             title: name, sameKind: pair.hasRepeatedDirectKind)
+        MemberResetButton(member: member, name: name) { direct.resetConversation(role) }
         // AI が見せた予定の命令を、まとめて承認する（#132）
         PlanButton(member: member, title: name, approve: direct.approvePlan)
     }
