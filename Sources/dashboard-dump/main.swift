@@ -2839,6 +2839,7 @@ if let index = CommandLine.arguments.firstIndex(of: "--relay-real-probe"), index
                                            "Bash(bash ~/.claude/agent-dashboard/scripts/tag.sh:*)",
                                            "Bash(bash ~/.claude/agent-dashboard/scripts/watch-pr.sh:*)",
                                            "Bash(bash ~/.claude/agent-dashboard/scripts/roadmap.sh:*)",
+                                           "Bash(bash ~/.claude/agent-dashboard/scripts/device.sh:*)",
                                            "Bash(bash \(NSHomeDirectory())/.claude/agent-dashboard/scripts/notify.sh:*)",
                                            "Bash(bash \(NSHomeDirectory())/.claude/agent-dashboard/scripts/set-task.sh:*)",
                                            "Bash(bash \(NSHomeDirectory())/.claude/agent-dashboard/scripts/board.sh:*)",
@@ -2846,7 +2847,8 @@ if let index = CommandLine.arguments.firstIndex(of: "--relay-real-probe"), index
                                            "Bash(bash \(NSHomeDirectory())/.claude/agent-dashboard/scripts/plan.sh:*)",
                                            "Bash(bash \(NSHomeDirectory())/.claude/agent-dashboard/scripts/tag.sh:*)",
                                            "Bash(bash \(NSHomeDirectory())/.claude/agent-dashboard/scripts/watch-pr.sh:*)",
-                                           "Bash(bash \(NSHomeDirectory())/.claude/agent-dashboard/scripts/roadmap.sh:*)"], environment: env)
+                                           "Bash(bash \(NSHomeDirectory())/.claude/agent-dashboard/scripts/roadmap.sh:*)",
+                                           "Bash(bash \(NSHomeDirectory())/.claude/agent-dashboard/scripts/device.sh:*)"], environment: env)
         let log = attach(c)
         var requests: [String] = []
         do {

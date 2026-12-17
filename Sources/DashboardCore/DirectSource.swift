@@ -56,6 +56,7 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
                                                                      "Bash(bash ~/.claude/agent-dashboard/scripts/tag.sh:*)",
                                                                      "Bash(bash ~/.claude/agent-dashboard/scripts/watch-pr.sh:*)",
                                                                      "Bash(bash ~/.claude/agent-dashboard/scripts/roadmap.sh:*)",
+                                                                     "Bash(bash ~/.claude/agent-dashboard/scripts/device.sh:*)",
                                                                      "Bash(bash \(NSHomeDirectory())/.claude/agent-dashboard/scripts/notify.sh:*)",
                                                                      "Bash(bash \(NSHomeDirectory())/.claude/agent-dashboard/scripts/set-task.sh:*)",
                                                                      "Bash(bash \(NSHomeDirectory())/.claude/agent-dashboard/scripts/board.sh:*)",
@@ -64,6 +65,7 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
                                                                      "Bash(bash \(NSHomeDirectory())/.claude/agent-dashboard/scripts/tag.sh:*)",
                                                                      "Bash(bash \(NSHomeDirectory())/.claude/agent-dashboard/scripts/watch-pr.sh:*)",
                                                                      "Bash(bash \(NSHomeDirectory())/.claude/agent-dashboard/scripts/roadmap.sh:*)",
+                                                                     "Bash(bash \(NSHomeDirectory())/.claude/agent-dashboard/scripts/device.sh:*)",
                                                                      "--append-system-prompt",
                                                                      DirectSource.launchInstructions(environment: childEnv, kind: .claude)]
                                                                     + DirectSource.pluginArgs(environment: childEnv)
@@ -281,6 +283,7 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
         let role = environment[agentEnvironment].flatMap { $0.isEmpty ? nil : $0 } ?? "<役の名前>"
         return """
         仮想端末を操作する時は毎回 "$AGENT_DASHBOARD_DIR/device/SKILL.md" を読み直し、選択中の端末だけを使う。未選択・接続不一致なら操作しない。
+        仮想端末が要る時は `bash ~/.claude/agent-dashboard/scripts/device.sh android` か `bash ~/.claude/agent-dashboard/scripts/device.sh ios` を実行する。アプリが、ほかのワークスペースが使っていない端末を選び（無ければ停止中のものを起動し、それも無ければ新しく作る）、device/SKILL.md に書く。つなげる端末は1台で、別の種類を頼むと前の端末は返る。使い終わったら `bash ~/.claude/agent-dashboard/scripts/device.sh release` で返す（device.sh で取った端末はアプリが止める）。準備中と出たら、少し待って同じ命令をもう一度動かす。device.sh はほかの命令をつなげずに単独で実行し、隔離のままで動かす（上の権限は求めない）。
         予定の命令の見せ方:
         - 許可が要りそうな命令（組み立て・試し・書き出しなど）をいくつか続けて動かす作業を始める前に、`bash ~/.claude/agent-dashboard/scripts/plan.sh \(role) "<命令1>" "<命令2>" ...` で、動かす予定の命令をそのままの字で並べる。人が1件ずつ見てまとめて承認すると、字まで同じ命令の確認はアプリが許可する。
         - 予定に書いた命令は、書いたとおりの字で動かす（空白・引数の順が1字でも違うと、ふつうの確認になる）。消す・送る命令や、作業フォルダの外を使う命令は、承認されずにその時に聞かれる。
@@ -515,6 +518,7 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
                 await source.relaySweep()
                 await source.deliverySweep()
                 await source.watchRequestSweep()
+                await source.deviceRequestSweep()
                 await source.boardSweep()
                 let watching = await source.factory.openPullWatchPairs?() ?? []
                 await source.idleSweep(watching: watching)
@@ -951,6 +955,8 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
 
     private func stopPair(_ id: String) {
         pairs[id]?.closed = true
+        // 閉じた組が選択していた仮想端末は空きに戻す（device.sh で取った端末は止める）
+        _ = releaseDevice(id)
         pairs[id]?.pingRequested = false
         pairs[id]?.pingToken = nil
         for role in MemberRole.allCases {
@@ -978,7 +984,7 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
             }
             guard now - runtime.lastBusy >= limit else { continue }
             // 取り次ぎの見回り後に届いたものや、まだ送れていない依頼を残して閉じない。
-            if let dir, ["outbox", "board", "deliveries", "watch-requests"].contains(where: { name in
+            if let dir, ["outbox", "board", "deliveries", "watch-requests", "device-requests"].contains(where: { name in
                 let folder = URL(fileURLWithPath: dir).appendingPathComponent(name)
                 guard let files = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil) else {
                     return FileManager.default.fileExists(atPath: folder.path)
@@ -1727,6 +1733,135 @@ public actor DirectSource: ManagedPairSource, ScreenPairSource {
             deliveryIgnored.insert(url.path)
             pairs[id]?.relayWarning = "ワークスペース「\(pairName)」: 受け取れない PR の監視の頼み（\(name)・\(reason)）を watch-requests/failed/ に移せませんでした。渡さずに残しています"
         }
+    }
+
+    // MARK: - 仮想端末の頼み（device.sh）
+
+    /// 片づけ中の頼みの列。端末を選ぶのは1度に1件（同時に頼まれても、同じ端末を2つの組に渡さないため）
+    private var deviceQueue: Task<Void, Never>?
+
+    /// device-requests/ の1件（{"from": "<役の名前>", "op": "android" | "ios" | "release"}）を読む。形が違えば nil
+    package static func parseDeviceRequest(_ data: Data) -> (from: String, op: String)? {
+        guard let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let from = dict["from"] as? String, !from.isEmpty,
+              let op = dict["op"] as? String, ["android", "ios", "release"].contains(op) else { return nil }
+        return (from, op)
+    }
+
+    /// 見回り1回。開いている組ごとに device-requests/ を古い順に拾い、.working に名前を変えて列に並べる。
+    /// 結果は <名前>.result に書く（1行目が ok か ng、2行目から頼んだ AI に見せる文。device.sh が読んで消す）
+    func deviceRequestSweep() {
+        for id in order {
+            guard let runtime = pairs[id], !runtime.closed,
+                  let inbox = (try? workDir(id))?.appendingPathComponent("device-requests"),
+                  let urls = try? FileManager.default.contentsOfDirectory(at: inbox, includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey])
+            else { continue }
+            for url in urls.sorted(by: { $0.lastPathComponent < $1.lastPathComponent })
+            where url.pathExtension == "json" && !deliveryIgnored.contains(url.path) {
+                let working = url.deletingPathExtension().appendingPathExtension("working")
+                let result = url.deletingPathExtension().appendingPathExtension("result")
+                let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+                guard values?.isRegularFile == true, (values?.fileSize ?? Int.max) <= Self.relayMaxBytes,
+                      let data = try? Data(contentsOf: url), let request = Self.parseDeviceRequest(data),
+                      let role = roleNamed(request.from, in: id) else {
+                    if (try? FileManager.default.removeItem(at: url)) == nil { deliveryIgnored.insert(url.path) }
+                    Self.deviceAnswer(result, ok: false, "頼みの形が違うので、端末をつなぎませんでした")
+                    continue
+                }
+                guard (try? FileManager.default.moveItem(at: url, to: working)) != nil else {
+                    deliveryIgnored.insert(url.path)
+                    continue
+                }
+                let previous = deviceQueue
+                deviceQueue = Task {
+                    await previous?.value
+                    await self.deviceHandle(id: id, role: role, op: request.op, working: working, result: result)
+                }
+            }
+        }
+    }
+
+    /// ほかの開いている組の選択（device/SKILL.md の中身）
+    private func deviceSelections(except id: String) -> Set<String> {
+        Set(order.filter { $0 != id && pairs[$0]?.closed == false }.compactMap { other in
+            (try? workDir(other)).flatMap { try? String(contentsOf: $0.appendingPathComponent("device/SKILL.md"), encoding: .utf8) }
+        })
+    }
+
+    /// 選択の中身に合う端末を、ほかの開いている組が選択していなければ、画面の外で止める（待たない）
+    private func shutdownDevice(_ text: String, except id: String) {
+        guard !deviceSelections(except: id).contains(text) else { return }
+        Task.detached(priority: .utility) { try? VirtualDevices.shutdown(skill: text) }
+    }
+
+    /// 組の選択を消す。device.sh で取った端末（印の中身と今の選択が同じ）なら止める。人が選んだ端末は止めない。
+    /// 戻り値: 選択を消せたか（無かったときも true）・止めにいったか
+    private func releaseDevice(_ id: String) -> (removed: Bool, stopping: Bool) {
+        guard let skill = try? workDir(id).appendingPathComponent("device/SKILL.md") else { return (true, false) }
+        let mark = VirtualDevices.acquiredURL(skill)
+        let text = try? String(contentsOf: skill, encoding: .utf8)
+        let acquired = try? String(contentsOf: mark, encoding: .utf8)
+        try? FileManager.default.removeItem(at: mark)
+        let removed = !FileManager.default.fileExists(atPath: skill.path) || (try? FileManager.default.removeItem(at: skill)) != nil
+        guard removed, let text, text == acquired else { return (removed, false) }
+        shutdownDevice(text, except: id)
+        return (true, true)
+    }
+
+    /// 頼み1件。release は選択を消し、device.sh で取った端末なら止める。android・ios は、ほかの開いている組が選択していない端末を選んで書く
+    private func deviceHandle(id: String, role: MemberRole, op: String, working: URL, result: URL) async {
+        defer { try? FileManager.default.removeItem(at: working) }
+        guard pairs[id]?.closed == false, let skill = try? workDir(id).appendingPathComponent("device/SKILL.md") else {
+            Self.deviceAnswer(result, ok: false, "ワークスペースが閉じているので、端末をつなぎませんでした")
+            return
+        }
+        let mark = pairs[id]?.members[role]?.kind == .codex ? "•" : "⏺"
+        if op == "release" {
+            guard FileManager.default.fileExists(atPath: skill.path) else {
+                Self.deviceAnswer(result, ok: true, "つないでいる端末はありません")
+                return
+            }
+            let released = releaseDevice(id)
+            guard released.removed else {
+                Self.deviceAnswer(result, ok: false, "端末を返せませんでした")
+                return
+            }
+            Self.deviceAnswer(result, ok: true, released.stopping ? "端末を返して、止めました" : "端末を返しました（人が選んだ端末なので止めていません）")
+            addScreen(id, role, mark: mark, released.stopping ? "仮想端末を返して止めた" : "仮想端末を返した")
+            return
+        }
+        let android = op == "android"
+        let current = try? String(contentsOf: skill, encoding: .utf8)
+        let acquired = try? String(contentsOf: VirtualDevices.acquiredURL(skill), encoding: .utf8)
+        let used = deviceSelections(except: id)
+        do {
+            let prepared = try await Task.detached(priority: .utility) {
+                try VirtualDevices.prepare(android: android, current: current, used: used)
+            }.value
+            // 起動・作成を待っているあいだに組を閉じた・外したときは、つながない
+            let device = prepared.device
+            guard pairs[id]?.closed == false else {
+                // この頼みのために起動・作成した端末は止める
+                if device.skill != current { shutdownDevice(device.skill, except: id) }
+                Self.deviceAnswer(result, ok: false, "端末の準備中にワークスペースが閉じたので、つなぎませんでした")
+                return
+            }
+            if device.skill != current {
+                try await Task.detached(priority: .utility) { try VirtualDevices.write(device, to: skill) }.value
+                try? Data(device.skill.utf8).write(to: VirtualDevices.acquiredURL(skill), options: .atomic)
+                // 別の種類に替えたときは、前に device.sh で取った端末を止める
+                if let current, current == acquired { shutdownDevice(current, except: id) }
+            }
+            Self.deviceAnswer(result, ok: true, VirtualDevices.acquiredText(device, how: prepared.how))
+            addScreen(id, role, mark: mark, "仮想端末（\(device.name)）を\(prepared.how)")
+        } catch {
+            Self.deviceAnswer(result, ok: false, "\(android ? "Android Emulator" : "iOS Simulator") の端末をつなげませんでした。"
+                              + "人に、\(android ? "Android SDK" : "Xcode") と端末の空きを確かめてもらう")
+        }
+    }
+
+    private static func deviceAnswer(_ url: URL, ok: Bool, _ text: String) {
+        try? Data(((ok ? "ok" : "ng") + "\n" + text + "\n").utf8).write(to: url, options: .atomic)
     }
 
     // MARK: - 共有の作業表（#59・#65）

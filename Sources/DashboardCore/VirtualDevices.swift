@@ -139,9 +139,180 @@ public enum VirtualDevices {
             if FileManager.default.fileExists(atPath: url.path) { try FileManager.default.removeItem(at: url) }
             return
         }
+        try write(device, to: url)
+    }
+
+    /// 選んだ端末の手順を組の device/SKILL.md に書く。接続中で、今も一覧にある端末だけ
+    package static func write(_ device: VirtualDevice, to url: URL) throws {
         guard device.ready, try list(android: device.android).contains(device) else { throw unavailable }
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
         try Data(device.skill.utf8).write(to: url, options: .atomic)
+    }
+
+    // MARK: - AI が device.sh で頼む端末（ほかのワークスペースが選択中の端末は使わない）
+
+    /// 頼まれた端末の決め方
+    package enum Plan: Equatable {
+        /// この組がもう選択中（接続中）
+        case keep(VirtualDevice)
+        /// 接続中で、ほかの組が選択していない
+        case use(VirtualDevice)
+        /// 停止中のものを起動して使う
+        case start(VirtualDevice)
+        /// どれも無いので新しく作る
+        case create
+    }
+
+    /// current: この組の device/SKILL.md の中身。used: ほかの開いている組の device/SKILL.md の中身
+    package static func plan(_ devices: [VirtualDevice], current: String?, used: Set<String>) -> Plan {
+        if let mine = devices.first(where: { $0.ready && $0.skill == current }) { return .keep(mine) }
+        if let free = devices.first(where: { $0.ready && !used.contains($0.skill) }) { return .use(free) }
+        if let stopped = devices.first(where: { $0.stopped && !used.contains($0.skill) }) { return .start(stopped) }
+        return .create
+    }
+
+    /// device.sh で取った端末の印（取ったときの device/SKILL.md と同じ中身）。今の選択と同じときだけ、返す・閉じるときに端末を止める
+    package static func acquiredURL(_ skill: URL) -> URL {
+        skill.deletingLastPathComponent().appendingPathComponent("acquired")
+    }
+
+    /// 選択の中身（device/SKILL.md）に合う接続中の端末を止める（Android は emu kill、iOS は simctl shutdown）。見つからなければ何もしない
+    package static func shutdown(skill text: String) throws {
+        for android in [true, false] {
+            guard let device = (try? list(android: android))?.first(where: { $0.ready && $0.skill == text }) else { continue }
+            if android {
+                _ = try runProcess(adb, ["-s", device.identifier, "emu", "kill"], timeout: 15)
+            } else {
+                _ = try runProcess(xcrun, ["simctl", "shutdown", device.identifier], timeout: 45)
+            }
+            return
+        }
+    }
+
+    /// 頼んだ AI に返す文（決まった文。端末の名前と ID だけを入れる）
+    package static func acquiredText(_ device: VirtualDevice, how: String) -> String {
+        "\(device.android ? "Android Emulator" : "iOS Simulator") の \(device.name)（\(device.identifier)）を\(how)。"
+            + "操作の前に \"$AGENT_DASHBOARD_DIR/device/SKILL.md\" を読む。"
+    }
+
+    /// 頼まれた種類の端末を、接続中で使える状態にして返す（選択の書き込みはしない）。起動・作成を待つので、画面の外で呼ぶ
+    package static func prepare(android: Bool, current: String?, used: Set<String>,
+                                wait: TimeInterval = 180) throws -> (device: VirtualDevice, how: String) {
+        let devices = try list(android: android)
+        switch plan(devices, current: current, used: used) {
+        case .keep(let device):
+            return (device, "選択中のまま使う")
+        case .use(let device):
+            return (device, "つないだ")
+        case .start(let device):
+            try start(device)
+            return (try waitReady(device, wait: wait), "起動してつないだ")
+        case .create:
+            let device = try create(android: android)
+            try start(device)
+            return (try waitReady(device, wait: wait), "新しく作り、起動してつないだ")
+        }
+    }
+
+    /// 起動した端末が接続中になるまで待つ（Android は AVD の名前、iOS は UDID で同じ端末を探す）
+    private static func waitReady(_ device: VirtualDevice, wait: TimeInterval) throws -> VirtualDevice {
+        let deadline = Date().addingTimeInterval(wait)
+        while Date() < deadline {
+            Thread.sleep(forTimeInterval: 3)
+            if let ready = (try? list(android: device.android))?.first(where: {
+                $0.ready && (device.android ? $0.name == device.name : $0.identifier == device.identifier)
+            }) { return ready }
+        }
+        throw PairHubError.failed("端末の起動を待ちきれません")
+    }
+
+    /// 新しく作る端末の名前（今ある名前と重ならない、いちばん小さい番号）
+    package static func newName(android: Bool, existing: [String]) -> String {
+        let prefix = android ? "AgentDashboard_" : "Agent Dashboard "
+        var number = 1
+        while existing.contains(where: { $0 == prefix + "\(number)" || $0.hasPrefix(prefix + "\(number) · ") }) { number += 1 }
+        return prefix + "\(number)"
+    }
+
+    /// 入っている Android のシステムイメージ（system-images/ の下の「android-<API>/<種類>/<ABI>」）から、新しく作る AVD に使うものを選ぶ。
+    /// この Mac の ABI に合うもののうち、API がいちばん新しいもの。同じ API なら google_apis_playstore → google_apis → default の順
+    package static func androidImage(_ paths: [String], arm: Bool) -> String? {
+        let abi = arm ? "arm64-v8a" : "x86_64"
+        let tags = ["google_apis_playstore", "google_apis", "default"]
+        let candidates = paths.compactMap { path -> (api: Int, rank: Int, package: String)? in
+            let parts = path.split(separator: "/").map(String.init)
+            guard parts.count == 3, parts[2] == abi, parts[0].hasPrefix("android-"),
+                  let api = Int(parts[0].dropFirst("android-".count)),
+                  parts[1].range(of: #"^[A-Za-z0-9_.-]+$"#, options: .regularExpression) != nil else { return nil }
+            return (api, tags.firstIndex(of: parts[1]) ?? tags.count, "system-images;\(parts[0]);\(parts[1]);\(abi)")
+        }
+        return candidates.max { $0.api != $1.api ? $0.api < $1.api : $0.rank > $1.rank }?.package
+    }
+
+    /// simctl list -j devicetypes runtimes から、新しく作る Simulator の端末の種類と iOS を選ぶ。
+    /// 使える iOS のうちいちばん新しいものと、それが対応する iPhone のうち最後のもの
+    package static func iosCreateTarget(_ data: Data) -> (deviceType: String, runtime: String)? {
+        struct Response: Decodable {
+            struct Runtime: Decodable {
+                struct DeviceType: Decodable { let identifier: String; let productFamily: String? }
+                let identifier: String; let version: String; let isAvailable: Bool
+                let supportedDeviceTypes: [DeviceType]?
+            }
+            let runtimes: [Runtime]
+        }
+        guard let runtimes = try? JSONDecoder().decode(Response.self, from: data).runtimes else { return nil }
+        let ios = runtimes.filter { $0.isAvailable && $0.identifier.contains(".iOS-") }
+        func numbers(_ version: String) -> [Int] { version.split(separator: ".").map { Int($0) ?? 0 } }
+        guard let runtime = ios.max(by: { numbers($0.version).lexicographicallyPrecedes(numbers($1.version)) }),
+              let type = runtime.supportedDeviceTypes?.last(where: { $0.productFamily == "iPhone" }) else { return nil }
+        return (type.identifier, runtime.identifier)
+    }
+
+    /// 新しい端末を作り、停止中の端末として返す
+    private static func create(android: Bool) throws -> VirtualDevice {
+        let existing = try list(android: android)
+        let name = newName(android: android, existing: existing.map(\.name))
+        if android {
+            let root = URL(fileURLWithPath: sdk).appendingPathComponent("system-images")
+            var paths = [String]()
+            for api in (try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? [] {
+                for tag in (try? FileManager.default.contentsOfDirectory(atPath: root.appendingPathComponent(api).path)) ?? [] {
+                    for abi in (try? FileManager.default.contentsOfDirectory(atPath: root.appendingPathComponent("\(api)/\(tag)").path)) ?? [] {
+                        paths.append("\(api)/\(tag)/\(abi)")
+                    }
+                }
+            }
+            #if arch(arm64)
+            let arm = true
+            #else
+            let arm = false
+            #endif
+            guard let image = androidImage(paths, arm: arm), let tool = avdmanager else {
+                throw PairHubError.failed("Android の端末を作れません")
+            }
+            var environment = ProcessInfo.processInfo.environment
+            let studioJava = "/Applications/Android Studio.app/Contents/jbr/Contents/Home"
+            if environment["JAVA_HOME"] == nil, FileManager.default.fileExists(atPath: studioJava) { environment["JAVA_HOME"] = studioJava }
+            _ = try runProcess(tool, ["create", "avd", "-n", name, "-k", image], timeout: 120,
+                               input: Data("no\n".utf8), environment: environment)
+            guard let made = try list(android: true).first(where: { $0.stopped && $0.name == name }) else { throw unavailable }
+            return made
+        }
+        guard let target = iosCreateTarget(try runProcessData(xcrun, ["simctl", "list", "-j", "devicetypes", "runtimes"], timeout: 15)) else {
+            throw PairHubError.failed("iOS の端末を作れません")
+        }
+        let udid = try runProcess(xcrun, ["simctl", "create", name, target.deviceType, target.runtime], timeout: 60)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let made = try list(android: false).first(where: { $0.identifier == udid && $0.stopped }) else { throw unavailable }
+        return made
+    }
+
+    /// avdmanager の場所（Android SDK の cmdline-tools）。無ければ nil
+    private static var avdmanager: String? {
+        let tools = URL(fileURLWithPath: sdk).appendingPathComponent("cmdline-tools")
+        let versions = ["latest"] + ((try? FileManager.default.contentsOfDirectory(atPath: tools.path))?.sorted().reversed() ?? [])
+        return versions.map { tools.appendingPathComponent("\($0)/bin/avdmanager").path }
+            .first { FileManager.default.isExecutableFile(atPath: $0) }
     }
 }
