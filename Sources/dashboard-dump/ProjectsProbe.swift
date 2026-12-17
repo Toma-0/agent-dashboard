@@ -64,6 +64,9 @@ func projectsProbe() {
     check(ProjectChat.partnerRole(team, hasPlan: false) == "b", "計画ができるまでの話し相手は PdM")
     check(ProjectChat.partnerRole(team, hasPlan: true) == "c", "計画ができたら話し相手は PJM")
     check(ProjectChat.partnerRole([("a", nil)], hasPlan: true) == nil, "PJM がいなければ相手なし")
+    check(ProjectChat.kickoffRole(duties: ["pjm", "pdm", "dev", "review"]) == "b", "新しいプロジェクトは、並びの2人目の PdM（b）と始める")
+    check(ProjectChat.kickoffRole(duties: ["pjm", nil]) == nil, "PdM がいなければ始める相手なし")
+    check(ProjectChat.role("pjm", in: ProjectChat.coordinatorDuties) == "a", "プロジェクトなしのまとめ役は、並びの1人目の PJM（a）")
 
     print("== ルールのファイル")
     let base = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("projects-probe-\(UUID().uuidString.prefix(8))")

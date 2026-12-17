@@ -192,6 +192,11 @@ struct ProjectOverview: View {
     let openWatch: (PairState) -> Void
     /// ワークスペースの、その担当の会話を開く（draft があれば入力欄に足す）
     let openMember: (_ pairID: String, _ role: String, _ draft: String?) -> Void
+    /// プロジェクトなしのまとめ役のワークスペースを作る画面を開く
+    let createCoordinator: () -> Void
+
+    /// プロジェクトなしのまとめ役として作ったワークスペース（閉じたら作り直し）
+    @AppStorage("unassignedCoordinatorWorkspace") private var unassignedPJM = ""
 
     private var workspaces: [PairState] { workspaceIDs.compactMap { id in direct.pairs.first { $0.id == id } } }
     private var fixWorkspaces: [PairState] { workspaces.filter { $0.preset == "fix" && $0.capabilities.contains(.manage) } }
@@ -252,19 +257,18 @@ struct ProjectOverview: View {
                     Text("計画を作ったワークスペースに PJM がいません").font(.callout).foregroundStyle(DashboardTheme.muted)
                 }
             } else {
-                let starters = workspaces.compactMap { pair in
-                    ProjectChat.partnerRole(Self.members(pair), hasPlan: false).map { (pair: pair, role: $0) }
-                }
-                Text("やりたいことを PdM がまとめ、PJM が計画に落とすと、計画ごとのプロジェクトになります。")
-                    .font(.callout).foregroundStyle(DashboardTheme.muted)
-                if starters.isEmpty {
-                    Text("PdM のいるワークスペースがありません").font(.caption).foregroundStyle(DashboardTheme.muted)
-                }
-                ForEach(starters, id: \.pair.id) { starter in
-                    Button("PdM にやりたいことを話す · \(starter.pair.name)") {
-                        openMember(starter.pair.id, starter.role, ProjectChat.kickoffDraft)
-                    }
-                    .buttonStyle(DashboardButtonStyle(primary: false))
+                // プロジェクトなし: まとめ役として作ったワークスペースの PJM と話す
+                if let pair = direct.pairs.first(where: { $0.id == unassignedPJM }),
+                   let role = ProjectChat.partnerRole(Self.members(pair), hasPlan: true) {
+                    Text("まとめ役は PJM · \(pair.name)").font(.system(size: 14, weight: .semibold))
+                    Button("PJM と話す") { openMember(pair.id, role, nil) }
+                        .buttonStyle(DashboardButtonStyle(primary: true))
+                } else {
+                    Text("プロジェクトなしのワークスペースをまとめる PJM を作ると、ここから話せます。")
+                        .font(.callout).foregroundStyle(DashboardTheme.muted)
+                    Button("まとめ役の PJM を作る") { createCoordinator() }
+                        .buttonStyle(DashboardButtonStyle(primary: true))
+                        .disabled(direct.composing || direct.sending)
                 }
             }
         }

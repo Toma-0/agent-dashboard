@@ -45,11 +45,18 @@ struct PairNameSheet: View {
     /// 登録したアカウント（AccountStore）。読めなければ nil（いつものだけ選べる）
     @State private var accountList: [AgentAccount]? = []
     @State private var showingAccounts = false
+    /// 新しいプロジェクトとして作る（見出しを変え、はじめの役の型を「開発」にする）
+    private let startsProject: Bool
+    /// プロジェクトなしのまとめ役（PJM と PdM の2人）として作る
+    private let startsCoordinator: Bool
 
     /// initialName・initialFolder は作るときのはじめの値（計画のストーリーから作るとき）
-    init(pair: PairState? = nil, initialName: String = "", initialFolder: URL? = nil,
+    init(pair: PairState? = nil, initialName: String = "", initialFolder: URL? = nil, startsProject: Bool = false,
+         startsCoordinator: Bool = false,
          save: @escaping (String, URL?, PairPlan, Bool) async throws -> Void) {
         self.pair = pair
+        self.startsProject = startsProject
+        self.startsCoordinator = startsCoordinator
         self.save = save
         _name = State(initialValue: pair?.name ?? initialName)
         _folder = State(initialValue: pair == nil ? initialFolder : nil)
@@ -57,7 +64,16 @@ struct PairNameSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text(pair == nil ? "ワークスペースを作成する" : "ワークスペースの名前を変更").font(.headline)
+            Text(pair != nil ? "ワークスペースの名前を変更" : startsProject ? "プロジェクトを作成する"
+                 : startsCoordinator ? "まとめ役の PJM を作成する" : "ワークスペースを作成する").font(.headline)
+            if startsCoordinator {
+                Text("プロジェクトなしのワークスペースをまとめる PJM です。ワークスペースは2人からなので、PdM も一緒に入ります。")
+                    .font(.caption).foregroundStyle(DashboardTheme.muted)
+            }
+            if startsProject {
+                Text("作ったら PdM にやりたいことを話します。PdM がまとめ、PJM が計画に落とすとプロジェクトになります。")
+                    .font(.caption).foregroundStyle(DashboardTheme.muted)
+            }
             TextField("ワークスペースの名前", text: $name)
             if pair == nil {
                 HStack {
@@ -114,6 +130,13 @@ struct PairNameSheet: View {
             // 子の場所を探すので、これも画面の外で。片方しか無ければ、まだ選んでいない既定の種類をそちらにする
             let kinds = await Task.detached(priority: .userInitiated) { Onboarding.installedKinds() }.value
             installed = kinds
+            // 新しいプロジェクトは PdM と PJM のいる「開発」の型から始める（あとで変えられる）
+            if startsProject && plan.preset == nil { choosePreset("development") }
+            // まとめ役は「開発」の型の PJM と PdM だけ（あとで変えられる）
+            if startsCoordinator && plan.preset == nil {
+                choosePreset("development")
+                plan.members = ProjectChat.coordinatorDuties.compactMap { duty in plan.members.first { $0.duty == duty } }
+            }
             for index in plan.members.indices where !kinds.contains(plan.members[index].kind) {
                 if let other = preferredKind(allowing: { _ in true }), other != plan.members[index].kind { chooseKind(other, at: index) }
             }

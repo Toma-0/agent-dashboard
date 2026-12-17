@@ -93,6 +93,18 @@ public enum ProjectChat {
         return members.first { $0.duty == duty }?.role
     }
 
+    /// 作るときの担当の並び（型の役の ID）から、その担当の役（a・b…）を出す。役は並び順で a から付く。いなければ nil
+    public static func role(_ duty: String, in duties: [String?]) -> String? {
+        guard let index = duties.firstIndex(of: duty), index < MemberRole.allCases.count else { return nil }
+        return MemberRole.allCases[index].rawValue
+    }
+
+    /// 新しいプロジェクトで作ったワークスペースの、PdM の役
+    public static func kickoffRole(duties: [String?]) -> String? { role("pdm", in: duties) }
+
+    /// プロジェクトなしのまとめ役として作るワークスペースの担当（PJM ＋ ワークスペースは2人からなので PdM）
+    public static let coordinatorDuties = ["pjm", "pdm"]
+
     /// PdM と始めるときに入力欄へ入れる文（送るのは持ち主）
     public static let kickoffDraft = """
     これからやりたいことを話すので、聞いてまとめてください。まとまったら PJM に渡して、PJM に計画（ストーリーの一覧）に落としてもらってください。

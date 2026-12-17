@@ -89,10 +89,14 @@ struct DashboardView: View {
     @State private var watchPair: PairState?
     private enum DirectSheet: Identifiable {
         case create
+        case createProject
+        case createCoordinator
         case rename(PairState)
         var id: String {
             switch self {
             case .create: "create"
+            case .createProject: "createProject"
+            case .createCoordinator: "createCoordinator"
             case .rename(let pair): "rename:" + pair.id
             }
         }
@@ -181,7 +185,9 @@ struct DashboardView: View {
     @State private var sidebarVisible = true
     @State private var teamConversation = true
     /// まとめ役のカードから開いたとき、選び直しのあとも担当の会話のままにする
-    @State private var keepMemberOnSelect = false
+    @State private var keepMemberFor: String?
+    /// プロジェクトなしのまとめ役のワークスペース（ProjectOverview と同じ控え）
+    @AppStorage("unassignedCoordinatorWorkspace") private var unassignedCoordinator = ""
 
     private var conversationContent: some View {
         HStack(spacing: 0) {
@@ -198,7 +204,8 @@ struct DashboardView: View {
                                     openQuestion: { pair, request in answer(pair, request) },
                                     openRoadmap: { id in roadmapPairID = id; showingRoadmap = true },
                                     openWatch: { watchPair = $0 },
-                                    openMember: { id, role, draft in openMember(id, role: role, draft: draft) })
+                                    openMember: { id, role, draft in openMember(id, role: role, draft: draft) },
+                                    createCoordinator: { directSheet = .createCoordinator })
                     if let closeError { Text(closeError).foregroundStyle(DashboardTheme.warning).padding(8) }
                     PullWatchHandoffs(direct: direct, watches: direct.watches)
                 } else {
@@ -215,7 +222,7 @@ struct DashboardView: View {
                             Text("どの作業を始めますか？").font(.system(size: 24, weight: .semibold))
                             Text("右の一覧から選ぶか、ワークスペースを作成してください。")
                                 .font(.system(size: 15)).foregroundStyle(DashboardTheme.muted)
-                            Button { directSheet = .create } label: { Label("新しいワークスペース", systemImage: "plus") }
+                            Button { directSheet = .createProject } label: { Label("新しいプロジェクト", systemImage: "plus") }
                                 .buttonStyle(DashboardButtonStyle(primary: true)).padding(.top, 6)
                         }.frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
@@ -274,9 +281,11 @@ struct DashboardView: View {
     }
 
     /// まとめ役のカードから: そのワークスペースの、その担当の会話を開く。draft は入力欄の終わりに足す
-    private func openMember(_ id: String, role: String, draft: String?) {
+    /// justCreated: 作った直後（選び直しの知らせがまだ来ていない）
+    private func openMember(_ id: String, role: String, draft: String?, justCreated: Bool = false) {
         guard !direct.composing, !direct.sending else { return }
-        keepMemberOnSelect = direct.selectedPairID != id
+        // 選び直しの知らせが来たときも担当の会話のままにする。来ないとき（同じワークスペース）は覚えない
+        keepMemberFor = justCreated || direct.selectedPairID != id ? id : nil
         openWorkspace(id)
         teamConversation = false
         direct.selectedRole = role
@@ -479,8 +488,8 @@ struct DashboardView: View {
             if id != nil { showingOverview = false }
             openedImage = nil
             openedFile = nil
-            teamConversation = keepMemberOnSelect ? false : true
-            keepMemberOnSelect = false
+            teamConversation = keepMemberFor != id
+            keepMemberFor = nil
             if direct.member(direct.selectedRole) == nil {
                 direct.selectedRole = direct.selectedPair?.members.first?.target.role ?? "a"
             }
@@ -498,6 +507,27 @@ struct DashboardView: View {
                     guard let folder else { throw PairHubError.failed("フォルダを選んでください") }
                     try await direct.create(name: name, folder: folder, plan: plan, worktree: worktree)
                     selectDirect(direct.selectedPairID)
+                }
+            case .createProject:
+                PairNameSheet(startsProject: true) { name, folder, plan, worktree in
+                    guard let folder else { throw PairHubError.failed("フォルダを選んでください") }
+                    let id = try await direct.create(name: name, folder: folder, plan: plan, worktree: worktree)
+                    if plan.preset != nil, let role = ProjectChat.kickoffRole(duties: plan.members.map(\.duty)) {
+                        openMember(id, role: role, draft: ProjectChat.kickoffDraft, justCreated: true)
+                    } else {
+                        openWorkspace(id)
+                    }
+                }
+            case .createCoordinator:
+                PairNameSheet(initialName: "まとめ役", startsCoordinator: true) { name, folder, plan, worktree in
+                    guard let folder else { throw PairHubError.failed("フォルダを選んでください") }
+                    let id = try await direct.create(name: name, folder: folder, plan: plan, worktree: worktree)
+                    unassignedCoordinator = id
+                    if plan.preset != nil, let role = ProjectChat.role("pjm", in: plan.members.map(\.duty)) {
+                        openMember(id, role: role, draft: nil, justCreated: true)
+                    } else {
+                        openWorkspace(id)
+                    }
                 }
             case .rename(let pair):
                 PairNameSheet(pair: pair) { name, _, _, _ in try await direct.rename(pair.id, name: name) }
@@ -631,8 +661,8 @@ struct DashboardView: View {
         let grouping = self.grouping
         let active = activeSelection
         return VStack(alignment: .leading, spacing: 6) {
-            Button { directSheet = .create } label: {
-                Label("新しいワークスペース", systemImage: "square.and.pencil")
+            Button { directSheet = .createProject } label: {
+                Label("新しいプロジェクト", systemImage: "square.and.pencil")
                     .font(.system(size: 14, weight: .medium))
                     .padding(.horizontal, 12).frame(maxWidth: .infinity, minHeight: 40, alignment: .leading)
                     .foregroundStyle(DashboardTheme.sky)
@@ -685,6 +715,9 @@ struct DashboardView: View {
             HStack {
                 Spacer()
                 Menu {
+                    Button("ワークスペースだけ作る…") { directSheet = .create }
+                        .disabled(direct.composing || direct.sending)
+                    Divider()
                     Button("準備") { showingOnboarding = true }
                     Button("アカウント…") { showingAccounts = true }
                     Button(appUpdate.menuTitle) { appUpdate.start() }
